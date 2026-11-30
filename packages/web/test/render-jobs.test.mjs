@@ -29,7 +29,15 @@ test("a job whose PR is gone falls back to the job id", () => {
   const html = render();
   const row = html.split("<tr").find((r) => r.includes('data-job="job_7"'));
   assert.ok(row, "job_7 row present");
-  assert.ok(row.includes("job_7"), "shows the job id as the PR cell");
+  // Look at the PR cell itself, not at the whole row: the row also carries
+  // `data-job="job_7"`, so "the row mentions job_7" passes even when the cell
+  // renders something fabricated like "#null". The cell must BE the job id.
+  const cell = row.match(/<td\b([^>]*)>([^<]*)<\/td>/);
+  assert.ok(cell, "the PR cell is the first <td> of the row");
+  const [, attrs, text] = cell;
+  assert.equal(text, "job_7", "the PR cell is exactly the job id");
+  assert.match(attrs, /title="job_7"/, "and so is its tooltip");
+  assert.doesNotMatch(text, /^#/, "no '#' prefix when there is no PR");
   assert.doesNotMatch(row, /#\d/, "no fabricated PR number");
 });
 
@@ -77,6 +85,29 @@ test("PR titles are HTML-escaped", () => {
     [{ ...JOBS[0], pullRequest: { number: 1, title: "x".repeat(payload.length), url: "#" } }],
     { canWrite: true, now: NOW },
   );
+  const count = (h, c) => h.split(c).length - 1;
+  assert.equal(count(html, "<"), count(benign, "<"), "no extra tag opener");
+  assert.equal(count(html, '"'), count(benign, '"'), "no extra attribute quote");
+});
+
+test("the error column is HTML-escaped", () => {
+  // `job.error` is attacker-influenced text: worker.ts writes any downstream
+  // exception verbatim, and a git failure echoes the branch and repo names —
+  // and a git ref may contain `<`, `>` and `"`. The payload below would break
+  // out of the `title="…"` attribute and open a live tag if the column were
+  // not escaped. The existing "PR titles are HTML-escaped" test only covers
+  // `pullRequest.title` and does not reach this column.
+  const payload = '<img src=x onerror=alert(1)> on branch "</td><td>pwned"';
+  const jobs = [{ ...JOBS[1], error: payload }];
+  const html = render(jobs);
+  assert.doesNotMatch(html, /<img/, "no live tag out of the error column");
+  assert.ok(!html.includes(payload), "the raw payload never appears unescaped");
+  assert.ok(html.includes("&lt;img"), "angle brackets escaped");
+  assert.ok(html.includes("&quot;"), "double quotes escaped");
+  // Strongest form: the payload contributes no tag opener and no attribute
+  // quote of its own, so the markup shape matches a harmless error of equal
+  // length byte for byte.
+  const benign = render([{ ...JOBS[1], error: "x".repeat(payload.length) }]);
   const count = (h, c) => h.split(c).length - 1;
   assert.equal(count(html, "<"), count(benign, "<"), "no extra tag opener");
   assert.equal(count(html, '"'), count(benign, '"'), "no extra attribute quote");
