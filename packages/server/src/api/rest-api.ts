@@ -1587,7 +1587,50 @@ const ROUTES: Route[] = [
         ...(status ? { status: status as never } : {}),
         ...(pullRequestId ? { pullRequestId } : {}),
       });
-      return ok(jobs);
+
+      // `?limit=N` means "the most recent N", the same semantics and the same
+      // comparison as `mcp/mcp-server.ts`. Absent (or empty, matching how
+      // `status` above is treated) means no sort and no truncation, so the
+      // response stays byte-identical to before apart from the two fields
+      // appended below. Sorting/truncating deliberately does not sink into the
+      // repository: `worker/worker.ts` and `trigger/trigger-service.ts` rely on
+      // getting the full, unsorted list.
+      const rawLimit = query.get("limit");
+      let page = jobs;
+      if (rawLimit !== null && rawLimit !== "") {
+        // Character-level first, so `1.5`, `-1`, `1e9`, `+5`, `0x10` and
+        // anything with spaces are rejected rather than coerced.
+        const limitError = "query 'limit' must be an integer between 1 and 200";
+        if (!/^[0-9]+$/.test(rawLimit)) throw new HttpError(400, limitError);
+        const n = Number(rawLimit);
+        if (!Number.isSafeInteger(n) || n < 1 || n > 200) {
+          throw new HttpError(400, limitError);
+        }
+        // Copy first: `sort` mutates, and this array may be the repository's own.
+        page = [...jobs].sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1)).slice(0, n);
+      }
+
+      // Enrich after sorting and truncating, so only the rows actually being
+      // returned cost a PR lookup and a findings lookup. `pullRequest` is a
+      // positive whitelist of three fields — `author`, `headSha`, `repoId`,
+      // `sourceBranch`, `targetBranch`, `state` and the PR's own `createdAt`
+      // are never sent.
+      const prCache = new Map<string, { number: number; title: string; url: string } | null>();
+      const out = [];
+      for (const job of page) {
+        if (!prCache.has(job.pullRequestId)) {
+          const pr = await repo.getPullRequest(job.pullRequestId);
+          prCache.set(
+            job.pullRequestId,
+            pr ? { number: pr.number, title: pr.title, url: pr.url } : null,
+          );
+        }
+        const findingsCount = (await repo.listFindings(job.id)).length;
+        // Appended last, so deleting the two keys restores the previous
+        // key order exactly.
+        out.push({ ...job, pullRequest: prCache.get(job.pullRequestId) ?? null, findingsCount });
+      }
+      return ok(out);
     },
   },
   {

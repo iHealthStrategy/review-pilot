@@ -5,6 +5,11 @@ import { dirname, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import {
+  jobsErrorBarHtml,
+  jobsErrorText,
+  jobsTableHtml,
+} from "../src/render-jobs.mjs";
 
 const run = promisify(execFile);
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -34,11 +39,32 @@ test("web build emits a static index.html artifact", async () => {
   assert.match(html, /id="scan-modal"/);
   assert.match(html, /data-view-id/);
   assert.match(html, /lastScan/);
-  // Embedded mock data hydrates the UI standalone and hits the REST API at runtime.
-  assert.match(html, /id="mock-data"/);
+  // The page is fed only by the REST API; there is no built-in demo data to
+  // stand in for it when a call fails.
+  assert.doesNotMatch(html, /id="mock-data"/, "the build-time demo payload is gone");
+  assert.doesNotMatch(html, /Add feature/, "no demo PR title survives");
+  assert.doesNotMatch(html, /job_1/, "no demo job id survives");
+  assert.doesNotMatch(html, /MOCK\.jobs/, "no demo fallback at the call site");
+  assert.doesNotMatch(html, /\bMOCK\b/, "all three MOCK sites removed together");
   assert.match(html, /\/api\/tasks/);
   assert.match(html, /\/api\/jobs/);
   assert.match(html, /\/api\/schedules/);
+  // The jobs list asks for the most recent 50 rather than the whole table.
+  assert.match(html, /\/api\/jobs\?limit=50/);
+  // The jobs table and the error bar in the page are the very functions
+  // `render-jobs.test.mjs` exercises — inlined verbatim, not re-typed.
+  for (const fn of [jobsTableHtml, jobsErrorBarHtml, jobsErrorText]) {
+    assert.ok(
+      html.includes(fn.toString()),
+      `${fn.name} is inlined from src/render-jobs.mjs verbatim`,
+    );
+  }
+  // A failing jobs load shows an accessible error bar with a retry.
+  assert.match(html, /id="jobs-error"/);
+  assert.match(html, /id="jobs-error-retry"/);
+  assert.match(html, /aria-live="polite"/);
+  // The list gained a created-at and an error column.
+  assert.match(html, /<th>创建时间<\/th><th>错误<\/th>/);
   // State survives refresh: view restored from hash (with localStorage fallback),
   // open job detail encoded as #tasks/<id>, usage time range persisted.
   assert.match(html, /localStorage.getItem\("rp_view"\)/);

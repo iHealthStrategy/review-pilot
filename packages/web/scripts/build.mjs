@@ -1,6 +1,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { INLINE_RENDER_FNS } from "../src/render-jobs.mjs";
 
 /**
  * Build the task-driven Web UI. Emits a single static `dist/index.html` with a
@@ -18,21 +19,13 @@ const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const distDir = resolve(root, "dist");
 const outFile = resolve(distDir, "index.html");
 
-// Mock data mirrors the server DTO shapes (see packages/server/src/api).
-const MOCK = {
-  jobs: [
-    {
-      id: "job_1",
-      engine: "claude-code",
-      status: "succeeded",
-      progress: 100,
-      pullRequest: { number: 7, title: "Add feature", url: "#" },
-      findings: [
-        { filePath: "src/new.ts", line: 1, severity: "minor", title: "Reviewed src/new.ts" },
-      ],
-    },
-  ],
-};
+// The jobs list renderers run in the browser and are imported by
+// `test/render-jobs.test.mjs` — the very same function objects, inlined here as
+// source, so there is no second copy that could drift from the tested one.
+const inlineRenderFns = INLINE_RENDER_FNS.map((f) => f.toString()).join("\n      ");
+if (/<\/script/i.test(inlineRenderFns)) {
+  throw new Error("render-jobs.mjs must not contain '</script': it would cut the inline script short");
+}
 
 const ENGINES = ["mock", "cursor", "claude-code", "claude-agent", "codex"];
 const PLATFORMS = ["github", "gitlab"];
@@ -559,10 +552,9 @@ const html = `<!doctype html>
       </div>
     </div>
 
-    <script id="mock-data" type="application/json">${JSON.stringify(MOCK)}</script>
     <script>
-      const MOCK = JSON.parse(document.getElementById("mock-data").textContent);
       const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+      ${inlineRenderFns}
 
       // Copy arbitrary text, falling back to a throwaway textarea where the
       // async clipboard API is unavailable (non-secure origins, old Safari).
@@ -768,20 +760,27 @@ const html = `<!doctype html>
       window.addEventListener("hashchange", () => showView(location.hash.slice(1)));
 
       function renderJobs(jobs) {
-        const rows = jobs.map((j) => {
-          const pr = j.pullRequest || {};
-          const findings = (j.findings || []).length;
-          return \`<tr class="clickable" data-job="\${esc(j.id)}"><td class="clip" title="#\${esc(pr.number ?? "?")} \${esc(pr.title ?? "")}">#\${esc(pr.number ?? "?")} \${esc(pr.title ?? "")}</td><td>\${esc(j.engine)}</td><td><span class="status \${esc(j.status)}">\${esc(j.status)}</span></td><td><div class="bar"><i style="width:\${Number(j.progress)||0}%"></i></div></td><td>\${findings} 个问题</td></tr>\`;
-        }).join("");
-        document.querySelector("#jobs").innerHTML =
-          jobs.length
-            ? \`<table><thead><tr><th>Pull Request</th><th>引擎</th><th>状态</th><th>进度</th><th>问题数</th></tr></thead><tbody>\${rows}</tbody></table>\`
-            : \`<p class="muted">暂无评审任务。\${canWrite() ? "点上方 <b>+ 新建任务</b>,或 POST /api/tasks。" : ""}</p>\`;
-        wrapTables(document.querySelector("#jobs"));
+        const host = document.querySelector("#jobs");
+        host.innerHTML = jobsTableHtml(jobs, { canWrite: canWrite(), now: Date.now() });
+        wrapTables(host);
         document.querySelectorAll('#jobs tr[data-job]').forEach((tr) => {
           // Drive the hash so an open job detail is restored on refresh.
           tr.onclick = () => { location.hash = "tasks/" + tr.getAttribute("data-job"); };
         });
+      }
+
+      // Replace the list with an error bar. When the bar is already up, only
+      // its wording changes — no DOM rebuild, so repeated failures neither
+      // flicker nor steal focus. The wording goes in as textContent, never as
+      // HTML. A later successful render replaces the whole block.
+      function showJobsError(err) {
+        if (!document.getElementById("jobs-error")) {
+          document.querySelector("#jobs").innerHTML = jobsErrorBarHtml();
+          document.getElementById("jobs-error-retry").onclick = () => {
+            jobsFailStreak = 0; jobsSkipUntil = 0; loadJobs();
+          };
+        }
+        document.getElementById("jobs-error-text").textContent = jobsErrorText(err);
       }
 
       async function showJob(id) {
@@ -1897,10 +1896,39 @@ curl \${o}/api/jobs      -H "Authorization: Bearer rpat_…"</pre>
         });
       }
 
+      // The jobs list deliberately does not go through load(): when it fails the
+      // user has to see that it failed, not demo rows standing in for real ones.
+      // The backoff is scoped to this one call — the 5s setInterval below and
+      // the other loaders are untouched.
+      let jobsSkipUntil = 0;
+      let jobsFailStreak = 0;
+      async function loadJobs() {
+        if (Date.now() < jobsSkipUntil) return;   // still backing off; skip this tick
+        let jobs;
+        try {
+          jobs = await api("/api/jobs?limit=50");
+        } catch (e) {
+          // api() already cleared the token and raised the login gate on a 401,
+          // so the list sits behind an overlay; saying "HTTP 5xx" on top of that
+          // would only mislead. Nor does it advance the backoff, which would
+          // otherwise swallow the first refresh after signing back in.
+          if (e && e.message === "unauthorized") return;
+          console.error(e);                        // the raw message stays in the console
+          jobsFailStreak += 1;
+          // First failure waits for the normal 5s tick; then 15s, then 60s.
+          jobsSkipUntil = jobsFailStreak >= 3 ? Date.now() + 60000
+            : jobsFailStreak === 2 ? Date.now() + 15000 : 0;
+          showJobsError(e);
+          return;
+        }
+        jobsFailStreak = 0; jobsSkipUntil = 0;
+        renderJobs(jobs);
+      }
+
       async function refresh() {
         if (!me) return;
         renderSchedules(await load("/api/schedules", []));
-        renderJobs(await load("/api/jobs", MOCK.jobs));
+        await loadJobs();
         // Keep an open task detail's progress/logs fresh while polling.
         const [v, sub] = (location.hash.slice(1) || "").split("/");
         if (v === "tasks" && sub) showJob(sub);

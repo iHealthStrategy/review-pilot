@@ -6,7 +6,7 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "lint": "node --check scripts/build.mjs",
-    "test": "node --test test/",
+    "test": "node --test test/*.test.mjs",
     "clean": "rm -rf dist"
   }
 }
