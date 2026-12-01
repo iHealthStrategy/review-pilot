@@ -4,6 +4,7 @@ import { dirname, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  elideSecret,
   httpErrorMessage,
   jobErrorHtml,
   jobLogsHtml,
@@ -572,6 +573,41 @@ test("httpErrorMessage: a missing detail or path does not render 'undefined'", (
     assert.doesNotMatch(msg, /undefined/, msg);
     assert.doesNotMatch(msg, /\bnull\b/, msg);
   }
+});
+
+test("elideSecret: the DISPLAYED command abbreviates the token it carries", () => {
+  // build.mjs renders <pre data-copy="<real cmd>" title="<real cmd>">elideSecret(cmd)</pre>:
+  // the copy button must keep the working command, the visible text must not
+  // run 80 characters off the edge of the block.
+  const tok = "rsk_" + "a".repeat(40);
+  const out = elideSecret('curl -fsSL -H "Authorization: Bearer ' + tok + '" https://o/skill/claude/install.sh | sh');
+  assert.ok(!out.includes(tok), "the full token must not survive in the visible text");
+  assert.ok(out.startsWith("curl -fsSL "), "the rest of the command is untouched");
+  assert.ok(out.endsWith("/skill/claude/install.sh | sh"));
+  // Note the closing quote inside the tail: `\S{28,}` is greedy and the token
+  // is followed by `"`, so the quote is part of the match and comes back as
+  // the last of the six trailing characters. Pinned because it looks like a
+  // bug and is not one — the command still reads as balanced, and tightening
+  // the class would change what every install block has always displayed.
+  assert.equal(
+    out,
+    'curl -fsSL -H "Authorization: Bearer rsk_aaaaaaaa\u2026aaaaa" https://o/skill/claude/install.sh | sh',
+  );
+});
+
+test("elideSecret: a short token is left alone, so the placeholder stays readable", () => {
+  // "<ADMIN_TOKEN>" is 13 chars, under the 28-char floor — eliding it would
+  // turn the one branch that asks the user to substitute by hand into noise.
+  const cmd = 'curl -fsSL -H "Authorization: Bearer <ADMIN_TOKEN>" https://o/skill/claude/install.sh | sh';
+  assert.equal(elideSecret(cmd), cmd);
+});
+
+test("elideSecret: coerces instead of throwing, and elides every occurrence", () => {
+  assert.equal(elideSecret(null), "null");
+  assert.equal(elideSecret(undefined), "undefined");
+  const t1 = "rsk_" + "b".repeat(40), t2 = "rpat_" + "c".repeat(40);
+  const out = elideSecret("Bearer " + t1 + " then Bearer " + t2);
+  assert.ok(!out.includes(t1) && !out.includes(t2), out);
 });
 
 test("jobsBackoffMs: the three steps loadJobs actually uses", () => {
