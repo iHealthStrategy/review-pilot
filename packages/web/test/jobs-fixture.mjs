@@ -50,3 +50,33 @@ export const JOBS = [
     findingsCount: 2,
   },
 ];
+
+/**
+ * A failed job whose error AND logs both carry a tokenised clone URL — the
+ * exact shape `git clone` leaves in stderr. Separate from `JOBS` on purpose:
+ * `JOBS` is pinned by the "3/1/2 个问题" and "no job has zero findings" tests.
+ */
+export const JOB_WITH_CREDS = {
+  ...JOBS[1],
+  id: "job_creds",
+  error:
+    "fatal: could not read Username for 'https://u:ghp_SECRET@host/repo.git'\nsecond line",
+  logs: [
+    "cloning https://u:ghp_SECRET@host/repo.git",
+    "fatal: Authentication failed for 'https://u:ghp_SECRET@host/repo.git'",
+  ],
+};
+
+/** 150 chars, one line — for the 120-char truncation rule. */
+export const LONG_ERROR = "e".repeat(150);
+
+/** Two lines — for the "first line only" rule. */
+export const MULTILINE_ERROR =
+  "first line of the failure\nsecond line must never be shown in the list";
+
+/**
+ * A credential broken across two log lines. Known limitation: the `\s` in
+ * `[^/@\s]+` excludes the newline, so this is NOT redacted. Locked in, not
+ * fixed — see `redactCreds`'s "NOT covered" list.
+ */
+export const SPLIT_CRED_LOGS = ["cloning https://u:", "ghp_SPLIT@host/repo.git failed"];

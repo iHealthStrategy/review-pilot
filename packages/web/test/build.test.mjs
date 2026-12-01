@@ -5,11 +5,9 @@ import { dirname, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import {
-  jobsErrorBarHtml,
-  jobsErrorText,
-  jobsTableHtml,
-} from "../src/render-jobs.mjs";
+// The namespace, not named imports: the two loops below walk every exported
+// function, so nothing here needs updating when one is added.
+import * as RJ from "../src/render-jobs.mjs";
 
 const run = promisify(execFile);
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -53,7 +51,9 @@ test("web build emits a static index.html artifact", async () => {
   assert.match(html, /\/api\/jobs\?limit=50/);
   // The jobs table and the error bar in the page are the very functions
   // `render-jobs.test.mjs` exercises — inlined verbatim, not re-typed.
-  for (const fn of [jobsTableHtml, jobsErrorBarHtml, jobsErrorText]) {
+  // Every registered function, not a hand-picked three: a function added to
+  // src/render-jobs.mjs and to INLINE_RENDER_FNS is covered here automatically.
+  for (const fn of RJ.INLINE_RENDER_FNS) {
     assert.ok(
       html.includes(fn.toString()),
       `${fn.name} is inlined from src/render-jobs.mjs verbatim`,
@@ -131,4 +131,71 @@ test("the embedded app script is syntactically valid JS", async () => {
   // `node --check` parses without executing; a syntax error rejects (non-zero).
   await run(process.execPath, ["--check", tmp]);
   await rm(tmp, { force: true });
+});
+
+test("every render-jobs function the page reaches has a definition in dist", async () => {
+  // t_2c073f8b: the inline script gets only what INLINE_RENDER_FNS lists. A
+  // function left off it is a ReferenceError in the browser that neither the
+  // `node --check` syntax test nor the verbatim-inlining loop above can see
+  // (the loop only walks the registered ones — it cannot miss what is missing).
+  //
+  // Two rules, and both are needed. Rule one alone would not catch the most
+  // likely slip: build.mjs references jobsTableHtml / jobsErrorBarHtml /
+  // jobsErrorText by name and nothing else, so escHtml, redactCreds,
+  // redactJobError, redactJobLogs and relTime are reached only indirectly.
+  const html = await readFile(resolve(root, "dist", "index.html"), "utf8");
+  const buildSrc = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
+  const names = Object.entries(RJ)
+    .filter(([, v]) => typeof v === "function")
+    .map(([k]) => k);
+  const referenced = new Set();
+  for (const n of names) {
+    const re = new RegExp(`\\b${n}\\b`);
+    // Rule one: named directly in the inline script.
+    if (re.test(buildSrc)) referenced.add(n);
+    // Rule two: called from the body of something already inlined.
+    for (const fn of RJ.INLINE_RENDER_FNS) {
+      if (fn.name !== n && re.test(fn.toString())) referenced.add(n);
+    }
+  }
+  // Guard against the scan itself silently finding nothing and passing.
+  assert.ok(referenced.size >= 6, `the reference scan found only ${referenced.size}`);
+  for (const n of referenced) {
+    assert.ok(
+      html.includes(`function ${n}(`),
+      `${n} is referenced but has no definition in dist/index.html — missing from INLINE_RENDER_FNS?`,
+    );
+  }
+});
+
+test("no second, unredacted rendering path survives in dist", async () => {
+  // Guards the other half of the fix: adding the redacting helper but leaving
+  // the old raw interpolation in place would pass every unit test.
+  const html = await readFile(resolve(root, "dist", "index.html"), "utf8");
+  assert.doesNotMatch(html, /esc\(job\.error\)/, "task detail must go through jobErrorHtml");
+  assert.doesNotMatch(html, /esc\(b\.error\)/, "scan detail must go through scanBranchErrorHtml");
+  assert.doesNotMatch(
+    html,
+    /job\.logs\s*\|\|\s*\[\]\)\.map\(esc\)/,
+    "the log pane must go through jobLogsHtml",
+  );
+});
+
+test("loadJobs returns on 401 before it ever renders an error bar", async () => {
+  // Source-level assertion, deliberately weaker than the runtime ones above:
+  // loadJobs lives inside build.mjs's template literal, so it cannot be
+  // imported and called. It pins settled decision 7 — api() already cleared
+  // the token and raised the login gate, so an HTTP banner on top of the
+  // overlay would only mislead, and advancing the backoff would swallow the
+  // first refresh after signing back in.
+  const src = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
+  const guard = 'if (e && e.message === "unauthorized") return;';
+  assert.equal(
+    src.split(guard).length - 1,
+    1,
+    "exactly one 401 early-return guard",
+  );
+  const g = src.indexOf(guard);
+  const show = src.indexOf("showJobsError(e)");
+  assert.ok(show > g, "the guard comes before the error bar is rendered");
 });

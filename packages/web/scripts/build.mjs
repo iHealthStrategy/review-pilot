@@ -793,9 +793,9 @@ const html = `<!doctype html>
         const retry = (job.status === "failed" && canWrite()) ? \`<button id="retry">重试任务</button>\` : "";
         el.innerHTML =
           \`<h2>任务 \${esc(job.id)} \${retry}</h2>\` +
-          \`<p class="muted">引擎 \${esc(job.engine)} · 状态 \${esc(job.status)} · 进度 \${Number(job.progress)||0}%\${job.error ? " · 错误: " + esc(job.error) : ""}</p>\` +
+          \`<p class="muted">引擎 \${esc(job.engine)} · 状态 \${esc(job.status)} · 进度 \${Number(job.progress)||0}%\${jobErrorHtml(job.error)}</p>\` +
           \`<h3>问题(\${(job.findings||[]).length})</h3><ul>\${findings || "<li class='muted'>无</li>"}</ul>\` +
-          \`<h3>日志</h3><pre>\${(job.logs||[]).map(esc).join("\\n") || "(无)"}</pre>\`;
+          \`<h3>日志</h3><pre>\${jobLogsHtml(job.logs)}</pre>\`;
         const rb = document.getElementById("retry");
         if (rb) rb.onclick = async () => {
           try { await api("/api/jobs/" + id + "/retry", { method: "POST" }); refresh(); }
@@ -901,7 +901,7 @@ const html = `<!doctype html>
         const head = \`<p class="muted">\${esc(r.repoFullName)} · \${esc(r.date)} · 共 \${r.totalFindings} 个问题，\${r.branches.length} 个分支</p>\`;
         const sections = (r.branches || []).map((b) => {
           if (b.error) {
-            return \`<h3>\${esc(b.branch)} <span class="muted">(\${b.commitCount} commits)</span> — <span class="sev sev-major">⚠️ 评审失败</span></h3><pre>\${esc(b.error)}</pre>\`;
+            return \`<h3>\${esc(b.branch)} <span class="muted">(\${b.commitCount} commits)</span> — <span class="sev sev-major">⚠️ 评审失败</span></h3>\${scanBranchErrorHtml(b.error)}\`;
           }
           const items = (b.findings || []).map((f) =>
             \`<li><span class="sev sev-\${esc(f.severity)}">[\${esc(f.severity)}]</span> <code>\${esc(f.filePath)}\${f.line ? ":" + esc(f.line) : ""}</code> — <b>\${esc(f.title)}</b><br/><span class="muted">\${esc(f.detail || "")}</span>\${f.suggestion ? "<br/>💡 " + esc(f.suggestion) : ""}</li>\`
@@ -1909,7 +1909,7 @@ curl \${o}/api/jobs      -H "Authorization: Bearer rpat_…"</pre>
           jobs = await api("/api/jobs?limit=50");
         } catch (e) {
           // api() already cleared the token and raised the login gate on a 401,
-          // so the list sits behind an overlay; saying "HTTP 5xx" on top of that
+          // so the list sits behind an overlay; putting a load-failure banner on top of that
           // would only mislead. Nor does it advance the backoff, which would
           // otherwise swallow the first refresh after signing back in.
           if (e && e.message === "unauthorized") return;
