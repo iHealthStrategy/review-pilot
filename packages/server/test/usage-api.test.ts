@@ -35,23 +35,42 @@ async function viewerToken(repo: Repository): Promise<string> {
   return (await makeSession(repo, SECRET, "viewer")).token;
 }
 
-// Seed RELATIVE to now. Fixed calendar dates rot: the endpoint filters by a
-// window measured back from today, so a hard-coded 2026-06-22 passes when
-// written and then silently starts failing once the window moves past it.
-const hoursAgo = (h: number) => new Date(Date.now() - h * 3_600_000).toISOString();
+// Seed RELATIVE to now, but pinned to ONE UTC day. Two constraints pull apart:
+// a hard-coded calendar date rots (the endpoint filters by a window measured
+// back from today, so a literal 2026-06-22 passes when written and then
+// silently starts failing once the window moves past it), while a plain
+// `Date.now() - N hours` straddles UTC midnight — `bucketKey(iso, "day")` is
+// `iso.slice(0, 10)`, so between 00:00Z and 04:00Z the old hoursAgo(4) and
+// hoursAgo(2) landed in two different YYYY-MM-DD buckets and "aggregates by
+// day" failed outright. Noon UTC of the PREVIOUS UTC day satisfies both: always
+// in the past, always 12–36 h old (well inside the 30-day default window), and
+// 12 h clear of either edge of its day, so no clock position can cross it into
+// another bucket. Order is preserved: +0 is the earliest, +2 the latest.
+const yesterdayNoonUtc = () => {
+  const n = new Date();
+  return Date.UTC(n.getUTCFullYear(), n.getUTCMonth(), n.getUTCDate() - 1, 12, 0, 0, 0);
+};
+const minutesIntoThatDay = (m: number) =>
+  new Date(yesterdayNoonUtc() + m * 60_000).toISOString();
 
 async function seed(repo: Repository) {
+  // The anchor's whole job, asserted rather than assumed.
+  assert.equal(
+    new Set([0, 1, 2].map((m) => minutesIntoThatDay(m).slice(0, 10))).size,
+    1,
+    "all three seeds must land in one UTC day bucket",
+  );
   await repo.recordTokenUsage({
     source: "schedule", sourceId: "sch_1", sourceLabel: "nightly", engine: "claude-agent",
-    inputTokens: 100, outputTokens: 40, estimated: false, at: hoursAgo(4),
+    inputTokens: 100, outputTokens: 40, estimated: false, at: minutesIntoThatDay(0),
   });
   await repo.recordTokenUsage({
     source: "schedule", sourceId: "sch_1", sourceLabel: "nightly", engine: "claude-agent",
-    inputTokens: 60, outputTokens: 20, estimated: true, at: hoursAgo(2),
+    inputTokens: 60, outputTokens: 20, estimated: true, at: minutesIntoThatDay(2),
   });
   await repo.recordTokenUsage({
     source: "task", sourceId: "acme/app", sourceLabel: "acme/app", engine: "claude-code",
-    inputTokens: 30, outputTokens: 10, estimated: true, at: hoursAgo(3),
+    inputTokens: 30, outputTokens: 10, estimated: true, at: minutesIntoThatDay(1),
   });
 }
 

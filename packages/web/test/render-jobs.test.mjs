@@ -4,15 +4,20 @@ import { dirname, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  httpErrorMessage,
   jobErrorHtml,
   jobLogsHtml,
+  jobsBackoffMs,
   jobsErrorBarHtml,
   jobsErrorText,
   jobsTableHtml,
+  makeOnceCache,
   redactCreds,
   redactJobError,
   redactJobLogs,
   scanBranchErrorHtml,
+  skillInstallCmd,
+  skillUnavailableHtml,
 } from "../src/render-jobs.mjs";
 import {
   JOBS,
@@ -344,4 +349,236 @@ test("known limitation: a credential split across two log lines is NOT redacted"
   // the mis-fire surface a long way — deliberately out of scope this round.
   const pane = jobLogsHtml(SPLIT_CRED_LOGS);
   assert.match(pane, /ghp_SPLIT/, "documented gap, see redactCreds's NOT-covered list");
+});
+
+// ---------------------------------------------------------------------------
+// The skill-install path: a once-per-session cache that does NOT cache
+// failure, and a command builder that says "no command" out loud.
+// ---------------------------------------------------------------------------
+
+test("makeOnceCache: a success is fetched once and reused", async () => {
+  let calls = 0;
+  const c = makeOnceCache(async () => { calls += 1; return { token: "rsk_x" }; });
+  assert.deepEqual(await c.get(), { token: "rsk_x" });
+  assert.deepEqual(await c.get(), { token: "rsk_x" });
+  assert.equal(calls, 1, "the second get must not re-fetch");
+});
+
+test("makeOnceCache: a failure returns null and is NOT cached", async () => {
+  // The whole point of the round: one blip used to poison the session.
+  let calls = 0;
+  const c = makeOnceCache(async () => { calls += 1; throw new Error("HTTP 500"); });
+  assert.equal(await c.get(), null);
+  assert.equal(calls, 1);
+  assert.equal(await c.get(), null);
+  assert.equal(calls, 2, "a failed fetch must be retried on the next call");
+});
+
+test("makeOnceCache: recovers without a reload once the server comes back", async () => {
+  let calls = 0;
+  const c = makeOnceCache(async () => {
+    calls += 1;
+    if (calls <= 2) throw new Error("HTTP 500");
+    return { token: "rsk_live" };
+  });
+  assert.equal(await c.get(), null);
+  assert.equal(await c.get(), null);
+  assert.deepEqual(await c.get(), { token: "rsk_live" }, "third call succeeds");
+  assert.equal(calls, 3);
+  assert.deepEqual(await c.get(), { token: "rsk_live" });
+  assert.equal(calls, 3, "and the success IS cached");
+});
+
+test("makeOnceCache: invalidate() drops a cached success (sign-out / sign-in)", async () => {
+  let calls = 0;
+  const c = makeOnceCache(async () => { calls += 1; return { token: "t" + calls }; });
+  assert.deepEqual(await c.get(), { token: "t1" });
+  c.invalidate();
+  assert.deepEqual(await c.get(), { token: "t2" });
+  assert.equal(calls, 2);
+});
+
+test("makeOnceCache: a cached falsy value still counts as cached", async () => {
+  // `has` rather than `value == null`: no real response is falsy today, but the
+  // cache must not depend on the response's shape to know it has run.
+  let calls = 0;
+  const c = makeOnceCache(async () => { calls += 1; return 0; });
+  assert.equal(await c.get(), 0);
+  assert.equal(await c.get(), 0);
+  assert.equal(calls, 1);
+});
+
+test("skillInstallCmd: a real token becomes an Authorization header", () => {
+  const cmd = skillInstallCmd({ kind: "user", token: "rsk_abc", configured: true }, "codex", "https://rp.example");
+  assert.ok(cmd.includes('-H "Authorization: Bearer rsk_abc"'));
+  assert.ok(cmd.startsWith("curl -fsSL "));
+  assert.ok(cmd.includes("https://rp.example/skill/codex/install.sh"));
+});
+
+test("skillInstallCmd: an env admin with no ADMIN_TOKEN gets the placeholder", () => {
+  const cmd = skillInstallCmd({ kind: "admin", token: "", configured: false }, "claude", "https://rp.example");
+  assert.ok(cmd.includes('-H "Authorization: Bearer <ADMIN_TOKEN>"'));
+});
+
+test("skillInstallCmd: no skill -> null, never a command that is sure to 401", () => {
+  assert.equal(skillInstallCmd(null, "claude", "https://rp.example"), null);
+  assert.equal(skillInstallCmd(undefined, "claude", "https://rp.example"), null);
+  // The old fallback DTO shape, which the server in fact never sends.
+  assert.equal(skillInstallCmd({ kind: "user", token: "", configured: false }, "claude", "https://o"), null);
+});
+
+test("skillInstallCmd: every reachable return is either null or carries auth", () => {
+  // Exhaustive over the inputs the call sites can produce: there is no third
+  // state any more — the un-authenticated `curl … | sh` branch is gone.
+  const inputs = [
+    null,
+    undefined,
+    {},
+    { kind: "user", token: "", configured: false },
+    { kind: "admin", token: "", configured: false },
+    { kind: "admin", token: "AT" },
+    { kind: "user", token: "rsk_x", configured: true },
+    { token: "rpat_y" },
+  ];
+  for (const skill of inputs) {
+    for (const host of ["claude", "codex", "cursor"]) {
+      const r = skillInstallCmd(skill, host, "https://rp.example");
+      assert.ok(
+        r === null || /Authorization: Bearer/.test(r),
+        `${JSON.stringify(skill)} / ${host} -> ${r}`,
+      );
+    }
+  }
+});
+
+test("skillInstallCmd: a missing origin degrades to a relative URL, never 'undefined'", () => {
+  // Locks the slip this round nearly shipped: a call site that forgot to pass
+  // location.origin used to render `curl … undefined/skill/…`.
+  for (const origin of [undefined, null]) {
+    const cmd = skillInstallCmd({ token: "rsk_x" }, "claude", origin);
+    assert.ok(cmd.includes(" /skill/claude/install.sh "), cmd);
+    assert.doesNotMatch(cmd, /undefined/, cmd);
+    assert.doesNotMatch(cmd, /\bnull\b/, cmd);
+  }
+});
+
+test("skillUnavailableHtml: a notice, not a command the user can copy and fail with", () => {
+  const h = skillUnavailableHtml();
+  assert.doesNotMatch(h, /curl/, "no command at all");
+  assert.doesNotMatch(h, /data-copy/, "nothing for addCopyButtons to pick up");
+  assert.match(h, /data-skill-unavailable/, "the hook tests and the DOM probe look for");
+  assert.match(h, /刷新/, "tells the user the one thing that helps");
+});
+
+// ---------------------------------------------------------------------------
+// api()'s message channel: what the server's error text is allowed to become.
+// ---------------------------------------------------------------------------
+
+const CREDS = "https://u:ghp_SECRETTOKEN123@github.com/o/r.git";
+
+test("httpErrorMessage: a 5xx never interpolates the server's detail at all", () => {
+  const msg = httpErrorMessage(500, "clone failed: " + CREDS, "/api/jobs");
+  assert.doesNotMatch(msg, /SECRETTOKEN123/);
+  assert.doesNotMatch(msg, /ghp_/);
+  assert.doesNotMatch(msg, /github\.com/, "not just the token: the whole detail is dropped");
+  assert.equal(msg, "HTTP 500: 服务暂时不可用 for /api/jobs");
+});
+
+test("httpErrorMessage: a 4xx keeps the server's wording but redacts it", () => {
+  const msg = httpErrorMessage(404, "clone failed: " + CREDS, "/api/jobs");
+  assert.doesNotMatch(msg, /SECRETTOKEN123/);
+  assert.ok(msg.includes("//***@"), "the credential is replaced in place");
+  assert.ok(msg.includes("clone failed"), "the useful part survives");
+});
+
+test("httpErrorMessage: which credential shapes 5xx and 4xx actually stop", () => {
+  // Written as assertions so the residue cannot change unnoticed. 5xx stops
+  // everything because it drops the detail; 4xx only catches `user:pass@`,
+  // which is the whole of redactCreds's pattern this round.
+  const corpus = [
+    [CREDS, false],
+    ["Authorization: Bearer ghp_SECRETTOKEN123", true],
+    ["GET /x?token=ghp_SECRETTOKEN123", true],
+    ["bad token rpat_SECRETTOKEN123", true],
+  ];
+  for (const [detail, leaksOn4xx] of corpus) {
+    assert.doesNotMatch(
+      httpErrorMessage(503, detail, "/api/x"),
+      /SECRETTOKEN123/,
+      `5xx must not leak: ${detail}`,
+    );
+    const m4 = httpErrorMessage(400, detail, "/api/x");
+    assert.equal(
+      /SECRETTOKEN123/.test(m4),
+      leaksOn4xx,
+      `4xx residue changed for: ${detail}`,
+    );
+  }
+});
+
+test("httpErrorMessage: the HTTP <code> prefix jobsErrorText classifies on survives", () => {
+  for (const s of [500, 502, 503]) {
+    assert.match(httpErrorMessage(s, "x", "/p"), /^HTTP 5\d\d/);
+    assert.equal(
+      jobsErrorText(new Error(httpErrorMessage(s, "x", "/p"))),
+      "任务列表加载失败:服务暂时不可用,稍后自动重试",
+      `status ${s} must land in the 5xx branch`,
+    );
+  }
+  for (const s of [400, 401, 403, 404, 429]) {
+    assert.match(httpErrorMessage(s, "x", "/p"), /^HTTP 4\d\d/);
+    assert.match(
+      jobsErrorText(new Error(httpErrorMessage(s, "x", "/p"))),
+      /^任务列表加载失败:HTTP 4\d\d/,
+      `status ${s} must land in the 4xx branch`,
+    );
+  }
+});
+
+test("httpErrorMessage: the 4xx list wording is byte-for-byte what it used to be", () => {
+  // The message api() built before this round. The 4xx branch now redacts and
+  // truncates before jobsErrorText does it again; the concern was that the
+  // double truncation would shorten the text. It does not — the two cuts land
+  // in the same 200-char window and redactCreds is idempotent.
+  const oldMessage = (status, detail, path) =>
+    "HTTP " + status + (detail ? ": " + detail : "") + " for " + path;
+  for (const len of [10, 100, 200, 400]) {
+    const detail = "boom ".repeat(Math.ceil(len / 5)).slice(0, len);
+    assert.equal(
+      jobsErrorText(new Error(httpErrorMessage(404, detail, "/api/jobs?limit=50"))),
+      jobsErrorText(new Error(oldMessage(404, detail, "/api/jobs?limit=50"))),
+      `detail length ${len}`,
+    );
+  }
+  // The one difference, and it is an improvement: a multi-line detail used to
+  // take the " for <path>" tail down with it when the first line was cut.
+  const multi = "boom\nstack frame 1\nstack frame 2";
+  assert.equal(
+    jobsErrorText(new Error(httpErrorMessage(404, multi, "/api/jobs?limit=50"))),
+    "任务列表加载失败:HTTP 404: boom for /api/jobs?limit=50",
+  );
+  assert.equal(
+    jobsErrorText(new Error(oldMessage(404, multi, "/api/jobs?limit=50"))),
+    "任务列表加载失败:HTTP 404: boom",
+  );
+});
+
+test("httpErrorMessage: a missing detail or path does not render 'undefined'", () => {
+  for (const msg of [
+    httpErrorMessage(404, "", "/api/x"),
+    httpErrorMessage(404, null, "/api/x"),
+    httpErrorMessage(404, "nope", null),
+  ]) {
+    assert.doesNotMatch(msg, /undefined/, msg);
+    assert.doesNotMatch(msg, /\bnull\b/, msg);
+  }
+});
+
+test("jobsBackoffMs: the three steps loadJobs actually uses", () => {
+  assert.equal(jobsBackoffMs(0), 0);
+  assert.equal(jobsBackoffMs(1), 0, "the first failure waits for the normal 5s tick");
+  assert.equal(jobsBackoffMs(2), 15000);
+  assert.equal(jobsBackoffMs(3), 60000);
+  assert.equal(jobsBackoffMs(4), 60000);
+  assert.equal(jobsBackoffMs(99), 60000, "60s is the ceiling");
 });

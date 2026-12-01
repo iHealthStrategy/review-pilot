@@ -33,9 +33,18 @@ function escHtml(s) {
  * `worker/worker.ts` and `schedule/scan-service.ts` write arbitrary downstream
  * exception text into `job.error` / `lastScan.branches[].error` without
  * redacting it, and both run `git clone` — a clone failure echoes the remote
- * URL, token and all, straight into stderr. So every place this text reaches a
- * screen redacts it, not just the list: see `jobErrorHtml`, `jobLogsHtml` and
- * `scanBranchErrorHtml`.
+ * URL, token and all, straight into stderr.
+ *
+ * This covers THREE places, and only three: the jobs list column
+ * (`jobsTableHtml` via `redactJobError`), the task-detail panel (`jobErrorHtml`,
+ * `jobLogsHtml`) and the scheduled-scan result modal (`scanBranchErrorHtml`).
+ *
+ * It does NOT cover the 16 places in build.mjs that put an exception's own
+ * message on screen (9 `alert(e.message)`, 7 `out.textContent = "✗ " +
+ * e.message`). That text is built by `api()`, not by this function, and is
+ * handled on its own channel by `httpErrorMessage`: 5xx never interpolates the
+ * server's detail at all, 4xx goes through `redactJobError` — so on the 5xx
+ * path the three gaps listed below are moot, and on the 4xx path they are not.
  *
  * The regex and the replacement string are byte-identical to the server's
  * `packages/server/src/review/git-safety.ts` `redactCreds`, and
@@ -48,12 +57,19 @@ function escHtml(s) {
  *
  * NOT covered — deliberate, decided this round. Widening the pattern would also
  * change what the jobs list has always rendered, and would break the
- * same-source invariant above (the server copy is out of this round's scope):
+ * byte-for-byte invariant with the server's `git-safety.ts` copy, which is out
+ * of this round's scope:
  *   - `Authorization: Bearer <token>` echoed into an error message;
  *   - `?token=` / `?access_token=` query parameters;
  *   - bare token prefixes (`ghp_…`, `rsk_…`) with no `user:…@` URL around them;
- *   - a credential split across two lines — `\s` in the character class stops
- *     the match at the newline. Locked in by a known-limitation test.
+ *   - a credential split across two lines within ONE string: the character
+ *     class `[^/@\s]` excludes `\s`, so the match stops at the newline — a
+ *     credential whose `user:pass` and `@host` straddle a line break is never
+ *     seen as one token;
+ *   - a credential split across two LOG lines: `redactJobLogs` maps over the
+ *     array line by line, so each line is matched on its own and a credential
+ *     spanning two array elements is invisible to the regex by construction.
+ *     Both are locked in by known-limitation tests.
  */
 function redactCreds(s) {
   return String(s == null ? "" : s).replace(/\/\/[^/@\s]+@/g, "//***@");
@@ -204,6 +220,141 @@ function jobsErrorText(err) {
 }
 
 /**
+ * A once-per-session cache that does NOT cache failure.
+ *
+ * The bug it fixes: `getSkillToken` used to do `if (!_skillTok) _skillTok =
+ * await load(...)`, and `load()` swallows the exception and hands back a
+ * fallback object. That object is truthy, so ONE blip wrote it into the cache
+ * and every page for the rest of the session built its install command from a
+ * token that does not exist. Only a reload or a re-login cleared it.
+ *
+ * So: write the cache on success only; on failure return `null` and leave the
+ * cache empty, which makes the next call try again. `null` is a sentinel the
+ * caller must branch on — the point is that failure is DISTINGUISHABLE, not
+ * just un-cached. `fetcher` is injected so this file keeps its no-free-variable
+ * rule (and so the unit test can count how many times it ran).
+ *
+ * `has` rather than `value == null`: it separates "already cached" from "the
+ * value happens to be falsy" without depending on the response's shape.
+ * Nothing is logged from the `catch` — `api()` already console.errors the raw
+ * text on the way past.
+ */
+function makeOnceCache(fetcher) {
+  let has = false;
+  let value;
+  return {
+    async get() {
+      if (has) return value;
+      let v;
+      try {
+        v = await fetcher();
+      } catch (e) {
+        return null;
+      }
+      value = v;
+      has = true;
+      return value;
+    },
+    invalidate() {
+      has = false;
+      value = undefined;
+    },
+  };
+}
+
+/**
+ * An install command carries a full bearer token — 80+ characters that blow
+ * the block past the viewport and read as noise. DISPLAY it abbreviated; the
+ * copy button and the tooltip still carry the real command.
+ */
+function elideSecret(cmd) {
+  return String(cmd).replace(
+    /Bearer (\S{28,})/g,
+    (_m, tok) => "Bearer " + tok.slice(0, 12) + "…" + tok.slice(-6),
+  );
+}
+
+/**
+ * The one-line install command for one agent host, or `null` when there is no
+ * token to put in it.
+ *
+ * `origin` is a parameter, not `location.origin`, because this file must not
+ * touch `window` (rule 3 in the header).
+ *
+ * There used to be a third branch returning `curl -fsSL <url> | sh` with no
+ * auth header. The server answers that with 401 every time, and no real
+ * response from `GET /api/auth/skill-token` can reach it: the DB-user branch is
+ * always `configured:true` with a non-empty `rsk_` token, and an env admin with
+ * no ADMIN_TOKEN comes back as `kind:"admin"` and takes the placeholder branch.
+ * The only thing that ever reached it was a swallowed exception — i.e. it was a
+ * disguise for failure, not a real state. It is gone; `null` now says so.
+ */
+function skillInstallCmd(skill, host, origin) {
+  const url = String(origin == null ? "" : origin) + "/skill/" + (host || "claude") + "/install.sh";
+  if (skill && skill.token) return 'curl -fsSL -H "Authorization: Bearer ' + skill.token + '" ' + url + ' | sh';
+  if (skill && skill.kind === "admin") return 'curl -fsSL -H "Authorization: Bearer <ADMIN_TOKEN>" ' + url + ' | sh';
+  return null;
+}
+
+/**
+ * What goes where the install commands would have gone when the skill token
+ * could not be fetched. Deliberately NOT a copyable command block: a command
+ * the user can copy and that is guaranteed to fail is worse than no command.
+ *
+ * Static text, zero interpolation — no escaping question to get wrong. The
+ * `data-skill-unavailable` hook is what the tests and the DOM probe look for.
+ * It is heading-less and card-less so the same block fits all three call sites,
+ * each of which supplies its own surrounding heading.
+ */
+function skillUnavailableHtml() {
+  return '<p class="muted" data-skill-unavailable>⚠ 暂时取不到 skill 安装令牌,安装命令未生成。请刷新页面重试。</p>';
+}
+
+/**
+ * The message `api()` throws for a non-ok response — the ONE channel the
+ * server's error text takes into the page.
+ *
+ * `rest-api.ts`'s catch-all answers an unclassified exception with
+ * `send(500, { error: err.message })`, i.e. a downstream exception's own words:
+ * a tokenised clone URL, a connection string, an internal hostname. That text
+ * used to be concatenated into this message verbatim, and the page shows this
+ * message in 16 places (9 `alert`, 7 `textContent`). Hence:
+ *
+ *   5xx -> a fixed string. The detail is NOT interpolated at all, so what is
+ *          or is not in `redactCreds`'s pattern stops mattering on this path.
+ *   4xx -> our own wording (the server's validation messages), redacted,
+ *          first line only, truncated — same treatment the jobs list has
+ *          always given it.
+ *
+ * `new Error("unauthorized")` never comes through here: `api()` raises it
+ * before the !ok branch and `loadJobs` returns on it.
+ *
+ * The `HTTP <code>` prefix is load-bearing: `jobsErrorText` classifies on
+ * /^HTTP 5\d\d/ and /^HTTP 4\d\d/. Change the prefix and its three branches
+ * silently collapse into the network-failure one.
+ */
+function httpErrorMessage(status, detail, path) {
+  const code = Number(status) || 0;
+  const tail = " for " + String(path == null ? "" : path);
+  if (code >= 500) return "HTTP " + code + ": 服务暂时不可用" + tail;
+  const d = redactJobError(detail == null ? "" : detail, 200);
+  return "HTTP " + code + (d ? ": " + d : "") + tail;
+}
+
+/**
+ * How long `loadJobs` skips polling after `failStreak` consecutive failures:
+ * 0/1 -> 0 (wait for the normal 5s tick), 2 -> 15s, 3+ -> 60s. Lifted out of
+ * the inline script so the three steps are a real unit test rather than a
+ * nested ternary nobody can call.
+ */
+function jobsBackoffMs(failStreak) {
+  const n = Number(failStreak) || 0;
+  if (n >= 3) return 60000;
+  if (n === 2) return 15000;
+  return 0;
+}
+
+/**
  * Inlining order = array order. `scripts/build.mjs` reads only this export, so
  * a new top-level function that is not added here becomes a ReferenceError in
  * the browser that `build.test.mjs`'s syntax check cannot see.
@@ -220,6 +371,12 @@ export const INLINE_RENDER_FNS = [
   scanBranchErrorHtml,
   jobsErrorBarHtml,
   jobsErrorText,
+  makeOnceCache,
+  elideSecret,
+  skillInstallCmd,
+  skillUnavailableHtml,
+  httpErrorMessage,
+  jobsBackoffMs,
 ];
 
 export {
@@ -234,4 +391,10 @@ export {
   scanBranchErrorHtml,
   jobsErrorBarHtml,
   jobsErrorText,
+  makeOnceCache,
+  elideSecret,
+  skillInstallCmd,
+  skillUnavailableHtml,
+  httpErrorMessage,
+  jobsBackoffMs,
 };

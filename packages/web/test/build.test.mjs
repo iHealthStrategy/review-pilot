@@ -199,3 +199,101 @@ test("loadJobs returns on 401 before it ever renders an error bar", async () => 
   const show = src.indexOf("showJobsError(e)");
   assert.ok(show > g, "the guard comes before the error bar is rendered");
 });
+
+test("the failure path of getSkillToken cannot regress to the old write-through cache", async () => {
+  // Source/artifact assertions, DELIBERATELY WEAKER than the unit tests in
+  // render-jobs.test.mjs: getSkillToken and its four call sites live inside
+  // build.mjs's template literal, so they cannot be imported and called. These
+  // pin the shape of the fix; the runtime proof that the branches are wired to
+  // the right containers is the one-off headless probe in the report.
+  const html = await readFile(resolve(root, "dist", "index.html"), "utf8");
+  const src = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
+
+  // 1. The old "cache whatever load() returned, fallback included" line is gone.
+  assert.doesNotMatch(
+    html,
+    /if \(!_skillTok\) _skillTok = await load\(/,
+    "the fallback-caching getSkillToken must not survive",
+  );
+  // 2. ...and the cache is fed by api(), not load(): load() swallows the
+  //    exception, so a cache built on it would store failure as success.
+  assert.match(html, /makeOnceCache\(\(\) => api\("\/api\/auth\/skill-token"\)\)/);
+  // 3. The third skillInstallCmd branch — a copyable curl with no auth header,
+  //    which the server answers with 401 every time — must not come back.
+  assert.doesNotMatch(html, /'curl -fsSL ' \+ url/, "the un-authenticated branch is gone");
+  // 4. All three failure branches render the notice block.
+  assert.equal(
+    src.split("skillUnavailableHtml()").length - 1,
+    3,
+    "renderTokens / renderRulesets / renderIntegrations each branch on null",
+  );
+  // 5. Every call passes an origin. This is the slip that nearly shipped: a
+  //    call site left on two arguments renders `curl … undefined/skill/…`.
+  const calls = [...src.matchAll(/skillInstallCmd\(([^)]*)\)/g)].filter(
+    (m) => !m[1].includes("=>"),
+  );
+  assert.equal(calls.length, 4, "all four call sites are still accounted for");
+  for (const m of calls) {
+    assert.equal(m[1].split(",").length, 3, `origin missing: ${m[0]}`);
+  }
+  // 6. renderIntegrations must pass location.origin, NOT its local `o`: there
+  //    `o` is esc(location.origin), and installBlocks escapes the command
+  //    again, so `o` would put a double-escaped URL in data-copy. In
+  //    renderRulesets `o` IS location.origin, so passing it there is correct.
+  //    Scoped to one function body each, or the other call sites answer for it.
+  const bodyOf = (name) => {
+    const i = src.indexOf(`async function ${name}(`);
+    assert.ok(i >= 0, `${name} still exists`);
+    const j = src.indexOf("\n      async function ", i + 1);
+    return src.slice(i, j > 0 ? j : src.length);
+  };
+  const integrations = bodyOf("renderIntegrations");
+  assert.match(integrations, /const o = esc\(location\.origin\)/, "premise of this check");
+  assert.match(integrations, /skillInstallCmd\(skill, h, location\.origin\)/);
+  assert.doesNotMatch(
+    integrations,
+    /skillInstallCmd\(skill, h, o\)/,
+    "renderIntegrations's `o` is esc()'d — passing it double-escapes data-copy",
+  );
+  const rulesets = bodyOf("renderRulesets");
+  assert.match(rulesets, /const o = location\.origin;/, "premise of this check");
+  assert.match(rulesets, /skillInstallCmd\(skill, h, o\)/);
+});
+
+test("the 401 literal api() throws and loadJobs compares stays byte-identical", async () => {
+  // The two halves are coupled by a bare string; a typo on either side turns
+  // "the login gate is already up" into "render an HTTP banner over it".
+  const src = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
+  const thrown = 'throw new Error("unauthorized")';
+  const compared = 'e.message === "unauthorized"';
+  assert.equal(src.split(thrown).length - 1, 1, `exactly one ${thrown}`);
+  assert.equal(src.split(compared).length - 1, 1, `exactly one ${compared}`);
+  // And api()'s new message channel must not have swallowed the 401 path: the
+  // throw has to come before the !ok branch that calls httpErrorMessage.
+  assert.ok(
+    src.indexOf(thrown) < src.indexOf("httpErrorMessage(res.status"),
+    "the 401 early throw still precedes the generic error message",
+  );
+});
+
+test("api() routes every non-ok response through httpErrorMessage, raw text to console only", async () => {
+  const html = await readFile(resolve(root, "dist", "index.html"), "utf8");
+  assert.match(html, /throw new Error\(httpErrorMessage\(res\.status, detail, path\)\)/);
+  assert.doesNotMatch(
+    html,
+    /throw new Error\("HTTP " \+ res\.status/,
+    "the raw concatenation of the server's detail is gone",
+  );
+  assert.match(html, /console\.error\("api failed", path, res\.status, detail\)/);
+});
+
+test("the jobs backoff ladder is computed by the tested pure function", async () => {
+  const html = await readFile(resolve(root, "dist", "index.html"), "utf8");
+  assert.match(html, /const wait = jobsBackoffMs\(jobsFailStreak\)/);
+  assert.match(html, /jobsSkipUntil = wait \? Date\.now\(\) \+ wait : 0/);
+  assert.doesNotMatch(
+    html,
+    /jobsFailStreak >= 3 \? Date\.now\(\) \+ 60000/,
+    "the untestable nested ternary is gone",
+  );
+});

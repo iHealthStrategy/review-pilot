@@ -631,7 +631,7 @@ const html = `<!doctype html>
       let rolesManagedExt = false;
       const ROLE_LABEL = { viewer: "游客(只读)", member: "成员(可写)", admin: "管理员" };
       function token() { return localStorage.getItem("rp_session") || ""; }
-      function setToken(t) { _skillTok = undefined; if (t) localStorage.setItem("rp_session", t); else localStorage.removeItem("rp_session"); }
+      function setToken(t) { _skillTokCache.invalidate(); if (t) localStorage.setItem("rp_session", t); else localStorage.removeItem("rp_session"); }
       function canWrite() { return me && (me.role === "member" || me.role === "admin"); }
       function isAdmin() { return me && me.role === "admin"; }
       function headers(extra) {
@@ -648,7 +648,8 @@ const html = `<!doctype html>
         if (!res.ok) {
           let detail = "";
           try { detail = (await res.json()).error || ""; } catch {}
-          throw new Error("HTTP " + res.status + (detail ? ": " + detail : "") + " for " + path);
+          console.error("api failed", path, res.status, detail); // raw text: console only
+          throw new Error(httpErrorMessage(res.status, detail, path));
         }
         return res.status === 204 ? null : res.json();
       }
@@ -946,13 +947,14 @@ const html = `<!doctype html>
 
       // --- Account: skill-access token + personal access tokens ---
       // The caller's always-available skill token (env admin → configured
-      // ADMIN_TOKEN; DB user → derived rsk_ token). Cached for the session so
-      // every install command on every page can be built with a real token.
-      let _skillTok;
-      async function getSkillToken() {
-        if (!_skillTok) _skillTok = await load("/api/auth/skill-token", { kind: "user", token: "", configured: false });
-        return _skillTok;
-      }
+      // ADMIN_TOKEN; DB user → derived rsk_ token). Cached for the session on
+      // SUCCESS ONLY: a failure returns null and leaves the cache empty, so the
+      // next page tries again instead of serving a token that does not exist
+      // for the rest of the session. Note api(), not load() — load() swallows
+      // the exception and hands back a fallback, which the cache would happily
+      // store as a success.
+      const _skillTokCache = makeOnceCache(() => api("/api/auth/skill-token"));
+      async function getSkillToken() { return _skillTokCache.get(); }
       // The agent hosts we ship a skill build for. Each gets its own installer
       // route because the skills directory and the MCP registration differ.
       const SKILL_HOSTS = [
@@ -960,23 +962,11 @@ const html = `<!doctype html>
         { id: "codex", label: "Codex", dir: "~/.codex/skills/ + ~/.agents/skills/" },
         { id: "cursor", label: "Cursor", dir: "~/.cursor/skills/" },
       ];
-      // The one-line install command for one host — ALWAYS carries a token when
-      // available (admin without ADMIN_TOKEN configured → an honest placeholder).
-      // An install command carries a full bearer token — 80+ characters that blow
-      // the block past the viewport and read as noise. DISPLAY it abbreviated;
-      // the copy button and the tooltip still carry the real command.
-      function elideSecret(cmd) {
-        return String(cmd).replace(
-          /Bearer (\S{28,})/g,
-          (_m, tok) => "Bearer " + tok.slice(0, 12) + "…" + tok.slice(-6),
-        );
-      }
-      function skillInstallCmd(skill, host) {
-        const url = location.origin + "/skill/" + (host || "claude") + "/install.sh";
-        if (skill && skill.token) return 'curl -fsSL -H "Authorization: Bearer ' + skill.token + '" ' + url + ' | sh';
-        if (skill && skill.kind === "admin") return 'curl -fsSL -H "Authorization: Bearer <ADMIN_TOKEN>" ' + url + ' | sh';
-        return 'curl -fsSL ' + url + ' | sh';
-      }
+      // elideSecret and skillInstallCmd now live in src/render-jobs.mjs and are
+      // inlined from there, so they are unit-tested rather than trapped in this
+      // template literal. skillInstallCmd returns null when there is no token
+      // to put in the command, and every caller below branches on that.
+
       // One labelled command block per host. cmdFor(hostId) builds the command,
       // so the same layout serves the orchestrator skill and a single ruleset.
       function installBlocks(cmdFor) {
@@ -993,7 +983,7 @@ const html = `<!doctype html>
         ).join("") + "</span>";
       }
       function skillInstallCard(skill) {
-        const blocks = installBlocks((h) => skillInstallCmd(skill, h));
+        const blocks = installBlocks((h) => skillInstallCmd(skill, h, location.origin));
         if (skill.kind === "admin" && !skill.configured) {
           return \`<div class="card"><h3>① 安装本地 Skill</h3>
             <p class="muted">内置管理员账户的 skill 令牌来自服务端环境变量 <code>ADMIN_TOKEN</code>,但目前<b>未配置</b>。请在部署环境设置 <code>ADMIN_TOKEN</code> 并重启,这里就会自动填好命令;或用占位符手动替换。按你使用的 Agent 选一条:</p>
@@ -1010,9 +1000,13 @@ const html = `<!doctype html>
 
       async function renderTokens() {
         const skill = await getSkillToken();
-        const card = skillInstallCard(skill);
+        // null = the token could not be fetched. Replace the install card only;
+        // the personal-token table below is a separate concern and still works.
+        const card = skill
+          ? skillInstallCard(skill)
+          : '<div class="card"><h3>① 安装本地 Skill</h3>' + skillUnavailableHtml() + "</div>";
         // Env admin has no DB row → no personal-token table, just the install card.
-        if (skill.kind === "admin") {
+        if (skill && skill.kind === "admin") {
           document.querySelector("#tokens").innerHTML = card;
           addCopyButtons(document.querySelector("#tokens"));
           return;
@@ -1053,7 +1047,7 @@ const html = `<!doctype html>
           out.innerHTML =
             "✓ 令牌仅显示这一次,立即复制:<br/><code>" + esc(r.token) + "</code>"
             + "<br/><br/><b>一键安装已配置好的本地 Skill</b>(已内置此 token,装好即用、无需再配置)—— 按你使用的 Agent 选一条:"
-            + installBlocks((h) => skillInstallCmd({ token: r.token }, h));
+            + installBlocks((h) => skillInstallCmd({ token: r.token }, h, location.origin));
           addCopyButtons(out);
           f.reset();
           renderTokens();
@@ -1406,6 +1400,13 @@ const html = `<!doctype html>
       async function renderRulesets() {
         const o = location.origin;
         const skill = await getSkillToken(); // token baked into the install commands
+        // The whole of section ① swaps out on failure, heading included: leaving
+        // "命令已内置你的 token" standing above "取不到令牌" contradicts itself.
+        const installSection = skill
+          ? \`<h3>① 安装编排型 skill(只需一次,命令已内置你的 token)</h3>
+             <p class="muted">装一个本地 skill,之后就能让任意用户的公开规则集来 review 你的改动 —— 规则<strong>按项目</strong>管理、按改动文件<strong>本地按需</strong>加载,代码不外传。<b>按你使用的 Agent 选一条</b>,已内置你的 token,复制即用、装好即可自动沉淀规则:</p>
+             \${installBlocks((h) => skillInstallCmd(skill, h, o))}\`
+          : '<h3>① 安装编排型 skill</h3>' + skillUnavailableHtml();
         const mine = await load("/api/rulesets", []);
         const pub = await load("/api/rulesets?scope=public", []);
         // Everyone's rulesets, private included — admin-only on the server (403
@@ -1482,9 +1483,7 @@ const html = `<!doctype html>
         // The orchestrator skill: install once, then call anyone's public rules by handle.
         const orchestrator =
           \`<div class="card">
-             <h3>① 安装编排型 skill(只需一次,命令已内置你的 token)</h3>
-             <p class="muted">装一个本地 skill,之后就能让任意用户的公开规则集来 review 你的改动 —— 规则<strong>按项目</strong>管理、按改动文件<strong>本地按需</strong>加载,代码不外传。<b>按你使用的 Agent 选一条</b>,已内置你的 token,复制即用、装好即可自动沉淀规则:</p>
-             \${installBlocks((h) => skillInstallCmd(skill, h))}
+             \${installSection}
              <h3>② 在 Claude Code / Codex / Cursor 里直接说</h3>
              <pre><code>让 \${esc(myRef || "<名字>")} 帮我 review 我的改动</code></pre>
              <p class="muted">直接用<b>认证系统里的名字</b>即可(你的是 <code>\${esc(myRef || "(登录后可见)")}</code>)—— 把它告诉别人,他们就能用你的公开规则集来 review。姓名、handle、邮箱前缀都能识别,不必去记那串 id\${myHandle && myHandle !== myRef ? \`(你的 handle 是 <code>\${esc(shortId(myHandle))}</code>,也仍然可用)\` : ""}。</p>
@@ -1730,6 +1729,11 @@ const html = `<!doctype html>
       async function renderIntegrations() {
         const o = esc(location.origin);
         const skill = await getSkillToken(); // token baked into the install commands
+        // location.origin, NOT o: o is already esc()'d here, and installBlocks
+        // esc()s the command again — that would double-escape data-copy.
+        const installSection = skill
+          ? installBlocks((h) => skillInstallCmd(skill, h, location.origin))
+          : skillUnavailableHtml();
         document.querySelector("#integrations").innerHTML = \`
           <p class="muted">用上方创建的个人访问令牌(<code>rpat_…</code>)调用 REST API 或接入 MCP。令牌继承你的角色:viewer 只读,写操作(新建任务、触发扫描)需 member+(由管理员升级)。令牌只在创建时显示一次。</p>
 
@@ -1757,7 +1761,7 @@ curl \${o}/api/jobs      -H "Authorization: Bearer rpat_…"</pre>
 
           <h3>本地评审 Skill(Claude Code / Codex / Cursor)</h3>
           <p class="muted">在你本机的 Agent 里装一个本地评审 skill —— 与本服务<b>同一评审内核</b>,但完全在本地运行(由你本机的 Agent 执行,代码不出本机)。三条命令装的是同一套内核,只是安装目录与 MCP 注册方式随宿主不同,<b>按你使用的 Agent 选一条</b>;都<strong>已内置你的 token</strong>,复制运行即可、无需再配置:</p>
-          \${installBlocks((h) => skillInstallCmd(skill, h))}
+          \${installSection}
           <p class="muted">安装后在 Agent 里说「评审一下我的改动」即可:自动按工作区改动 / 分支差异 / 全项目评审;若本机装了 code-review-graph,会带上风险排序与测试缺口。也可直接查看各平台版本的原文:<code>\${o}/skill/claude/SKILL.md</code>、<code>\${o}/skill/codex/SKILL.md</code>、<code>\${o}/skill/cursor/SKILL.md</code>。</p>
           <p class="muted">这是<b>编排型</b> skill:还可以说「让 &lt;用户名&gt; 帮我 review 我的改动」—— 它会拉取该用户的公开规则集,并按改动文件<b>本地按需</b>加载相关规则(代码不出本机)。规则集的创建与发现见左侧「评审规则集」。</p>
         \`;
@@ -1916,8 +1920,10 @@ curl \${o}/api/jobs      -H "Authorization: Bearer rpat_…"</pre>
           console.error(e);                        // the raw message stays in the console
           jobsFailStreak += 1;
           // First failure waits for the normal 5s tick; then 15s, then 60s.
-          jobsSkipUntil = jobsFailStreak >= 3 ? Date.now() + 60000
-            : jobsFailStreak === 2 ? Date.now() + 15000 : 0;
+          const wait = jobsBackoffMs(jobsFailStreak);
+          // Keep the 0 as a literal 0: jobsSkipUntil = 0 means "do not skip",
+          // while Date.now() + 0 would put the next tick right on the boundary.
+          jobsSkipUntil = wait ? Date.now() + wait : 0;
           showJobsError(e);
           return;
         }
