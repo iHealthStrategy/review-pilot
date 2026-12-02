@@ -1,6 +1,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { INLINE_RENDER_FNS } from "../src/render-jobs.mjs";
 
 /**
  * Build the task-driven Web UI. Emits a single static `dist/index.html` with a
@@ -18,21 +19,13 @@ const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const distDir = resolve(root, "dist");
 const outFile = resolve(distDir, "index.html");
 
-// Mock data mirrors the server DTO shapes (see packages/server/src/api).
-const MOCK = {
-  jobs: [
-    {
-      id: "job_1",
-      engine: "claude-code",
-      status: "succeeded",
-      progress: 100,
-      pullRequest: { number: 7, title: "Add feature", url: "#" },
-      findings: [
-        { filePath: "src/new.ts", line: 1, severity: "minor", title: "Reviewed src/new.ts" },
-      ],
-    },
-  ],
-};
+// The jobs list renderers run in the browser and are imported by
+// `test/render-jobs.test.mjs` — the very same function objects, inlined here as
+// source, so there is no second copy that could drift from the tested one.
+const inlineRenderFns = INLINE_RENDER_FNS.map((f) => f.toString()).join("\n      ");
+if (/<\/script/i.test(inlineRenderFns)) {
+  throw new Error("render-jobs.mjs must not contain '</script': it would cut the inline script short");
+}
 
 const ENGINES = ["mock", "cursor", "claude-code", "claude-agent", "codex"];
 const PLATFORMS = ["github", "gitlab"];
@@ -559,10 +552,9 @@ const html = `<!doctype html>
       </div>
     </div>
 
-    <script id="mock-data" type="application/json">${JSON.stringify(MOCK)}</script>
     <script>
-      const MOCK = JSON.parse(document.getElementById("mock-data").textContent);
       const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+      ${inlineRenderFns}
 
       // Copy arbitrary text, falling back to a throwaway textarea where the
       // async clipboard API is unavailable (non-secure origins, old Safari).
@@ -639,7 +631,7 @@ const html = `<!doctype html>
       let rolesManagedExt = false;
       const ROLE_LABEL = { viewer: "游客(只读)", member: "成员(可写)", admin: "管理员" };
       function token() { return localStorage.getItem("rp_session") || ""; }
-      function setToken(t) { _skillTok = undefined; if (t) localStorage.setItem("rp_session", t); else localStorage.removeItem("rp_session"); }
+      function setToken(t) { _skillTokCache.invalidate(); if (t) localStorage.setItem("rp_session", t); else localStorage.removeItem("rp_session"); }
       function canWrite() { return me && (me.role === "member" || me.role === "admin"); }
       function isAdmin() { return me && me.role === "admin"; }
       function headers(extra) {
@@ -656,7 +648,8 @@ const html = `<!doctype html>
         if (!res.ok) {
           let detail = "";
           try { detail = (await res.json()).error || ""; } catch {}
-          throw new Error("HTTP " + res.status + (detail ? ": " + detail : "") + " for " + path);
+          console.error("api failed", path, res.status, detail); // raw text: console only
+          throw new Error(httpErrorMessage(res.status, detail, path));
         }
         return res.status === 204 ? null : res.json();
       }
@@ -768,20 +761,27 @@ const html = `<!doctype html>
       window.addEventListener("hashchange", () => showView(location.hash.slice(1)));
 
       function renderJobs(jobs) {
-        const rows = jobs.map((j) => {
-          const pr = j.pullRequest || {};
-          const findings = (j.findings || []).length;
-          return \`<tr class="clickable" data-job="\${esc(j.id)}"><td class="clip" title="#\${esc(pr.number ?? "?")} \${esc(pr.title ?? "")}">#\${esc(pr.number ?? "?")} \${esc(pr.title ?? "")}</td><td>\${esc(j.engine)}</td><td><span class="status \${esc(j.status)}">\${esc(j.status)}</span></td><td><div class="bar"><i style="width:\${Number(j.progress)||0}%"></i></div></td><td>\${findings} 个问题</td></tr>\`;
-        }).join("");
-        document.querySelector("#jobs").innerHTML =
-          jobs.length
-            ? \`<table><thead><tr><th>Pull Request</th><th>引擎</th><th>状态</th><th>进度</th><th>问题数</th></tr></thead><tbody>\${rows}</tbody></table>\`
-            : \`<p class="muted">暂无评审任务。\${canWrite() ? "点上方 <b>+ 新建任务</b>,或 POST /api/tasks。" : ""}</p>\`;
-        wrapTables(document.querySelector("#jobs"));
+        const host = document.querySelector("#jobs");
+        host.innerHTML = jobsTableHtml(jobs, { canWrite: canWrite(), now: Date.now() });
+        wrapTables(host);
         document.querySelectorAll('#jobs tr[data-job]').forEach((tr) => {
           // Drive the hash so an open job detail is restored on refresh.
           tr.onclick = () => { location.hash = "tasks/" + tr.getAttribute("data-job"); };
         });
+      }
+
+      // Replace the list with an error bar. When the bar is already up, only
+      // its wording changes — no DOM rebuild, so repeated failures neither
+      // flicker nor steal focus. The wording goes in as textContent, never as
+      // HTML. A later successful render replaces the whole block.
+      function showJobsError(err) {
+        if (!document.getElementById("jobs-error")) {
+          document.querySelector("#jobs").innerHTML = jobsErrorBarHtml();
+          document.getElementById("jobs-error-retry").onclick = () => {
+            jobsFailStreak = 0; jobsSkipUntil = 0; loadJobs();
+          };
+        }
+        document.getElementById("jobs-error-text").textContent = jobsErrorText(err);
       }
 
       async function showJob(id) {
@@ -794,9 +794,9 @@ const html = `<!doctype html>
         const retry = (job.status === "failed" && canWrite()) ? \`<button id="retry">重试任务</button>\` : "";
         el.innerHTML =
           \`<h2>任务 \${esc(job.id)} \${retry}</h2>\` +
-          \`<p class="muted">引擎 \${esc(job.engine)} · 状态 \${esc(job.status)} · 进度 \${Number(job.progress)||0}%\${job.error ? " · 错误: " + esc(job.error) : ""}</p>\` +
+          \`<p class="muted">引擎 \${esc(job.engine)} · 状态 \${esc(job.status)} · 进度 \${Number(job.progress)||0}%\${jobErrorHtml(job.error)}</p>\` +
           \`<h3>问题(\${(job.findings||[]).length})</h3><ul>\${findings || "<li class='muted'>无</li>"}</ul>\` +
-          \`<h3>日志</h3><pre>\${(job.logs||[]).map(esc).join("\\n") || "(无)"}</pre>\`;
+          \`<h3>日志</h3><pre>\${jobLogsHtml(job.logs)}</pre>\`;
         const rb = document.getElementById("retry");
         if (rb) rb.onclick = async () => {
           try { await api("/api/jobs/" + id + "/retry", { method: "POST" }); refresh(); }
@@ -902,7 +902,7 @@ const html = `<!doctype html>
         const head = \`<p class="muted">\${esc(r.repoFullName)} · \${esc(r.date)} · 共 \${r.totalFindings} 个问题，\${r.branches.length} 个分支</p>\`;
         const sections = (r.branches || []).map((b) => {
           if (b.error) {
-            return \`<h3>\${esc(b.branch)} <span class="muted">(\${b.commitCount} commits)</span> — <span class="sev sev-major">⚠️ 评审失败</span></h3><pre>\${esc(b.error)}</pre>\`;
+            return \`<h3>\${esc(b.branch)} <span class="muted">(\${b.commitCount} commits)</span> — <span class="sev sev-major">⚠️ 评审失败</span></h3>\${scanBranchErrorHtml(b.error)}\`;
           }
           const items = (b.findings || []).map((f) =>
             \`<li><span class="sev sev-\${esc(f.severity)}">[\${esc(f.severity)}]</span> <code>\${esc(f.filePath)}\${f.line ? ":" + esc(f.line) : ""}</code> — <b>\${esc(f.title)}</b><br/><span class="muted">\${esc(f.detail || "")}</span>\${f.suggestion ? "<br/>💡 " + esc(f.suggestion) : ""}</li>\`
@@ -947,13 +947,14 @@ const html = `<!doctype html>
 
       // --- Account: skill-access token + personal access tokens ---
       // The caller's always-available skill token (env admin → configured
-      // ADMIN_TOKEN; DB user → derived rsk_ token). Cached for the session so
-      // every install command on every page can be built with a real token.
-      let _skillTok;
-      async function getSkillToken() {
-        if (!_skillTok) _skillTok = await load("/api/auth/skill-token", { kind: "user", token: "", configured: false });
-        return _skillTok;
-      }
+      // ADMIN_TOKEN; DB user → derived rsk_ token). Cached for the session on
+      // SUCCESS ONLY: a failure returns null and leaves the cache empty, so the
+      // next page tries again instead of serving a token that does not exist
+      // for the rest of the session. Note api(), not load() — load() swallows
+      // the exception and hands back a fallback, which the cache would happily
+      // store as a success.
+      const _skillTokCache = makeOnceCache(() => api("/api/auth/skill-token"));
+      async function getSkillToken() { return _skillTokCache.get(); }
       // The agent hosts we ship a skill build for. Each gets its own installer
       // route because the skills directory and the MCP registration differ.
       const SKILL_HOSTS = [
@@ -961,23 +962,11 @@ const html = `<!doctype html>
         { id: "codex", label: "Codex", dir: "~/.codex/skills/ + ~/.agents/skills/" },
         { id: "cursor", label: "Cursor", dir: "~/.cursor/skills/" },
       ];
-      // The one-line install command for one host — ALWAYS carries a token when
-      // available (admin without ADMIN_TOKEN configured → an honest placeholder).
-      // An install command carries a full bearer token — 80+ characters that blow
-      // the block past the viewport and read as noise. DISPLAY it abbreviated;
-      // the copy button and the tooltip still carry the real command.
-      function elideSecret(cmd) {
-        return String(cmd).replace(
-          /Bearer (\S{28,})/g,
-          (_m, tok) => "Bearer " + tok.slice(0, 12) + "…" + tok.slice(-6),
-        );
-      }
-      function skillInstallCmd(skill, host) {
-        const url = location.origin + "/skill/" + (host || "claude") + "/install.sh";
-        if (skill && skill.token) return 'curl -fsSL -H "Authorization: Bearer ' + skill.token + '" ' + url + ' | sh';
-        if (skill && skill.kind === "admin") return 'curl -fsSL -H "Authorization: Bearer <ADMIN_TOKEN>" ' + url + ' | sh';
-        return 'curl -fsSL ' + url + ' | sh';
-      }
+      // elideSecret and skillInstallCmd now live in src/render-jobs.mjs and are
+      // inlined from there, so they are unit-tested rather than trapped in this
+      // template literal. skillInstallCmd returns null when there is no token
+      // to put in the command, and every caller below branches on that.
+
       // One labelled command block per host. cmdFor(hostId) builds the command,
       // so the same layout serves the orchestrator skill and a single ruleset.
       function installBlocks(cmdFor) {
@@ -994,7 +983,7 @@ const html = `<!doctype html>
         ).join("") + "</span>";
       }
       function skillInstallCard(skill) {
-        const blocks = installBlocks((h) => skillInstallCmd(skill, h));
+        const blocks = installBlocks((h) => skillInstallCmd(skill, h, location.origin));
         if (skill.kind === "admin" && !skill.configured) {
           return \`<div class="card"><h3>① 安装本地 Skill</h3>
             <p class="muted">内置管理员账户的 skill 令牌来自服务端环境变量 <code>ADMIN_TOKEN</code>,但目前<b>未配置</b>。请在部署环境设置 <code>ADMIN_TOKEN</code> 并重启,这里就会自动填好命令;或用占位符手动替换。按你使用的 Agent 选一条:</p>
@@ -1011,9 +1000,13 @@ const html = `<!doctype html>
 
       async function renderTokens() {
         const skill = await getSkillToken();
-        const card = skillInstallCard(skill);
+        // null = the token could not be fetched. Replace the install card only;
+        // the personal-token table below is a separate concern and still works.
+        const card = skill
+          ? skillInstallCard(skill)
+          : '<div class="card"><h3>① 安装本地 Skill</h3>' + skillUnavailableHtml() + "</div>";
         // Env admin has no DB row → no personal-token table, just the install card.
-        if (skill.kind === "admin") {
+        if (skill && skill.kind === "admin") {
           document.querySelector("#tokens").innerHTML = card;
           addCopyButtons(document.querySelector("#tokens"));
           return;
@@ -1054,7 +1047,7 @@ const html = `<!doctype html>
           out.innerHTML =
             "✓ 令牌仅显示这一次,立即复制:<br/><code>" + esc(r.token) + "</code>"
             + "<br/><br/><b>一键安装已配置好的本地 Skill</b>(已内置此 token,装好即用、无需再配置)—— 按你使用的 Agent 选一条:"
-            + installBlocks((h) => skillInstallCmd({ token: r.token }, h));
+            + installBlocks((h) => skillInstallCmd({ token: r.token }, h, location.origin));
           addCopyButtons(out);
           f.reset();
           renderTokens();
@@ -1407,6 +1400,13 @@ const html = `<!doctype html>
       async function renderRulesets() {
         const o = location.origin;
         const skill = await getSkillToken(); // token baked into the install commands
+        // The whole of section ① swaps out on failure, heading included: leaving
+        // "命令已内置你的 token" standing above "取不到令牌" contradicts itself.
+        const installSection = skill
+          ? \`<h3>① 安装编排型 skill(只需一次,命令已内置你的 token)</h3>
+             <p class="muted">装一个本地 skill,之后就能让任意用户的公开规则集来 review 你的改动 —— 规则<strong>按项目</strong>管理、按改动文件<strong>本地按需</strong>加载,代码不外传。<b>按你使用的 Agent 选一条</b>,已内置你的 token,复制即用、装好即可自动沉淀规则:</p>
+             \${installBlocks((h) => skillInstallCmd(skill, h, o))}\`
+          : '<h3>① 安装编排型 skill</h3>' + skillUnavailableHtml();
         const mine = await load("/api/rulesets", []);
         const pub = await load("/api/rulesets?scope=public", []);
         // Everyone's rulesets, private included — admin-only on the server (403
@@ -1483,9 +1483,7 @@ const html = `<!doctype html>
         // The orchestrator skill: install once, then call anyone's public rules by handle.
         const orchestrator =
           \`<div class="card">
-             <h3>① 安装编排型 skill(只需一次,命令已内置你的 token)</h3>
-             <p class="muted">装一个本地 skill,之后就能让任意用户的公开规则集来 review 你的改动 —— 规则<strong>按项目</strong>管理、按改动文件<strong>本地按需</strong>加载,代码不外传。<b>按你使用的 Agent 选一条</b>,已内置你的 token,复制即用、装好即可自动沉淀规则:</p>
-             \${installBlocks((h) => skillInstallCmd(skill, h))}
+             \${installSection}
              <h3>② 在 Claude Code / Codex / Cursor 里直接说</h3>
              <pre><code>让 \${esc(myRef || "<名字>")} 帮我 review 我的改动</code></pre>
              <p class="muted">直接用<b>认证系统里的名字</b>即可(你的是 <code>\${esc(myRef || "(登录后可见)")}</code>)—— 把它告诉别人,他们就能用你的公开规则集来 review。姓名、handle、邮箱前缀都能识别,不必去记那串 id\${myHandle && myHandle !== myRef ? \`(你的 handle 是 <code>\${esc(shortId(myHandle))}</code>,也仍然可用)\` : ""}。</p>
@@ -1731,6 +1729,11 @@ const html = `<!doctype html>
       async function renderIntegrations() {
         const o = esc(location.origin);
         const skill = await getSkillToken(); // token baked into the install commands
+        // location.origin, NOT o: o is already esc()'d here, and installBlocks
+        // esc()s the command again — that would double-escape data-copy.
+        const installSection = skill
+          ? installBlocks((h) => skillInstallCmd(skill, h, location.origin))
+          : skillUnavailableHtml();
         document.querySelector("#integrations").innerHTML = \`
           <p class="muted">用上方创建的个人访问令牌(<code>rpat_…</code>)调用 REST API 或接入 MCP。令牌继承你的角色:viewer 只读,写操作(新建任务、触发扫描)需 member+(由管理员升级)。令牌只在创建时显示一次。</p>
 
@@ -1758,7 +1761,7 @@ curl \${o}/api/jobs      -H "Authorization: Bearer rpat_…"</pre>
 
           <h3>本地评审 Skill(Claude Code / Codex / Cursor)</h3>
           <p class="muted">在你本机的 Agent 里装一个本地评审 skill —— 与本服务<b>同一评审内核</b>,但完全在本地运行(由你本机的 Agent 执行,代码不出本机)。三条命令装的是同一套内核,只是安装目录与 MCP 注册方式随宿主不同,<b>按你使用的 Agent 选一条</b>;都<strong>已内置你的 token</strong>,复制运行即可、无需再配置:</p>
-          \${installBlocks((h) => skillInstallCmd(skill, h))}
+          \${installSection}
           <p class="muted">安装后在 Agent 里说「评审一下我的改动」即可:自动按工作区改动 / 分支差异 / 全项目评审;若本机装了 code-review-graph,会带上风险排序与测试缺口。也可直接查看各平台版本的原文:<code>\${o}/skill/claude/SKILL.md</code>、<code>\${o}/skill/codex/SKILL.md</code>、<code>\${o}/skill/cursor/SKILL.md</code>。</p>
           <p class="muted">这是<b>编排型</b> skill:还可以说「让 &lt;用户名&gt; 帮我 review 我的改动」—— 它会拉取该用户的公开规则集,并按改动文件<b>本地按需</b>加载相关规则(代码不出本机)。规则集的创建与发现见左侧「评审规则集」。</p>
         \`;
@@ -1897,10 +1900,41 @@ curl \${o}/api/jobs      -H "Authorization: Bearer rpat_…"</pre>
         });
       }
 
+      // The jobs list deliberately does not go through load(): when it fails the
+      // user has to see that it failed, not demo rows standing in for real ones.
+      // The backoff is scoped to this one call — the 5s setInterval below and
+      // the other loaders are untouched.
+      let jobsSkipUntil = 0;
+      let jobsFailStreak = 0;
+      async function loadJobs() {
+        if (Date.now() < jobsSkipUntil) return;   // still backing off; skip this tick
+        let jobs;
+        try {
+          jobs = await api("/api/jobs?limit=50");
+        } catch (e) {
+          // api() already cleared the token and raised the login gate on a 401,
+          // so the list sits behind an overlay; putting a load-failure banner on top of that
+          // would only mislead. Nor does it advance the backoff, which would
+          // otherwise swallow the first refresh after signing back in.
+          if (e && e.message === "unauthorized") return;
+          console.error(e);                        // the raw message stays in the console
+          jobsFailStreak += 1;
+          // First failure waits for the normal 5s tick; then 15s, then 60s.
+          const wait = jobsBackoffMs(jobsFailStreak);
+          // Keep the 0 as a literal 0: jobsSkipUntil = 0 means "do not skip",
+          // while Date.now() + 0 would put the next tick right on the boundary.
+          jobsSkipUntil = wait ? Date.now() + wait : 0;
+          showJobsError(e);
+          return;
+        }
+        jobsFailStreak = 0; jobsSkipUntil = 0;
+        renderJobs(jobs);
+      }
+
       async function refresh() {
         if (!me) return;
         renderSchedules(await load("/api/schedules", []));
-        renderJobs(await load("/api/jobs", MOCK.jobs));
+        await loadJobs();
         // Keep an open task detail's progress/logs fresh while polling.
         const [v, sub] = (location.hash.slice(1) || "").split("/");
         if (v === "tasks" && sub) showJob(sub);

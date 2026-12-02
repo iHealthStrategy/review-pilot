@@ -5,6 +5,9 @@ import { dirname, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+// The namespace, not named imports: the two loops below walk every exported
+// function, so nothing here needs updating when one is added.
+import * as RJ from "../src/render-jobs.mjs";
 
 const run = promisify(execFile);
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -34,11 +37,34 @@ test("web build emits a static index.html artifact", async () => {
   assert.match(html, /id="scan-modal"/);
   assert.match(html, /data-view-id/);
   assert.match(html, /lastScan/);
-  // Embedded mock data hydrates the UI standalone and hits the REST API at runtime.
-  assert.match(html, /id="mock-data"/);
+  // The page is fed only by the REST API; there is no built-in demo data to
+  // stand in for it when a call fails.
+  assert.doesNotMatch(html, /id="mock-data"/, "the build-time demo payload is gone");
+  assert.doesNotMatch(html, /Add feature/, "no demo PR title survives");
+  assert.doesNotMatch(html, /job_1/, "no demo job id survives");
+  assert.doesNotMatch(html, /MOCK\.jobs/, "no demo fallback at the call site");
+  assert.doesNotMatch(html, /\bMOCK\b/, "all three MOCK sites removed together");
   assert.match(html, /\/api\/tasks/);
   assert.match(html, /\/api\/jobs/);
   assert.match(html, /\/api\/schedules/);
+  // The jobs list asks for the most recent 50 rather than the whole table.
+  assert.match(html, /\/api\/jobs\?limit=50/);
+  // The jobs table and the error bar in the page are the very functions
+  // `render-jobs.test.mjs` exercises — inlined verbatim, not re-typed.
+  // Every registered function, not a hand-picked three: a function added to
+  // src/render-jobs.mjs and to INLINE_RENDER_FNS is covered here automatically.
+  for (const fn of RJ.INLINE_RENDER_FNS) {
+    assert.ok(
+      html.includes(fn.toString()),
+      `${fn.name} is inlined from src/render-jobs.mjs verbatim`,
+    );
+  }
+  // A failing jobs load shows an accessible error bar with a retry.
+  assert.match(html, /id="jobs-error"/);
+  assert.match(html, /id="jobs-error-retry"/);
+  assert.match(html, /aria-live="polite"/);
+  // The list gained a created-at and an error column.
+  assert.match(html, /<th>创建时间<\/th><th>错误<\/th>/);
   // State survives refresh: view restored from hash (with localStorage fallback),
   // open job detail encoded as #tasks/<id>, usage time range persisted.
   assert.match(html, /localStorage.getItem\("rp_view"\)/);
@@ -105,4 +131,169 @@ test("the embedded app script is syntactically valid JS", async () => {
   // `node --check` parses without executing; a syntax error rejects (non-zero).
   await run(process.execPath, ["--check", tmp]);
   await rm(tmp, { force: true });
+});
+
+test("every render-jobs function the page reaches has a definition in dist", async () => {
+  // t_2c073f8b: the inline script gets only what INLINE_RENDER_FNS lists. A
+  // function left off it is a ReferenceError in the browser that neither the
+  // `node --check` syntax test nor the verbatim-inlining loop above can see
+  // (the loop only walks the registered ones — it cannot miss what is missing).
+  //
+  // Two rules, and both are needed. Rule one alone would not catch the most
+  // likely slip: build.mjs references jobsTableHtml / jobsErrorBarHtml /
+  // jobsErrorText by name and nothing else, so escHtml, redactCreds,
+  // redactJobError, redactJobLogs and relTime are reached only indirectly.
+  const html = await readFile(resolve(root, "dist", "index.html"), "utf8");
+  const buildSrc = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
+  const names = Object.entries(RJ)
+    .filter(([, v]) => typeof v === "function")
+    .map(([k]) => k);
+  const referenced = new Set();
+  for (const n of names) {
+    const re = new RegExp(`\\b${n}\\b`);
+    // Rule one: named directly in the inline script.
+    if (re.test(buildSrc)) referenced.add(n);
+    // Rule two: called from the body of something already inlined.
+    for (const fn of RJ.INLINE_RENDER_FNS) {
+      if (fn.name !== n && re.test(fn.toString())) referenced.add(n);
+    }
+  }
+  // Guard against the scan itself silently finding nothing and passing.
+  assert.ok(referenced.size >= 6, `the reference scan found only ${referenced.size}`);
+  for (const n of referenced) {
+    assert.ok(
+      html.includes(`function ${n}(`),
+      `${n} is referenced but has no definition in dist/index.html — missing from INLINE_RENDER_FNS?`,
+    );
+  }
+});
+
+test("no second, unredacted rendering path survives in dist", async () => {
+  // Guards the other half of the fix: adding the redacting helper but leaving
+  // the old raw interpolation in place would pass every unit test.
+  const html = await readFile(resolve(root, "dist", "index.html"), "utf8");
+  assert.doesNotMatch(html, /esc\(job\.error\)/, "task detail must go through jobErrorHtml");
+  assert.doesNotMatch(html, /esc\(b\.error\)/, "scan detail must go through scanBranchErrorHtml");
+  assert.doesNotMatch(
+    html,
+    /job\.logs\s*\|\|\s*\[\]\)\.map\(esc\)/,
+    "the log pane must go through jobLogsHtml",
+  );
+});
+
+test("loadJobs returns on 401 before it ever renders an error bar", async () => {
+  // Source-level assertion, deliberately weaker than the runtime ones above:
+  // loadJobs lives inside build.mjs's template literal, so it cannot be
+  // imported and called. It pins settled decision 7 — api() already cleared
+  // the token and raised the login gate, so an HTTP banner on top of the
+  // overlay would only mislead, and advancing the backoff would swallow the
+  // first refresh after signing back in.
+  const src = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
+  const guard = 'if (e && e.message === "unauthorized") return;';
+  assert.equal(
+    src.split(guard).length - 1,
+    1,
+    "exactly one 401 early-return guard",
+  );
+  const g = src.indexOf(guard);
+  const show = src.indexOf("showJobsError(e)");
+  assert.ok(show > g, "the guard comes before the error bar is rendered");
+});
+
+test("the failure path of getSkillToken cannot regress to the old write-through cache", async () => {
+  // Source/artifact assertions, DELIBERATELY WEAKER than the unit tests in
+  // render-jobs.test.mjs: getSkillToken and its four call sites live inside
+  // build.mjs's template literal, so they cannot be imported and called. These
+  // pin the shape of the fix; the runtime proof that the branches are wired to
+  // the right containers is the one-off headless probe in the report.
+  const html = await readFile(resolve(root, "dist", "index.html"), "utf8");
+  const src = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
+
+  // 1. The old "cache whatever load() returned, fallback included" line is gone.
+  assert.doesNotMatch(
+    html,
+    /if \(!_skillTok\) _skillTok = await load\(/,
+    "the fallback-caching getSkillToken must not survive",
+  );
+  // 2. ...and the cache is fed by api(), not load(): load() swallows the
+  //    exception, so a cache built on it would store failure as success.
+  assert.match(html, /makeOnceCache\(\(\) => api\("\/api\/auth\/skill-token"\)\)/);
+  // 3. The third skillInstallCmd branch — a copyable curl with no auth header,
+  //    which the server answers with 401 every time — must not come back.
+  assert.doesNotMatch(html, /'curl -fsSL ' \+ url/, "the un-authenticated branch is gone");
+  // 4. All three failure branches render the notice block.
+  assert.equal(
+    src.split("skillUnavailableHtml()").length - 1,
+    3,
+    "renderTokens / renderRulesets / renderIntegrations each branch on null",
+  );
+  // 5. Every call passes an origin. This is the slip that nearly shipped: a
+  //    call site left on two arguments renders `curl … undefined/skill/…`.
+  const calls = [...src.matchAll(/skillInstallCmd\(([^)]*)\)/g)].filter(
+    (m) => !m[1].includes("=>"),
+  );
+  assert.equal(calls.length, 4, "all four call sites are still accounted for");
+  for (const m of calls) {
+    assert.equal(m[1].split(",").length, 3, `origin missing: ${m[0]}`);
+  }
+  // 6. renderIntegrations must pass location.origin, NOT its local `o`: there
+  //    `o` is esc(location.origin), and installBlocks escapes the command
+  //    again, so `o` would put a double-escaped URL in data-copy. In
+  //    renderRulesets `o` IS location.origin, so passing it there is correct.
+  //    Scoped to one function body each, or the other call sites answer for it.
+  const bodyOf = (name) => {
+    const i = src.indexOf(`async function ${name}(`);
+    assert.ok(i >= 0, `${name} still exists`);
+    const j = src.indexOf("\n      async function ", i + 1);
+    return src.slice(i, j > 0 ? j : src.length);
+  };
+  const integrations = bodyOf("renderIntegrations");
+  assert.match(integrations, /const o = esc\(location\.origin\)/, "premise of this check");
+  assert.match(integrations, /skillInstallCmd\(skill, h, location\.origin\)/);
+  assert.doesNotMatch(
+    integrations,
+    /skillInstallCmd\(skill, h, o\)/,
+    "renderIntegrations's `o` is esc()'d — passing it double-escapes data-copy",
+  );
+  const rulesets = bodyOf("renderRulesets");
+  assert.match(rulesets, /const o = location\.origin;/, "premise of this check");
+  assert.match(rulesets, /skillInstallCmd\(skill, h, o\)/);
+});
+
+test("the 401 literal api() throws and loadJobs compares stays byte-identical", async () => {
+  // The two halves are coupled by a bare string; a typo on either side turns
+  // "the login gate is already up" into "render an HTTP banner over it".
+  const src = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
+  const thrown = 'throw new Error("unauthorized")';
+  const compared = 'e.message === "unauthorized"';
+  assert.equal(src.split(thrown).length - 1, 1, `exactly one ${thrown}`);
+  assert.equal(src.split(compared).length - 1, 1, `exactly one ${compared}`);
+  // And api()'s new message channel must not have swallowed the 401 path: the
+  // throw has to come before the !ok branch that calls httpErrorMessage.
+  assert.ok(
+    src.indexOf(thrown) < src.indexOf("httpErrorMessage(res.status"),
+    "the 401 early throw still precedes the generic error message",
+  );
+});
+
+test("api() routes every non-ok response through httpErrorMessage, raw text to console only", async () => {
+  const html = await readFile(resolve(root, "dist", "index.html"), "utf8");
+  assert.match(html, /throw new Error\(httpErrorMessage\(res\.status, detail, path\)\)/);
+  assert.doesNotMatch(
+    html,
+    /throw new Error\("HTTP " \+ res\.status/,
+    "the raw concatenation of the server's detail is gone",
+  );
+  assert.match(html, /console\.error\("api failed", path, res\.status, detail\)/);
+});
+
+test("the jobs backoff ladder is computed by the tested pure function", async () => {
+  const html = await readFile(resolve(root, "dist", "index.html"), "utf8");
+  assert.match(html, /const wait = jobsBackoffMs\(jobsFailStreak\)/);
+  assert.match(html, /jobsSkipUntil = wait \? Date\.now\(\) \+ wait : 0/);
+  assert.doesNotMatch(
+    html,
+    /jobsFailStreak >= 3 \? Date\.now\(\) \+ 60000/,
+    "the untestable nested ternary is gone",
+  );
 });

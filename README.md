@@ -121,6 +121,13 @@ A single server (`packages/server/src/app.ts`) dispatches by path prefix:
   POSTing the result to `callback.url` when done (see "Result callback").
 - `GET /api/jobs`, `GET /api/jobs/:id`, `GET /api/jobs/:id/findings` — review
   jobs (PR mode) with progress/logs and the structured findings the Web UI renders.
+  `GET /api/jobs` additionally takes an optional `?limit=N` — "the N most recent"
+  (sorted by `createdAt`, newest first); `N` is an integer in `1..200` and
+  anything else returns `400`. Omit it — or send it empty, which counts as
+  absent — and the response is unsorted and untruncated, exactly as before.
+  Each job in the **list** also carries two read-only derived fields:
+  `pullRequest` — `{number, title, url}`, or `null` when the PR row is gone —
+  and `findingsCount`.
 - `POST /api/jobs/:id/retry` — requeue a failed job (the worker drain re-runs it).
 - `GET/POST /api/schedules`, `GET/PUT/DELETE /api/schedules/:id`,
   `POST /api/schedules/:id/run` — scheduled daily scans (see below).
