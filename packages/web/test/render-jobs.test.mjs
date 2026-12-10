@@ -410,6 +410,36 @@ test("makeOnceCache: a cached falsy value still counts as cached", async () => {
   assert.equal(calls, 1);
 });
 
+test("makeOnceCache: a fetch in flight when invalidate() lands is discarded, not cached", async () => {
+  // Change account or sign out and the old token's request may still be in
+  // the air. However late it lands, it must not write the previous account's
+  // value back, or every page after it renders an install command carrying
+  // the old account's token.
+  const defer = () => { let r; const p = new Promise((res) => (r = res)); return { p, r }; };
+  let calls = 0; const pending = [];
+  const c = makeOnceCache(() => { calls += 1; const d = defer(); pending.push(d); return d.p; });
+  const inFlight = c.get();
+  c.invalidate();                       // account changed
+  pending[0].r({ token: "OLD" });       // only now does the old request land
+  assert.equal(await inFlight, null, "a superseded fetch must not hand back the old value");
+  const next = c.get();
+  assert.equal(calls, 2, "the cache must be empty, so the next get() refetches");
+  pending[1].r({ token: "NEW" });
+  assert.deepEqual(await next, { token: "NEW" });
+  assert.deepEqual(await c.get(), { token: "NEW" });
+  assert.equal(calls, 2, "the new value is cached normally");
+});
+
+test("makeOnceCache: without an invalidate in between, a slow fetch still caches", async () => {
+  // The guard keys on invalidate(), not on how long the fetch took: slowness
+  // alone must not stop a result being cached.
+  let calls = 0;
+  const c = makeOnceCache(async () => { calls += 1; await new Promise((r) => setTimeout(r, 5)); return { token: "t" }; });
+  assert.deepEqual(await c.get(), { token: "t" });
+  assert.deepEqual(await c.get(), { token: "t" });
+  assert.equal(calls, 1);
+});
+
 test("skillInstallCmd: a real token becomes an Authorization header", () => {
   const cmd = skillInstallCmd({ kind: "user", token: "rsk_abc", configured: true }, "codex", "https://rp.example");
   assert.ok(cmd.includes('-H "Authorization: Bearer rsk_abc"'));
