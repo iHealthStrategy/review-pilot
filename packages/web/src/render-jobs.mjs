@@ -265,7 +265,9 @@ function makeOnceCache(fetcher) {
 /**
  * An install command carries a full bearer token — 80+ characters that blow
  * the block past the viewport and read as noise. DISPLAY it abbreviated; the
- * copy button and the tooltip still carry the real command.
+ * copy button (data-copy) still carries the real command, the tooltip does
+ * NOT — a tooltip is pure display, and it leaked the token on hover, in
+ * screenshots and into the accessibility tree.
  */
 function elideSecret(cmd) {
   return String(cmd).replace(
@@ -279,10 +281,14 @@ function elideSecret(cmd) {
  * and the command itself. The grid around it stays in build.mjs — only the
  * single block moved here, so this function has no free variables.
  *
- * data-copy carries the REAL command; the block shows the short form.
+ * data-copy carries the REAL command; the block and the tooltip both show
+ * the short form.
  */
 function installBlockHtml(label, dir, cmd) {
-  return `<div class="inst"><label>${escHtml(label)}<span class="inst-dir">${escHtml(dir)}</span></label><pre data-copy="${escHtml(cmd)}" title="${escHtml(cmd)}">${escHtml(elideSecret(cmd))}</pre></div>`;
+  // One variable feeds both, so the tooltip cannot drift back to the full
+  // command without the visible text drifting with it.
+  const shown = elideSecret(cmd);
+  return `<div class="inst"><label>${escHtml(label)}<span class="inst-dir">${escHtml(dir)}</span></label><pre data-copy="${escHtml(cmd)}" title="${escHtml(shown)}">${escHtml(shown)}</pre></div>`;
 }
 
 /**

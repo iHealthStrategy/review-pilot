@@ -116,7 +116,33 @@ test("layout: one line per cell, and nothing but a scroll container scrolls side
   assert.match(html, /function elideSecret/);
   assert.match(html, /<pre data-copy="/);
   assert.match(html, /pre\.dataset\.copy \|\| pre\.innerText/);
+  // ...and the tooltip no longer carries the raw command. Both the baseline
+  // form title="${esc(cmd)}" (back when the block was inline in build.mjs)
+  // and the un-fixed extracted form title="${escHtml(cmd)}" must be gone;
+  // only the elided value may remain. Exact forms, never a prefix like
+  // title="${esc( — 22 other title="${esc(...)}" in the page are none of
+  // this round's business (author, branches, call, project, v, r.name,
+  // pr.title, ...): not one of them carries a token. Count with
+  //   grep -o 'title="${esc([^)]*)}"' dist/index.html | wc -l
+  assert.ok(!html.includes('title="${esc(cmd)}"'), "the tooltip must not carry the raw command");
+  assert.ok(!html.includes('title="${escHtml(cmd)}"'), "the tooltip must not carry the raw command");
+  assert.match(html, /title="\$\{escHtml\(shown\)\}"/);
+  assert.match(html, /function installBlockHtml\(/);
   assert.match(html, /pre code \{[^}]*word-break: normal/);
+});
+
+test("the install block template lives in installBlockHtml only", async () => {
+  // Source assertions, DELIBERATELY WEAKER than the unit tests in
+  // render-jobs.test.mjs: they stop the template being pasted back inline
+  // (which would route around the fix), but not a version that is wired up
+  // wrongly and still renders the token. The runtime proof is the one-off
+  // headless probe in the report.
+  const buildSrc = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
+  assert.ok(
+    !buildSrc.includes('<div class="inst"><label>'),
+    "the inst template must live in installBlockHtml only",
+  );
+  assert.match(buildSrc, /return installBlockHtml\(h\.label, h\.dir, cmd\);/);
 });
 
 test("the embedded app script is syntactically valid JS", async () => {

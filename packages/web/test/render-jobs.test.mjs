@@ -577,7 +577,7 @@ test("httpErrorMessage: a missing detail or path does not render 'undefined'", (
 });
 
 test("elideSecret: the DISPLAYED command abbreviates the token it carries", () => {
-  // build.mjs renders <pre data-copy="<real cmd>" title="<real cmd>">elideSecret(cmd)</pre>:
+  // build.mjs renders <pre data-copy="<real cmd>" title="<elided cmd>">elideSecret(cmd)</pre>:
   // the copy button must keep the working command, the visible text must not
   // run 80 characters off the edge of the block.
   const tok = "rsk_" + "a".repeat(40);
@@ -636,14 +636,31 @@ const instRawAttrs = (html) =>
   Object.fromEntries([...html.matchAll(/([\w-]+)="([^"]*)"/g)].map((m) => [m[1], m[2]]));
 const instVisible = (html) => instUnesc(html.split("</pre>")[0].split(">").pop());
 
-// This one pins the state BEFORE the fix: the tooltip carries the full
-// plaintext command. The next commit replaces it whole with the opposite
-// assertion ("never the full token") — keeping it alone in its own test
-// makes that flip a one-test diff.
-test("installBlockHtml: title currently carries the FULL command (pre-fix snapshot)", () => {
-  const a = instAttrs(installBlockHtml("Claude Code", "~/.claude/skills/", INST_CMD));
-  assert.equal(a.title, INST_CMD);
-  assert.ok(a.title.includes(INST_TOK));
+test("installBlockHtml: the tooltip carries the elided command, never the full token", () => {
+  const html = installBlockHtml("Claude Code", "~/.claude/skills/", INST_CMD);
+  const a = instAttrs(html);
+  // One rule, no alternatives: title === visible text === elideSecret(cmd).
+  assert.equal(a.title, elideSecret(INST_CMD));
+  assert.equal(a.title, instVisible(html));
+  assert.ok(!a.title.includes(INST_TOK));
+  // Structural, not a substring check: every title attribute in the returned
+  // string has to pass, however many the block grows.
+  for (const m of html.matchAll(/title="([^"]*)"/g)) {
+    assert.doesNotMatch(instUnesc(m[1]), /Bearer \S{28,}/, `tooltip still carries a full token: ${m[1]}`);
+  }
+});
+
+// At build.mjs:1050 (the card shown right after minting a personal token) the
+// tooltip is shorter than something already on screen: build.mjs:1048 prints
+// the whole token in a <code>. That is deliberate, not an oversight — the
+// full token comes from that <code>, the full command from the copy button,
+// and the tooltip was never either. Pinned so it is not "fixed" back later.
+test("installBlockHtml: a freshly minted rpat_ token is elided in the tooltip too", () => {
+  const tok = "rpat_" + "b".repeat(40);
+  const cmd = 'curl -H "Authorization: Bearer ' + tok + '" https://o/x';
+  const a = instAttrs(installBlockHtml("Codex", "~/.codex/skills/", cmd));
+  assert.ok(!a.title.includes(tok));
+  assert.ok(a["data-copy"].includes(tok)); // required by copy; accepted residual exposure
 });
 
 test("installBlockHtml: data-copy keeps the working command, the body is elided", () => {
