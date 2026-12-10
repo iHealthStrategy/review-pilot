@@ -275,6 +275,17 @@ function elideSecret(cmd) {
 }
 
 /**
+ * One labelled install-command block: the host label, where the skill lands,
+ * and the command itself. The grid around it stays in build.mjs — only the
+ * single block moved here, so this function has no free variables.
+ *
+ * data-copy carries the REAL command; the block shows the short form.
+ */
+function installBlockHtml(label, dir, cmd) {
+  return `<div class="inst"><label>${escHtml(label)}<span class="inst-dir">${escHtml(dir)}</span></label><pre data-copy="${escHtml(cmd)}" title="${escHtml(cmd)}">${escHtml(elideSecret(cmd))}</pre></div>`;
+}
+
+/**
  * The one-line install command for one agent host, or `null` when there is no
  * token to put in it.
  *
@@ -373,6 +384,7 @@ export const INLINE_RENDER_FNS = [
   jobsErrorText,
   makeOnceCache,
   elideSecret,
+  installBlockHtml,
   skillInstallCmd,
   skillUnavailableHtml,
   httpErrorMessage,
@@ -393,6 +405,7 @@ export {
   jobsErrorText,
   makeOnceCache,
   elideSecret,
+  installBlockHtml,
   skillInstallCmd,
   skillUnavailableHtml,
   httpErrorMessage,

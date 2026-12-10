@@ -972,8 +972,7 @@ const html = `<!doctype html>
       function installBlocks(cmdFor) {
         return '<div class="inst-grid">' + SKILL_HOSTS.map((h) => {
           const cmd = cmdFor(h.id);
-          // data-copy carries the REAL command; the block shows the short form.
-          return \`<div class="inst"><label>\${esc(h.label)}<span class="inst-dir">\${esc(h.dir)}</span></label><pre data-copy="\${esc(cmd)}" title="\${esc(cmd)}">\${esc(elideSecret(cmd))}</pre></div>\`;
+          return installBlockHtml(h.label, h.dir, cmd);
         }).join("") + "</div>";
       }
       // The same three commands as compact copy-only buttons (for table cells).
