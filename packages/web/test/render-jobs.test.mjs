@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import {
   elideSecret,
   httpErrorMessage,
+  installBlockHtml,
   jobErrorHtml,
   jobLogsHtml,
   jobsBackoffMs,
@@ -617,4 +618,57 @@ test("jobsBackoffMs: the three steps loadJobs actually uses", () => {
   assert.equal(jobsBackoffMs(3), 60000);
   assert.equal(jobsBackoffMs(4), 60000);
   assert.equal(jobsBackoffMs(99), 60000, "60s is the ceiling");
+});
+
+// ---- installBlockHtml ----
+const INST_TOK = "rsk_" + "a".repeat(40);
+const INST_CMD = 'curl -fsSL -H "Authorization: Bearer ' + INST_TOK + '" https://o/skill/claude/install.sh | sh';
+// Attribute values come back HTML-escaped, so decode them: what the browser
+// hands code back from `el.title` / `el.dataset.copy` is the decoded value,
+// and that is the thing these tests are about. `&amp;` is reversed last so a
+// literal "&quot;" in the command is not decoded twice.
+const instUnesc = (v) => v
+  .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"')
+  .replace(/&#39;/g, "'").replace(/&amp;/g, "&");
+const instAttrs = (html) =>
+  Object.fromEntries([...html.matchAll(/([\w-]+)="([^"]*)"/g)].map((m) => [m[1], instUnesc(m[2])]));
+const instRawAttrs = (html) =>
+  Object.fromEntries([...html.matchAll(/([\w-]+)="([^"]*)"/g)].map((m) => [m[1], m[2]]));
+const instVisible = (html) => instUnesc(html.split("</pre>")[0].split(">").pop());
+
+// This one pins the state BEFORE the fix: the tooltip carries the full
+// plaintext command. The next commit replaces it whole with the opposite
+// assertion ("never the full token") — keeping it alone in its own test
+// makes that flip a one-test diff.
+test("installBlockHtml: title currently carries the FULL command (pre-fix snapshot)", () => {
+  const a = instAttrs(installBlockHtml("Claude Code", "~/.claude/skills/", INST_CMD));
+  assert.equal(a.title, INST_CMD);
+  assert.ok(a.title.includes(INST_TOK));
+});
+
+test("installBlockHtml: data-copy keeps the working command, the body is elided", () => {
+  const html = installBlockHtml("Claude Code", "~/.claude/skills/", INST_CMD);
+  assert.equal(instAttrs(html)["data-copy"], INST_CMD);
+  assert.equal(instVisible(html), elideSecret(INST_CMD));
+  assert.ok(!instVisible(html).includes(INST_TOK));
+});
+
+test("installBlockHtml: label, dir and cmd are all escaped", () => {
+  const html = installBlockHtml('A&B<c>"d"', "~/'x'/&y/", `echo '<&">' && curl -H "Authorization: Bearer ${INST_TOK}" x`);
+  // No attribute was cut short by a quote: none of the five controlled
+  // characters may reach an attribute value as itself.
+  for (const [k, v] of Object.entries(instRawAttrs(html))) {
+    if (k === "class") continue;
+    assert.doesNotMatch(v, /[<>"']/, `${k} is not escaped: ${v}`);
+  }
+  assert.match(html, /<label>A&amp;B&lt;c&gt;&quot;d&quot;</);
+});
+
+// Existing behaviour, not a bug: skillInstallCmd may return null, and this
+// renders it as the literal "null". Whether that is reachable, and whether it
+// should change, is a separate round — this only pins what happens today.
+test('installBlockHtml: a null command renders the literal "null" (existing behaviour)', () => {
+  const a = instAttrs(installBlockHtml("x", "y", null));
+  assert.equal(a["data-copy"], "null");
+  assert.equal(instVisible(installBlockHtml("x", "y", null)), "null");
 });
