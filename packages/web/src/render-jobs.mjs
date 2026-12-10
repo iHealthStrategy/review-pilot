@@ -242,15 +242,26 @@ function jobsErrorText(err) {
 function makeOnceCache(fetcher) {
   let has = false;
   let value;
+  // Bumped by every invalidate(). A fetch that was already in flight when the
+  // account changed comes back holding the PREVIOUS account's value, so it
+  // compares the generation it started in against the current one and throws
+  // its result away instead of caching it for the rest of the session.
+  let gen = 0;
   return {
     async get() {
       if (has) return value;
+      const myGen = gen;
       let v;
       try {
         v = await fetcher();
       } catch (e) {
         return null;
       }
+      // Superseded: answer `null`, the same "didn't get one, try again next
+      // page" channel a failure uses, and leave the cache empty. Every caller
+      // already branches on null. Handing `v` back would render one account's
+      // install command with the previous account's token.
+      if (myGen !== gen) return null;
       value = v;
       has = true;
       return value;
@@ -258,6 +269,7 @@ function makeOnceCache(fetcher) {
     invalidate() {
       has = false;
       value = undefined;
+      gen += 1;
     },
   };
 }

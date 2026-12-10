@@ -244,6 +244,12 @@ test("the failure path of getSkillToken cannot regress to the old write-through 
   // 2. ...and the cache is fed by api(), not load(): load() swallows the
   //    exception, so a cache built on it would store failure as success.
   assert.match(html, /makeOnceCache\(\(\) => api\("\/api\/auth\/skill-token"\)\)/);
+  //    Changing account or logging out must invalidate it first, or the new
+  //    account keeps serving the previous account's skill token. Same weak
+  //    class as the rest of this test: it catches the line being deleted, not
+  //    a version wired to the wrong place. To become a runtime case once the
+  //    DOM harness exists.
+  assert.match(src, /function setToken\(t\) \{ _skillTokCache\.invalidate\(\)/);
   // 3. The third skillInstallCmd branch — a copyable curl with no auth header,
   //    which the server answers with 401 every time — must not come back.
   assert.doesNotMatch(html, /'curl -fsSL ' \+ url/, "the un-authenticated branch is gone");
