@@ -464,6 +464,19 @@ test("api() routes every non-ok response through httpErrorMessage, raw text to c
     "the raw concatenation of the server's detail is gone",
   );
   assert.match(html, /console\.error\("api failed", path, res\.status, detail\)/);
+
+  // A 2xx whose body is not JSON gets a fixed string too. `return await` and
+  // not `return res.json()`: the latter hands the caller the promise and the
+  // rejection sails straight past this try — the one way to write this change
+  // so that it looks applied and is not. The runtime judgement is in
+  // test/dom-tokens.test.mjs ("a create that gets a non-JSON 200...").
+  assert.match(html, /try \{ return await res\.json\(\); \}/);
+  assert.doesNotMatch(html, /return res\.status === 204 \? null : res\.json\(\)/);
+  // Nothing of the response, and not even the status, is interpolated: this
+  // text lands verbatim on all 16 e.message sinks.
+  const thrown = /catch \{ throw new Error\("([^"]*)"\); \}/.exec(html);
+  assert.ok(thrown, "the parse-failure throw is still a single literal");
+  assert.doesNotMatch(thrown[1], /\$\{|" \+|\+ "/, `interpolated: ${thrown[1]}`);
 });
 
 test("the jobs backoff ladder is computed by the tested pure function", async () => {

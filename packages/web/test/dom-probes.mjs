@@ -228,8 +228,28 @@ export const TOKENS_PROBE = `
     catch (e) { out["s" + n] = { error: String((e && e.message) || e) }; }
   }
 
-  // Stage 7 (create a token) is added with the api() JSON-parse fix: without
-  // it there is nothing yet to judge there.
+  // ---- stage 7: create a token, and the server answers 200 with a body
+  // that is not JSON. This is the one sink where api()'s parse failure is
+  // actually visible: #token-result is written with out.textContent =
+  // "\u2717 " + e.message, one of the 16 places in build.mjs that put an
+  // exception's own message on screen.
+  try {
+    await fetch("/__probe/stage?s=7");
+    const f = document.getElementById("token-form");
+    f.name.value = "probe-fake";
+    const outEl = document.getElementById("token-result");
+    outEl.textContent = "";
+    // dispatchEvent, NOT requestSubmit(): #token-form sits in a modal that is
+    // display:none, and requestSubmit runs HTML validation, which throws on a
+    // required field that cannot be focused.
+    f.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
+    await until(
+      () => document.getElementById("token-result").textContent !== "",
+      8000,
+      "#token-result",
+    );
+    out.s7 = { resultText: document.getElementById("token-result").textContent, found: true };
+  } catch (e) { out.s7 = { error: String((e && e.message) || e) }; }
 
   try { out.s8 = await stage(8); }
   catch (e) { out.s8 = { error: String((e && e.message) || e) }; }

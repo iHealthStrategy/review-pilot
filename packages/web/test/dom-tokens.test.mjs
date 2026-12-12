@@ -28,6 +28,7 @@ const C200 = "CANARY200X";
 // must not hinge on the parser's error recovery.
 const C4XX = "<b data-probe=x>BOOM</b>";
 
+const CPOST = "CANARYPOST";
 const NOT_JSON = " <!DOCTYPE html><html>proxy</html>";
 
 // Obviously fake, and shaped like nothing real: no rp_ / rpat_ / rsk_ prefix,
@@ -48,7 +49,13 @@ function tokenRoutes() {
     // defaultRoutes answers kind:"admin", and renderTokens returns early for
     // admin (build.mjs:1008) — the whole branch below it would never run.
     "/api/auth/skill-token": () => ({ kind: "user", token: "SKILLTOKFAKE", configured: true }),
-    "/api/tokens": (_req, state) => {
+    "/api/tokens": (req, state) => {
+      // Creating a token: 200, and a body that is not JSON. The canary is at
+      // byte 0 because V8 quotes only the first ten characters of what it
+      // could not parse — placed any later it could leak unnoticed.
+      if (req.method === "POST") {
+        return rawResponse(200, "text/html; charset=utf-8", CPOST + NOT_JSON);
+      }
       switch (state.stage) {
         case 1: return [];
         case 2: return [FAKE_ROW];
@@ -224,6 +231,28 @@ test("a 401 leaves the login gate to it and paints no bar", async (t) => {
   assert.equal(s.table, true, "the previous stage's content is simply left alone");
 });
 
+/**
+ * The judgement for api() wrapping res.json().
+ *
+ * NOT the error bar: a SyntaxError and our fixed string both fail
+ * /^HTTP 5\d\d/ and /^HTTP 4\d\d/, land in jobsErrorText's else branch, and
+ * that branch never reads the message — so the bar reads identically either
+ * way and an assertion there could not tell them apart. The real channel is
+ * the 16 places that print e.message, and #token-result is one of them.
+ */
+test("a create that gets a non-JSON 200 reports a format error, not the body", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await getRun(gate.chrome);
+  assert.equal(r.done, true, `probe did not finish (title=${r.title}, error=${r.error})`);
+  const s = r.result.s7;
+  assert.equal(s.error, undefined, `s7 threw in the browser: ${s.error}`);
+  assert.equal(s.found, true);
+
+  assert.ok(!s.resultText.includes(CPOST), `the response body reached the screen: ${s.resultText}`);
+  assert.ok(s.resultText.includes("响应格式异常"), s.resultText);
+});
+
 // ---------------------------------------------------------------------------
 // Negative controls. One mutation each, so a red one names exactly which
 // judgement stopped holding, and every one asserts the probe FINISHED before
@@ -321,4 +350,35 @@ test("negative control: writing the bar's wording as innerHTML executes the 4xx 
   assert.equal(r.done, true, `the control's own run must finish too (title=${r.title}, error=${r.error})`);
   assert.equal(r.result.s5.error, undefined, `s5 threw: ${r.result.s5.error}`);
   assert.ok(r.result.s5.probeEls >= 1, "the server's wording really does become an element");
+});
+
+
+/**
+ * Mutation M4: api() hands res.json() back without the try.
+ *
+ * This control carries its own premise. If the mutated page did NOT put the
+ * canary on screen — say V8 one day stops quoting the input in its message —
+ * then the case above would be proving nothing, and it has to be reported
+ * that way rather than passing quietly.
+ */
+const M4 = {
+  file: (tree) => tree.buildMjs,
+  needle:
+    "        try { return await res.json(); }\n" +
+    '        catch { throw new Error("响应格式异常:服务返回的内容不是合法 JSON"); }',
+  replacement: "        return res.json();",
+};
+
+test("negative control: without the try, the response body is printed verbatim", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await runScenario(gate.chrome, "tok_m4", M4);
+
+  assert.equal(r.done, true, `the control's own run must finish too (title=${r.title}, error=${r.error})`);
+  assert.equal(r.result.s7.error, undefined, `s7 threw: ${r.result.s7.error}`);
+  assert.ok(
+    r.result.s7.resultText.includes(CPOST),
+    "the leak must actually reproduce, or the case above proves nothing: " +
+      r.result.s7.resultText,
+  );
 });

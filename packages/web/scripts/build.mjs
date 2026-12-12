@@ -651,7 +651,19 @@ const html = `<!doctype html>
           console.error("api failed", path, res.status, detail); // raw text: console only
           throw new Error(httpErrorMessage(res.status, detail, path));
         }
-        return res.status === 204 ? null : res.json();
+        if (res.status === 204) return null;
+        // A 2xx whose body is not JSON: a reverse proxy, a WAF, a captive
+        // portal. V8 puts the first ten characters of that body into the
+        // SyntaxError's message, and 16 places in this file put e.message
+        // straight on screen (9 alert, 7 out.textContent) — so the parse
+        // failure, not just the HTTP failure, is a channel the response body
+        // can travel out on. A fixed string carrying no fragment of it, the
+        // same discipline httpErrorMessage's 5xx branch follows. No status is
+        // interpolated either: this text reaches all 16 sinks verbatim.
+        // The await has to be INSIDE the try, or the rejection escapes it:
+        // returning the promise would hand the caller an un-caught rejection.
+        try { return await res.json(); }
+        catch { throw new Error("响应格式异常:服务返回的内容不是合法 JSON"); }
       }
       async function load(path, fallback) {
         try { return await api(path); } catch { return fallback; }
