@@ -776,12 +776,12 @@ const html = `<!doctype html>
       // HTML. A later successful render replaces the whole block.
       function showJobsError(err) {
         if (!document.getElementById("jobs-error")) {
-          document.querySelector("#jobs").innerHTML = jobsErrorBarHtml();
+          document.querySelector("#jobs").innerHTML = jobsErrorBarHtml("jobs");
           document.getElementById("jobs-error-retry").onclick = () => {
             jobsFailStreak = 0; jobsSkipUntil = 0; loadJobs();
           };
         }
-        document.getElementById("jobs-error-text").textContent = jobsErrorText(err);
+        document.getElementById("jobs-error-text").textContent = jobsErrorText(err, "jobs");
       }
 
       async function showJob(id) {
