@@ -9,8 +9,8 @@ import test, { after } from "node:test";
 import { strict as assert } from "node:assert";
 import { readFile } from "node:fs/promises";
 
-import { buildTree, domGate, makeTree, mutate, runProbe } from "./dom-harness.mjs";
-import { MAIN_PROBE, STUCK_PROBE } from "./dom-probes.mjs";
+import { buildTree, domGate, makeTree, mutate, rawResponse, runProbe } from "./dom-harness.mjs";
+import { MAIN_PROBE, RAW_PROBE, STUCK_PROBE } from "./dom-probes.mjs";
 
 /**
  * The harness's own self-check, and it goes first on purpose.
@@ -35,6 +35,64 @@ test("a run that never finished is not reported as done", async (t) => {
   assert.notEqual(r.title, "PROBE_DONE", "the title must still be the page's own");
   assert.equal(r.title, "boot");
   assert.equal(r.result, null, "and no result payload should have been parsed");
+});
+
+/**
+ * The raw-response sentinel's self-check, and it is the harness judging
+ * itself, so it comes before anything that relies on it.
+ *
+ * Two things are being held down:
+ *
+ *  1. a route configured with `rawResponse` really answers with that status
+ *     and that body, so a case can say "the backend returned 500 / returned a
+ *     200 that is not JSON" and mean it;
+ *  2. it does NOT go down the stub's own failure path. `state.unmatched` is
+ *     "the stub has no answer for this", every DOM case asserts it is empty,
+ *     and if a deliberate 500 were recorded there, every backend-failure case
+ *     in this repo would be red by construction and the obvious fix would be
+ *     to stop asserting `unmatched` at all.
+ *
+ * The second point has no line of code to delete — the raw branch simply does
+ * not touch `state.unmatched`. So the resident form of that control is the
+ * `unmatched` assertion below; the one-off mutation (push the path in the raw
+ * branch, watch this go red) is in the test report, not here, because
+ * `mutate()` only edits a copied BUILD tree and cannot reach this harness.
+ *
+ * No build: a minimal inline page is enough and keeps it under two seconds.
+ */
+test("a raw-response route answers verbatim and is not recorded as a stub hole", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+
+  const html =
+    "<!doctype html><html><head><title>boot</title></head><body><p>hi</p></body></html>";
+  const r = await runProbe({
+    chrome: gate.chrome,
+    html,
+    probe: RAW_PROBE,
+    cfg: {},
+    routes: {
+      "/api/raw500": () =>
+        rawResponse(500, "application/json", JSON.stringify({ error: "RAWCANARY" })),
+      "/api/plain": () => ({ ok: 1 }),
+    },
+  });
+
+  assert.equal(r.done, true, `probe did not finish (title=${r.title}, error=${r.error})`);
+  assert.deepEqual(r.unmatched, [], "a raw response must not travel the stub-broke channel");
+
+  assert.equal(r.result.raw.error, undefined, `the raw fetch threw: ${r.result.raw.error}`);
+  assert.equal(r.result.raw.found, true);
+  assert.equal(r.result.raw.status, 500, "the configured status, not the stub's own 500");
+  assert.equal(r.result.raw.contentType, "application/json");
+  assert.ok(r.result.raw.body.includes("RAWCANARY"), "the body arrives byte for byte");
+
+  // And a route that was NOT configured raw still answers 200 + JSON, so the
+  // new branch did not swallow the ordinary path on its way past.
+  assert.equal(r.result.plain.error, undefined, `the plain fetch threw: ${r.result.plain.error}`);
+  assert.equal(r.result.plain.found, true);
+  assert.equal(r.result.plain.status, 200);
+  assert.equal(r.result.plain.json.ok, 1);
 });
 
 /**

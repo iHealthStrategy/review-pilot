@@ -105,3 +105,38 @@ export const STUCK_PROBE = `
   document.title = "PROBE_DONE";
 })();
 `;
+
+/**
+ * The raw-response sentinel's own self-check, on a minimal inline page (no
+ * build, no app code — this judges the harness, not the product).
+ *
+ * `/api/raw500` is configured with `rawResponse`, `/api/plain` is not. Both
+ * are fetched, each in its own try/catch and into its own field, so one
+ * failing cannot report as the other's result.
+ */
+export const RAW_PROBE = `
+(async () => {
+  const out = { raw: {}, plain: {} };
+
+  try {
+    const res = await fetch("/api/raw500");
+    out.raw.status = res.status;
+    out.raw.contentType = res.headers.get("content-type");
+    out.raw.body = await res.text();
+    out.raw.found = true;
+  } catch (e) { out.raw.error = String((e && e.message) || e); }
+
+  try {
+    const res = await fetch("/api/plain");
+    out.plain.status = res.status;
+    out.plain.json = await res.json();
+    out.plain.found = true;
+  } catch (e) { out.plain.error = String((e && e.message) || e); }
+
+  const pre = document.createElement("pre");
+  pre.id = "rp-probe";
+  pre.textContent = encodeURIComponent(JSON.stringify(out));
+  document.body.appendChild(pre);
+  document.title = "PROBE_DONE";
+})();
+`;

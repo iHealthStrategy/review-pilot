@@ -181,6 +181,22 @@ export async function buildTree(tree) {
 }
 
 const NO_CONTENT = Symbol("204");
+const RAW = Symbol("raw");
+
+/**
+ * A route that answers with a raw HTTP response instead of a JSON value:
+ *
+ *   "/api/tokens": () => rawResponse(500, "application/json", '{"error":"…"}')
+ *
+ * This is "the backend failed", which is a thing the page has to survive. It
+ * is NOT "the stub broke" — that is the catch in the server below, which
+ * records the path in `state.unmatched`, and every DOM case asserts
+ * `unmatched` is empty. Borrowing that 500 would make any backend-failure
+ * case red by construction, so the two have separate branches on purpose.
+ */
+export function rawResponse(status, contentType, body) {
+  return { [RAW]: true, status, contentType, body };
+}
 
 /**
  * The stub API the page boots against. Every request the page can make needs
@@ -278,6 +294,13 @@ export async function runProbe(opts) {
     if (out === NO_CONTENT) {
       res.writeHead(204);
       res.end();
+      return;
+    }
+    if (out && out[RAW]) {
+      // Nothing here touches state.unmatched: a backend that answered 500 is
+      // the scenario, not a hole in the stub.
+      res.writeHead(out.status, { "content-type": out.contentType });
+      res.end(out.body);
       return;
     }
     res.writeHead(200, { "content-type": "application/json" });
