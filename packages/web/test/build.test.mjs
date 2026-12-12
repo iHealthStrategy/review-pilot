@@ -2,12 +2,14 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
-import { test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { after, test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 // The namespace, not named imports: the two loops below walk every exported
 // function, so nothing here needs updating when one is added.
 import * as RJ from "../src/render-jobs.mjs";
+// Only the tree helpers — no browser is involved in this file.
+import { buildTree, makeTree, mutate } from "./dom-harness.mjs";
 
 const run = promisify(execFile);
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -59,9 +61,16 @@ test("web build emits a static index.html artifact", async () => {
       `${fn.name} is inlined from src/render-jobs.mjs verbatim`,
     );
   }
-  // A failing jobs load shows an accessible error bar with a retry.
-  assert.match(html, /id="jobs-error"/);
-  assert.match(html, /id="jobs-error-retry"/);
+  // A failing jobs load shows an accessible error bar with a retry. The three
+  // ids are composed from errorBarKind's prefix now that #tokens has a bar of
+  // its own, so the literal `id="jobs-error"` no longer appears in dist; the
+  // exact markup for kind "jobs" is pinned byte for byte in
+  // render-jobs.test.mjs. What dist answers for is the call site that picks
+  // the prefix, and the wiring that looks those same ids back up.
+  assert.match(html, /jobsErrorBarHtml\("jobs"\)/);
+  assert.match(html, /getElementById\("jobs-error"\)/);
+  assert.match(html, /getElementById\("jobs-error-retry"\)/);
+  assert.match(html, /getElementById\("jobs-error-text"\)/);
   assert.match(html, /aria-live="polite"/);
   // The list gained a created-at and an error column.
   assert.match(html, /<th>创建时间<\/th><th>错误<\/th>/);
@@ -116,7 +125,33 @@ test("layout: one line per cell, and nothing but a scroll container scrolls side
   assert.match(html, /function elideSecret/);
   assert.match(html, /<pre data-copy="/);
   assert.match(html, /pre\.dataset\.copy \|\| pre\.innerText/);
+  // ...and the tooltip no longer carries the raw command. Both the baseline
+  // form title="${esc(cmd)}" (back when the block was inline in build.mjs)
+  // and the un-fixed extracted form title="${escHtml(cmd)}" must be gone;
+  // only the elided value may remain. Exact forms, never a prefix like
+  // title="${esc( — 22 other title="${esc(...)}" in the page are none of
+  // this round's business (author, branches, call, project, v, r.name,
+  // pr.title, ...): not one of them carries a token. Count with
+  //   grep -o 'title="${esc([^)]*)}"' dist/index.html | wc -l
+  assert.ok(!html.includes('title="${esc(cmd)}"'), "the tooltip must not carry the raw command");
+  assert.ok(!html.includes('title="${escHtml(cmd)}"'), "the tooltip must not carry the raw command");
+  assert.match(html, /title="\$\{escHtml\(shown\)\}"/);
+  assert.match(html, /function installBlockHtml\(/);
   assert.match(html, /pre code \{[^}]*word-break: normal/);
+});
+
+test("the install block template lives in installBlockHtml only", async () => {
+  // Source assertions, DELIBERATELY WEAKER than the unit tests in
+  // render-jobs.test.mjs: they stop the template being pasted back inline
+  // (which would route around the fix), but not a version that is wired up
+  // wrongly and still renders the token. The runtime proof is the one-off
+  // headless probe in the report.
+  const buildSrc = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
+  assert.ok(
+    !buildSrc.includes('<div class="inst"><label>'),
+    "the inst template must live in installBlockHtml only",
+  );
+  assert.match(buildSrc, /return installBlockHtml\(h\.label, h\.dir, cmd\);/);
 });
 
 test("the embedded app script is syntactically valid JS", async () => {
@@ -133,19 +168,28 @@ test("the embedded app script is syntactically valid JS", async () => {
   await rm(tmp, { force: true });
 });
 
-test("every render-jobs function the page reaches has a definition in dist", async () => {
-  // t_2c073f8b: the inline script gets only what INLINE_RENDER_FNS lists. A
-  // function left off it is a ReferenceError in the browser that neither the
-  // `node --check` syntax test nor the verbatim-inlining loop above can see
-  // (the loop only walks the registered ones — it cannot miss what is missing).
-  //
-  // Two rules, and both are needed. Rule one alone would not catch the most
-  // likely slip: build.mjs references jobsTableHtml / jobsErrorBarHtml /
-  // jobsErrorText by name and nothing else, so escHtml, redactCreds,
-  // redactJobError, redactJobLogs and relTime are reached only indirectly.
-  const html = await readFile(resolve(root, "dist", "index.html"), "utf8");
-  const buildSrc = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
-  const names = Object.entries(RJ)
+/**
+ * Which exported render-jobs functions the page reaches but dist does not
+ * define — i.e. which ones are missing from INLINE_RENDER_FNS.
+ *
+ * t_2c073f8b: the inline script gets only what INLINE_RENDER_FNS lists. A
+ * function left off it is a ReferenceError in the browser that neither the
+ * `node --check` syntax test nor the verbatim-inlining loop above can see
+ * (that loop only walks the registered ones — it cannot miss what is missing).
+ *
+ * Two rules, and both are needed. Rule one alone would not catch the most
+ * likely slip: build.mjs names jobsTableHtml / jobsErrorBarHtml /
+ * jobsErrorText and nothing else, so escHtml, redactCreds, redactJobError,
+ * redactJobLogs, relTime and errorBarKind are reached only indirectly —
+ * errorBarKind does not appear in build.mjs at all, it is called from the
+ * bodies of the two builders.
+ *
+ * Lifted out of the case below so a mutated copy of the tree can be put
+ * through the SAME scan; see the two controls after it. Test-side only — no
+ * production code moved.
+ */
+function scanMissingRegistrations(mod, buildSrc, html) {
+  const names = Object.entries(mod)
     .filter(([, v]) => typeof v === "function")
     .map(([k]) => k);
   const referenced = new Set();
@@ -154,18 +198,73 @@ test("every render-jobs function the page reaches has a definition in dist", asy
     // Rule one: named directly in the inline script.
     if (re.test(buildSrc)) referenced.add(n);
     // Rule two: called from the body of something already inlined.
-    for (const fn of RJ.INLINE_RENDER_FNS) {
+    for (const fn of mod.INLINE_RENDER_FNS) {
       if (fn.name !== n && re.test(fn.toString())) referenced.add(n);
     }
   }
   // Guard against the scan itself silently finding nothing and passing.
   assert.ok(referenced.size >= 6, `the reference scan found only ${referenced.size}`);
-  for (const n of referenced) {
-    assert.ok(
-      html.includes(`function ${n}(`),
-      `${n} is referenced but has no definition in dist/index.html — missing from INLINE_RENDER_FNS?`,
-    );
-  }
+  return [...referenced].filter((n) => !html.includes(`function ${n}(`));
+}
+
+test("every render-jobs function the page reaches has a definition in dist", async () => {
+  const html = await readFile(resolve(root, "dist", "index.html"), "utf8");
+  const buildSrc = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
+  assert.deepEqual(
+    scanMissingRegistrations(RJ, buildSrc, html),
+    [],
+    "referenced but undefined in dist/index.html — missing from INLINE_RENDER_FNS?",
+  );
+});
+
+// ---------------------------------------------------------------------------
+// The scan's own negative controls, one per rule. Until now it had none, and
+// t_2115e5a5 is why they have to go through a real build: deleting an entry
+// from INLINE_RENDER_FNS in memory changes nothing, because dist was built
+// from the complete list. So each control copies the tree, edits the copy's
+// registration array, runs the real build there, and scans THAT.
+//
+// The anchors are at the end of the array on purpose. INLINE_RENDER_FNS and
+// the `export {}` block below it hold the same names in the same order, so a
+// name in the middle has no unique anchor; the array ends with `];` and the
+// export block with `};`, which makes the last two entries addressable.
+// ---------------------------------------------------------------------------
+
+const scanTrees = [];
+after(async () => {
+  for (const tr of scanTrees) await tr.cleanup().catch(() => {});
+});
+
+async function scanMutatedTree(tag, needle, replacement) {
+  const tree = await makeTree(tag);
+  scanTrees.push(tree);
+  await mutate(tree.renderJobs, needle, replacement);
+  const indexHtml = await buildTree(tree);
+  const html = await readFile(indexHtml, "utf8");
+  const buildSrc = await readFile(tree.buildMjs, "utf8");
+  const mod = await import(pathToFileURL(tree.renderJobs).href);
+  return scanMissingRegistrations(mod, buildSrc, html);
+}
+
+test("negative control: rule one catches a name build.mjs calls directly", async () => {
+  // jobsBackoffMs is written out in loadJobs (`const wait = jobsBackoffMs(…)`),
+  // so rule one alone is enough to mark it referenced.
+  assert.deepEqual(
+    await scanMutatedTree("scan_r1", "  jobsBackoffMs,\n  errorBarKind,\n];", "  errorBarKind,\n];"),
+    ["jobsBackoffMs"],
+  );
+});
+
+test("negative control: rule two catches a name only another inlined body calls", async () => {
+  // errorBarKind appears nowhere in build.mjs — jobsErrorBarHtml and
+  // jobsErrorText call it. Rule one cannot see it; this is the slip the
+  // second rule exists for.
+  const buildSrc = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
+  assert.equal(buildSrc.split("errorBarKind").length - 1, 0, "premise: build.mjs never names it");
+  assert.deepEqual(
+    await scanMutatedTree("scan_r2", "  errorBarKind,\n];", "];"),
+    ["errorBarKind"],
+  );
 });
 
 test("no second, unredacted rendering path survives in dist", async () => {
@@ -181,6 +280,55 @@ test("no second, unredacted rendering path survives in dist", async () => {
   );
 });
 
+test("renderTokens keeps the install card up when the token list fails", async () => {
+  // bl_1f29c2b2-ebb: the section used to be `load("/api/tokens", [])`, and
+  // load() hands the fallback back on ANY failure — so a 500 rendered the
+  // "you have none, make one if you like" paragraph. The page could not tell
+  // "you have no tokens" from "this did not load", on the one view whose
+  // whole job is telling you which credentials exist.
+  //
+  // These are source assertions and they are weak by construction: they catch
+  // a line being deleted, not a line wired somewhere that no longer runs. The
+  // judgement with teeth is in test/dom-tokens.test.mjs, which drives this
+  // function in a browser and reads the DOM back.
+  const src = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
+  const i = src.indexOf("async function renderTokens(");
+  assert.ok(i >= 0, "renderTokens still exists");
+  const body = src.slice(i, src.indexOf("\n      document.getElementById(\"token-form\")", i));
+  assert.doesNotMatch(body, /load\("\/api\/tokens"/, "the swallowing fallback is gone");
+  assert.match(body, /let tokens = null, err = null;/);
+  assert.match(body, /try \{ tokens = await api\("\/api\/tokens"\); \}/);
+  // The table/empty-state is built in the else branch only: on failure
+  // `tokens` is null, so a stray `tokens.map` outside it would throw rather
+  // than quietly render a lie.
+  assert.equal(body.split("tokens.map(").length - 1, 1, "one tokens.map, and it is guarded");
+  assert.ok(
+    body.indexOf("} else {") < body.indexOf("tokens.map("),
+    "tokens.map must sit inside the else branch",
+  );
+  // card and the ② heading are concatenated unconditionally — the bar replaces
+  // the section its failed request feeds, not the whole container.
+  // build.mjs is itself a template literal, so an inner backtick reads `\``.
+  const paint = body.slice(body.indexOf('document.querySelector("#tokens").innerHTML =\n          card'));
+  assert.match(
+    paint,
+    /^document\.querySelector\("#tokens"\)\.innerHTML =\n {10}card\n {10}\+ \\`<h3>② /,
+    "card and the ② heading are concatenated unconditionally",
+  );
+  assert.match(paint, /\+ section;/);
+  // The 401 guard is renderTokens's own, and it precedes everything that
+  // paints: same reason as loadJobs's, which has its own case below.
+  assert.match(body, /if \(e && e\.message === "unauthorized"\) return;/);
+  assert.ok(
+    body.indexOf('e.message === "unauthorized"') < body.indexOf('jobsErrorBarHtml("tokens")'),
+    "the guard comes before the bar is built",
+  );
+  // And the wording goes in as text. innerHTML here would be an XSS: the 4xx
+  // branch of jobsErrorText carries the server's own, unescaped wording.
+  assert.match(body, /getElementById\("tokens-error-text"\)\.textContent = jobsErrorText\(err, "tokens"\)/);
+  assert.doesNotMatch(body, /tokens-error-text"\)\.innerHTML/);
+});
+
 test("loadJobs returns on 401 before it ever renders an error bar", async () => {
   // Source-level assertion, deliberately weaker than the runtime ones above:
   // loadJobs lives inside build.mjs's template literal, so it cannot be
@@ -190,14 +338,17 @@ test("loadJobs returns on 401 before it ever renders an error bar", async () => 
   // first refresh after signing back in.
   const src = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
   const guard = 'if (e && e.message === "unauthorized") return;';
-  assert.equal(
-    src.split(guard).length - 1,
-    1,
-    "exactly one 401 early-return guard",
+  // Scoped to loadJobs. renderTokens carries the same guard now, for the same
+  // reason, and has its own case; counting across the whole file would make
+  // this one answer for both and stop being about loadJobs at all.
+  const i = src.indexOf("async function loadJobs(");
+  assert.ok(i >= 0, "loadJobs still exists");
+  const body = src.slice(i, src.indexOf("\n      // Replace the list with an error bar", i));
+  assert.equal(body.split(guard).length - 1, 1, "exactly one 401 early-return guard in loadJobs");
+  assert.ok(
+    body.indexOf("showJobsError(e)") > body.indexOf(guard),
+    "the guard comes before the error bar is rendered",
   );
-  const g = src.indexOf(guard);
-  const show = src.indexOf("showJobsError(e)");
-  assert.ok(show > g, "the guard comes before the error bar is rendered");
 });
 
 test("the failure path of getSkillToken cannot regress to the old write-through cache", async () => {
@@ -218,6 +369,12 @@ test("the failure path of getSkillToken cannot regress to the old write-through 
   // 2. ...and the cache is fed by api(), not load(): load() swallows the
   //    exception, so a cache built on it would store failure as success.
   assert.match(html, /makeOnceCache\(\(\) => api\("\/api\/auth\/skill-token"\)\)/);
+  //    Changing account or logging out must invalidate it first, or the new
+  //    account keeps serving the previous account's skill token. Same weak
+  //    class as the rest of this test: it catches the line being deleted, not
+  //    a version wired to the wrong place. To become a runtime case once the
+  //    DOM harness exists.
+  assert.match(src, /function setToken\(t\) \{ _skillTokCache\.invalidate\(\)/);
   // 3. The third skillInstallCmd branch — a copyable curl with no auth header,
   //    which the server answers with 401 every time — must not come back.
   assert.doesNotMatch(html, /'curl -fsSL ' \+ url/, "the un-authenticated branch is gone");
@@ -260,14 +417,36 @@ test("the failure path of getSkillToken cannot regress to the old write-through 
   assert.match(rulesets, /skillInstallCmd\(skill, h, o\)/);
 });
 
-test("the 401 literal api() throws and loadJobs compares stays byte-identical", async () => {
-  // The two halves are coupled by a bare string; a typo on either side turns
+test("every error-bar call site passes a literal kind", async () => {
+  // errorBarKind throws on anything outside its closed table, by design: a
+  // fallback would let a mistyped kind emit another section's ids silently.
+  // That trade is only safe while no call site computes the kind — a computed
+  // one turns into an exception exactly when the bar is needed, which is when
+  // nobody is watching. Scoped to build.mjs, where the two definitions do not
+  // live, so `errorBarKind(kind)` inside them cannot answer for this.
+  const src = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
+  assert.deepEqual(
+    [...src.matchAll(/jobsErrorBarHtml\(([^)]*)\)/g)].map((m) => m[1]),
+    ['"jobs"', '"tokens"'],
+  );
+  assert.deepEqual(
+    [...src.matchAll(/jobsErrorText\(([^)]*)\)/g)].map((m) => m[1]),
+    ['err, "jobs"', 'err, "tokens"'],
+  );
+});
+
+test("the 401 literal api() throws and its readers compare stays byte-identical", async () => {
+  // The halves are coupled by a bare string; a typo on either side turns
   // "the login gate is already up" into "render an HTTP banner over it".
   const src = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
   const thrown = 'throw new Error("unauthorized")';
   const compared = 'e.message === "unauthorized"';
   assert.equal(src.split(thrown).length - 1, 1, `exactly one ${thrown}`);
-  assert.equal(src.split(compared).length - 1, 1, `exactly one ${compared}`);
+  // Two readers now: loadJobs and renderTokens. Both return before painting a
+  // bar, for the same reason — the login overlay is already covering the view,
+  // so an HTTP banner under it would only be misleading, and its retry button
+  // could earn nothing but another 401.
+  assert.equal(src.split(compared).length - 1, 2, `exactly two ${compared}`);
   // And api()'s new message channel must not have swallowed the 401 path: the
   // throw has to come before the !ok branch that calls httpErrorMessage.
   assert.ok(
@@ -285,6 +464,89 @@ test("api() routes every non-ok response through httpErrorMessage, raw text to c
     "the raw concatenation of the server's detail is gone",
   );
   assert.match(html, /console\.error\("api failed", path, res\.status, detail\)/);
+
+  // A 2xx whose body is not JSON gets a fixed string too. `return await` and
+  // not `return res.json()`: the latter hands the caller the promise and the
+  // rejection sails straight past this try — the one way to write this change
+  // so that it looks applied and is not. The runtime judgement is in
+  // test/dom-tokens.test.mjs ("a create that gets a non-JSON 200...").
+  assert.match(html, /try \{ return await res\.json\(\); \}/);
+  assert.doesNotMatch(html, /return res\.status === 204 \? null : res\.json\(\)/);
+  // Nothing of the response, and not even the status, is interpolated: this
+  // text lands verbatim on all 16 e.message sinks.
+  const thrown = /catch \{ throw new Error\("([^"]*)"\); \}/.exec(html);
+  assert.ok(thrown, "the parse-failure throw is still a single literal");
+  assert.doesNotMatch(thrown[1], /\$\{|" \+|\+ "/, `interpolated: ${thrown[1]}`);
+});
+
+/*
+ * bl_1d13f29c（16 处 e.message 直接上屏可能回显明文凭证）—— 关单记录
+ *
+ * 范围（本记录写作时在当前检出上实测，口径 = 下面两条 grep）：
+ *   grep -n 'alert(e.message)' scripts/build.mjs
+ *     → 9 处：815 / 877 / 888 / 895 / 1074 / 1572 / 1577 / 1597 / 1944
+ *   grep -n 'textContent = "✗ " + e.message' scripts/build.mjs
+ *     → 7 处：842 / 956 / 1100 / 1280 / 1442 / 1894 / 1908
+ *   合计 16，与 src/render-jobs.mjs:42-47 的注释逐字一致（书面依据直接引用该
+ *   注释，不另写论证）。行号会随改动漂移，数目与两条 grep 命令不会。
+ *
+ * 结论：在 redactJobError 现有脱敏规则覆盖范围内等价闭合。
+ *   这 16 处显示的 e.message 全部由 api() 产出，而 api() 的三条出口都已收口：
+ *     · 401 抛固定串 "unauthorized"；
+ *     · !ok 抛 httpErrorMessage(...)：5xx 完全不插 detail，4xx 过 redactJobError；
+ *     · 2xx 非 JSON 自本轮起抛固定串（api() 里 res.json() 外面那层 try）。
+ *
+ * 三条前提，任一变化即重开此条：
+ *   1. 那 16 处只读 e.message、不读第二来源。已核：9 处全是 alert(e.message)，
+ *      7 处全是 out.textContent = "✗ " + e.message，没有第二个取值点。
+ *   2. e.message 里带着 api() 的 path。**设计稿说「只有一处 path 不是常量」，
+ *      实测不成立** —— 16 处里有 8 处的 path 是拼出来的：
+ *        815  /api/jobs/<id>/retry                   id 来自 data-job
+ *        877  /api/schedules/<id>/run                data-run
+ *        895  /api/schedules/<id>                    data-del
+ *        1074 /api/tokens/<id>                       data-revoke
+ *        1572 /api/rulesets/<id>                     data-del-rs
+ *        1577 /api/rulesets/<id>/fork                data-fork-rs
+ *        1944 /api/users/<id>/role                   data-role-for
+ *        1907 /api/attest/policy?project=<proj>      row.dataset.proj（encodeURIComponent）
+ *      插进去的全是**页面自己刚渲染出来的服务端行标识**（任务 / 排期 / 令牌行 /
+ *      规则集 / 用户 / 项目名），不是凭证——令牌那条拼的是 tok_ 行 id，不是
+ *      令牌明文。前提因此改写为：这些 data-* 属性里只能是行标识；哪天有谁把
+ *      凭证写进某个 data-* 并用它拼 path，这一条就得重开。
+ *   3. 4xx 分支依赖 redactJobError 的规则覆盖面。短串、带点的 JWT、邮箱、
+ *      百分号编码仍有缺口，这是已知残留、不是已闭合，见 bl_3f50dd6e-6d0。
+ *      按 s_abfd696d，该正则与服务端 git-safety.ts 的 redactCreds 字面量同源，
+ *      前端不得单方面扩充。
+ *
+ * 下面那条 fetch( 唯一性断言的局限（开发的保留意见，原样记录）：
+ *   它只挡「页面里新开一条 fetch」。挡不住在 api() 的 try 里写 res.text()、
+ *   挡不住 new Error(detail) 把服务端原文塞回 message，也挡不住
+ *   globalThis.fetch。不得据此声称闸门被永久守住。
+ *
+ * 状态变更不由本流水线落槌：本轮只产出本记录与下面的锁定断言，是否正式关闭
+ * 交监督员 / 人。
+ */
+test("the page opens exactly one fetch(), so api() is the only HTTP gate", async () => {
+  const html = await readFile(resolve(root, "dist", "index.html"), "utf8");
+  const n = html.split("fetch(").length - 1;
+  assert.equal(n, 1, `dist/index.html 里 fetch( 应恰好 1 处(api() 内),实际 ${n} 处`);
+});
+
+test("the 16 e.message sinks still read e.message and nothing else", async () => {
+  // The count, not the line numbers: this is the premise the close-out record
+  // above rests on, and it is the half that can be mechanically re-checked.
+  const src = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
+  assert.equal(src.split("alert(e.message)").length - 1, 9);
+  assert.equal(src.split('textContent = "✗ " + e.message').length - 1, 7);
+  // No sink reads a second property off the exception (e.stack, e.cause, …).
+  assert.deepEqual(
+    [...src.matchAll(/alert\(e\.(\w+)/g)].map((m) => m[1]).filter((k) => k !== "message"),
+    [],
+  );
+  assert.deepEqual(
+    [...src.matchAll(/textContent = "✗ " \+ e\.(\w+)/g)].map((m) => m[1]).filter((k) => k !== "message"),
+    [],
+  );
 });
 
 test("the jobs backoff ladder is computed by the tested pure function", async () => {

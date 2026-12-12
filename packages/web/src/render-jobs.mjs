@@ -186,15 +186,73 @@ function scanBranchErrorHtml(error) {
 }
 
 /**
- * The error bar skeleton: zero interpolation, all static — no injection
- * surface at all. The wording comes from `jobsErrorText` and is written into
- * `#jobs-error-text` with `textContent`, never as HTML.
+ * Everything that differs between one error bar and the next, looked up from
+ * a CLOSED table by a single literal key — not handed in as three free
+ * arguments.
+ *
+ *   prefix    -> the DOM ids (#<prefix>-error / -error-text / -error-retry).
+ *                Two bars on one page sharing ids means getElementById binds
+ *                the retry button to whichever rendered first, i.e. to the
+ *                other section (build.mjs:779-784).
+ *   subject   -> whose load failed. Free text at the call site is how the
+ *                account page ends up saying "任务列表加载失败:服务暂时不可用".
+ *   autoRetry -> a FACT about the caller, not a matter of taste. `loadJobs`
+ *                runs on a 5s setInterval with a backoff, so "稍后自动重试" is
+ *                true there. `renderTokens` is called from showView("account"),
+ *                after a revoke and after a create — `refresh()` never touches
+ *                it, so promising a retry that never comes would be the same
+ *                lie this round takes out of the empty state.
+ *
+ * Shape check BEFORE the table lookup, and `hasOwnProperty` rather than a
+ * truthiness test: the prefix is interpolated into HTML ids, and
+ * `table["constructor"]` passes /^[a-z][a-z-]*$/ while answering Object's
+ * constructor — truthy, with no `subject`, which renders "undefined加载失败".
+ *
+ * It throws rather than falling back to a safe default: a fallback means a
+ * mistyped kind silently emits ANOTHER section's ids, which is the exact
+ * failure this component exists to prevent. Both call sites pass a literal,
+ * so nothing on the production path can reach either throw.
+ *
+ * Adding a section (#rulesets is next) = one row here. Do not copy the two
+ * builders below.
  */
-function jobsErrorBarHtml() {
+function errorBarKind(kind) {
+  if (typeof kind !== "string" || !/^[a-z][a-z-]*$/.test(kind)) {
+    throw new Error("error bar kind must match /^[a-z][a-z-]*$/: " + String(kind));
+  }
+  const table = {
+    jobs: { subject: "任务列表", autoRetry: true },
+    tokens: { subject: "个人访问令牌", autoRetry: false },
+  };
+  if (!Object.prototype.hasOwnProperty.call(table, kind)) {
+    throw new Error("unknown error bar kind: " + kind);
+  }
+  return { prefix: kind, subject: table[kind].subject, autoRetry: table[kind].autoRetry };
+}
+
+/**
+ * The error bar skeleton. ONE interpolation point and one only: the id prefix
+ * `errorBarKind` hands back, already matched against /^[a-z][a-z-]*$/ and
+ * against the closed table of known sections — so what lands in these ids is
+ * one of two literals and cannot be shaped by anyone.
+ *
+ * (This used to read "zero interpolation, all static". That stopped being
+ * true the moment #tokens got a bar of its own, and a comment claiming a
+ * property the code no longer has is worse than no comment.)
+ *
+ * The wording still comes from `jobsErrorText` and is still written into
+ * `#<prefix>-error-text` with `textContent`, NEVER as HTML — the 4xx branch
+ * carries the server's own wording and is not escaped.
+ *
+ * The `jobs` in both names is history: they serve #jobs and #tokens alike. A
+ * new section adds a row to `errorBarKind`, it does not copy this function.
+ */
+function jobsErrorBarHtml(kind) {
+  const p = errorBarKind(kind).prefix;
   return (
-    '<div id="jobs-error" role="status" aria-live="polite" class="muted">' +
-    '<span id="jobs-error-text"></span> ' +
-    '<button id="jobs-error-retry" type="button">重试</button></div>'
+    '<div id="' + p + '-error" role="status" aria-live="polite" class="muted">' +
+    '<span id="' + p + '-error-text"></span> ' +
+    '<button id="' + p + '-error-retry" type="button">重试</button></div>'
   );
 }
 
@@ -208,15 +266,26 @@ function jobsErrorBarHtml() {
  *          to be folded into the 5xx wording, which told an offline user the
  *          SERVER was broken (`TypeError: Failed to fetch` became "HTTP 5xx").
  *
- * `new Error("unauthorized")` never gets here: `loadJobs` returns on it before
- * calling `showJobsError`, because the login gate is already covering the page
- * (asserted in `build.test.mjs`).
+ * `new Error("unauthorized")` never gets here: both callers return on it
+ * before painting a bar, because the login gate is already covering the page
+ * (`loadJobs`, asserted in `build.test.mjs`; `renderTokens` likewise).
+ *
+ * `kind` picks the subject and the tail out of `errorBarKind`'s closed table.
+ * A JSON parse failure still lands in the `else` branch and reads as a network
+ * failure — that merge is deliberate and pinned by a test below; revisiting it
+ * is its own round.
  */
-function jobsErrorText(err) {
+function jobsErrorText(err, kind) {
+  const k = errorBarKind(kind);
+  // The 4xx branch deliberately gets no tail: adding one would change the
+  // #jobs 4xx wording byte for byte, and that text has already been cut to
+  // 200 characters. #tokens loses a "press retry" hint there — the button
+  // is right beside it.
+  const tail = k.autoRetry ? ",稍后自动重试" : ",点「重试」重新加载";
   const msg = err && err.message ? String(err.message) : "";
-  if (/^HTTP 5\d\d/.test(msg)) return "任务列表加载失败:服务暂时不可用,稍后自动重试";
-  if (/^HTTP 4\d\d/.test(msg)) return "任务列表加载失败:" + redactJobError(msg, 200);
-  return "任务列表加载失败:网络连接失败,稍后自动重试";
+  if (/^HTTP 5\d\d/.test(msg)) return k.subject + "加载失败:服务暂时不可用" + tail;
+  if (/^HTTP 4\d\d/.test(msg)) return k.subject + "加载失败:" + redactJobError(msg, 200);
+  return k.subject + "加载失败:网络连接失败" + tail;
 }
 
 /**
@@ -242,15 +311,26 @@ function jobsErrorText(err) {
 function makeOnceCache(fetcher) {
   let has = false;
   let value;
+  // Bumped by every invalidate(). A fetch that was already in flight when the
+  // account changed comes back holding the PREVIOUS account's value, so it
+  // compares the generation it started in against the current one and throws
+  // its result away instead of caching it for the rest of the session.
+  let gen = 0;
   return {
     async get() {
       if (has) return value;
+      const myGen = gen;
       let v;
       try {
         v = await fetcher();
       } catch (e) {
         return null;
       }
+      // Superseded: answer `null`, the same "didn't get one, try again next
+      // page" channel a failure uses, and leave the cache empty. Every caller
+      // already branches on null. Handing `v` back would render one account's
+      // install command with the previous account's token.
+      if (myGen !== gen) return null;
       value = v;
       has = true;
       return value;
@@ -258,6 +338,7 @@ function makeOnceCache(fetcher) {
     invalidate() {
       has = false;
       value = undefined;
+      gen += 1;
     },
   };
 }
@@ -265,13 +346,30 @@ function makeOnceCache(fetcher) {
 /**
  * An install command carries a full bearer token — 80+ characters that blow
  * the block past the viewport and read as noise. DISPLAY it abbreviated; the
- * copy button and the tooltip still carry the real command.
+ * copy button (data-copy) still carries the real command, the tooltip does
+ * NOT — a tooltip is pure display, and it leaked the token on hover, in
+ * screenshots and into the accessibility tree.
  */
 function elideSecret(cmd) {
   return String(cmd).replace(
     /Bearer (\S{28,})/g,
     (_m, tok) => "Bearer " + tok.slice(0, 12) + "…" + tok.slice(-6),
   );
+}
+
+/**
+ * One labelled install-command block: the host label, where the skill lands,
+ * and the command itself. The grid around it stays in build.mjs — only the
+ * single block moved here, so this function has no free variables.
+ *
+ * data-copy carries the REAL command; the block and the tooltip both show
+ * the short form.
+ */
+function installBlockHtml(label, dir, cmd) {
+  // One variable feeds both, so the tooltip cannot drift back to the full
+  // command without the visible text drifting with it.
+  const shown = elideSecret(cmd);
+  return `<div class="inst"><label>${escHtml(label)}<span class="inst-dir">${escHtml(dir)}</span></label><pre data-copy="${escHtml(cmd)}" title="${escHtml(shown)}">${escHtml(shown)}</pre></div>`;
 }
 
 /**
@@ -373,10 +471,12 @@ export const INLINE_RENDER_FNS = [
   jobsErrorText,
   makeOnceCache,
   elideSecret,
+  installBlockHtml,
   skillInstallCmd,
   skillUnavailableHtml,
   httpErrorMessage,
   jobsBackoffMs,
+  errorBarKind,
 ];
 
 export {
@@ -393,8 +493,10 @@ export {
   jobsErrorText,
   makeOnceCache,
   elideSecret,
+  installBlockHtml,
   skillInstallCmd,
   skillUnavailableHtml,
   httpErrorMessage,
   jobsBackoffMs,
+  errorBarKind,
 };

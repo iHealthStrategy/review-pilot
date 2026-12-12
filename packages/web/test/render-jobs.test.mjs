@@ -6,9 +6,11 @@ import { fileURLToPath } from "node:url";
 import {
   elideSecret,
   httpErrorMessage,
+  installBlockHtml,
   jobErrorHtml,
   jobLogsHtml,
   jobsBackoffMs,
+  errorBarKind,
   jobsErrorBarHtml,
   jobsErrorText,
   jobsTableHtml,
@@ -146,6 +148,7 @@ test("empty list: the create hint depends on write permission", () => {
 test("jobsErrorText: 5xx detail never reaches the DOM", () => {
   const text = jobsErrorText(
     new Error("HTTP 500: connect ECONNREFUSED mongodb://u:p@10.0.0.1"),
+    "jobs",
   );
   assert.equal(text, "任务列表加载失败:服务暂时不可用,稍后自动重试");
   assert.doesNotMatch(text, /mongodb/);
@@ -155,33 +158,141 @@ test("jobsErrorText: 5xx detail never reaches the DOM", () => {
 test("jobsErrorText: a network failure no longer claims the server is broken", () => {
   // Was: "a network failure uses the same fixed wording" — that test guarded
   // exactly the behaviour fu_d41d7138 reports, so it is replaced, not kept.
-  const offline = jobsErrorText(new Error("Failed to fetch"));
-  const server = jobsErrorText(new Error("HTTP 503: upstream gone"));
+  const offline = jobsErrorText(new Error("Failed to fetch"), "jobs");
+  const server = jobsErrorText(new Error("HTTP 503: upstream gone"), "jobs");
   assert.doesNotMatch(offline, /5xx/, "offline is not an HTTP status");
   // The distinguishing assertion: without it, collapsing the two branches back
   // into one would still pass everything above.
   assert.notEqual(offline, server, "the two causes must read differently");
   // A JSON parse failure and a message-less error take the same branch.
-  assert.equal(jobsErrorText(new Error("Unexpected token < in JSON")), offline);
-  assert.equal(jobsErrorText(new Error("")), offline);
-  assert.equal(jobsErrorText(undefined), offline);
+  assert.equal(jobsErrorText(new Error("Unexpected token < in JSON"), "jobs"), offline);
+  assert.equal(jobsErrorText(new Error(""), "jobs"), offline);
+  assert.equal(jobsErrorText(undefined, "jobs"), offline);
 });
 
 test("jobsErrorText: 4xx shows the server's own wording", () => {
   const text = jobsErrorText(
     new Error("HTTP 403: forbidden for /api/jobs?limit=50"),
+    "jobs",
   );
   assert.ok(text.includes("403"));
   assert.ok(text.includes("forbidden"));
 });
 
 test("the error bar skeleton is static and accessible", () => {
-  const bar = jobsErrorBarHtml();
+  const bar = jobsErrorBarHtml("jobs");
   assert.ok(bar.includes('id="jobs-error"'));
   assert.ok(bar.includes('aria-live="polite"'));
   assert.ok(bar.includes('id="jobs-error-retry"'));
   assert.ok(bar.includes("重试"));
-  assert.doesNotMatch(bar, /\$\{/, "zero interpolation: nothing to inject into");
+  assert.doesNotMatch(bar, /\$\{/, "no template interpolation to inject into");
+});
+
+// V13: the #jobs bar byte for byte, and the #tokens one it now also builds.
+// The expected string is written out here rather than built from the function
+// under test, so a change to any of the three ids is a red line, not a green
+// tautology.
+test("errorBarKind: each kind gets its own three ids, and they never cross", () => {
+  assert.equal(
+    jobsErrorBarHtml("jobs"),
+    '<div id="jobs-error" role="status" aria-live="polite" class="muted">' +
+      '<span id="jobs-error-text"></span> ' +
+      '<button id="jobs-error-retry" type="button">重试</button></div>',
+  );
+  const tok = jobsErrorBarHtml("tokens");
+  for (const frag of [
+    'id="tokens-error"',
+    'id="tokens-error-text"',
+    'id="tokens-error-retry"',
+    'aria-live="polite"',
+    'role="status"',
+  ]) {
+    assert.ok(tok.includes(frag), frag);
+  }
+  // Shared ids are the bug this component was parameterised to avoid:
+  // getElementById would hand the account page the jobs bar's retry button.
+  assert.doesNotMatch(tok, /jobs-/, "the tokens bar must carry no jobs ids");
+  assert.doesNotMatch(jobsErrorBarHtml("jobs"), /tokens-/, "and vice versa");
+});
+
+// V11: the three branches, both kinds. Every expectation is a literal written
+// on this side — calling jobsErrorText to compute what jobsErrorText should
+// say would stay green through any rewrite of it.
+test("jobsErrorText: the #jobs wording is byte-for-byte what it has always been", () => {
+  assert.equal(
+    jobsErrorText(new Error("HTTP 500: x"), "jobs"),
+    "任务列表加载失败:服务暂时不可用,稍后自动重试",
+  );
+  assert.equal(
+    jobsErrorText(new Error("Failed to fetch"), "jobs"),
+    "任务列表加载失败:网络连接失败,稍后自动重试",
+  );
+  assert.equal(
+    jobsErrorText(new Error("HTTP 403: forbidden for /api/jobs?limit=50"), "jobs"),
+    "任务列表加载失败:HTTP 403: forbidden for /api/jobs?limit=50",
+  );
+});
+
+test("jobsErrorText: #tokens names its own subject and promises no auto-retry", () => {
+  const SUBJ = "个人访问令牌加载失败:";
+  const fivexx = jobsErrorText(new Error("HTTP 500: x"), "tokens");
+  const offline = jobsErrorText(new Error("Failed to fetch"), "tokens");
+  for (const t of [fivexx, offline]) {
+    assert.ok(t.startsWith(SUBJ), t);
+    // renderTokens has no interval behind it: showView("account"), a revoke
+    // and a create are the only things that call it. "we will retry shortly"
+    // would be a promise nothing keeps.
+    assert.doesNotMatch(t, /自动重试/, "no auto-retry is promised here");
+    assert.match(t, /点「重试」重新加载$/, "it points at the button instead");
+  }
+  assert.notEqual(fivexx, offline, "the two causes still read differently");
+  // 4xx keeps the server's own wording, with no tail on either kind.
+  const four = jobsErrorText(new Error("HTTP 403: forbidden for /api/tokens"), "tokens");
+  assert.equal(four, SUBJ + "HTTP 403: forbidden for /api/tokens");
+  // And the subject really is per-kind, not a shared constant.
+  assert.doesNotMatch(four, /任务列表/);
+});
+
+// V12: the guard. A kind that is not in the table must throw, not fall back —
+// a fallback is how a mistyped call site silently emits another section's ids.
+test("errorBarKind: anything outside the closed table throws, and emits no HTML", () => {
+  const bad = [
+    undefined,
+    null,
+    "",
+    "Jobs",            // wrong case
+    'jobs"',           // would break out of the id attribute
+    "a>b",             // would break out of the tag
+    "job_s",           // underscore is not in the shape
+    "jobs-",           // trailing hyphen is in the shape but not in the table
+    "unknown",         // shape-legal, simply not a section
+    "constructor",     // shape-legal AND truthy on the prototype chain
+    "toString",
+    7,
+    {},
+  ];
+  for (const k of bad) {
+    assert.throws(() => errorBarKind(k), Error, `errorBarKind(${String(k)})`);
+    assert.throws(() => jobsErrorBarHtml(k), Error, `jobsErrorBarHtml(${String(k)})`);
+    assert.throws(
+      () => jobsErrorText(new Error("HTTP 500: x"), k),
+      Error,
+      `jobsErrorText(_, ${String(k)})`,
+    );
+    // The rejected value must never have been turned into markup on the way
+    // out: the thrown message is allowed to quote it, an id attribute is not.
+    try {
+      jobsErrorBarHtml(k);
+      assert.fail("should have thrown");
+    } catch (e) {
+      assert.doesNotMatch(String(e.message), /<div id=/, `${String(k)} leaked a built bar`);
+    }
+  }
+  // ...while the two real sections are accepted.
+  for (const k of ["jobs", "tokens"]) {
+    assert.equal(errorBarKind(k).prefix, k);
+    assert.ok(errorBarKind(k).subject.length > 0);
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -260,7 +371,7 @@ test("redactJobError truncates past max and marks it with an ellipsis", () => {
 });
 
 test("jobsErrorText truncates a 4xx body at 200", () => {
-  const text = jobsErrorText(new Error("HTTP 400: " + "x".repeat(300)));
+  const text = jobsErrorText(new Error("HTTP 400: " + "x".repeat(300)), "jobs");
   const body = text.slice(text.indexOf(":") + 1);
   assert.equal(body.length, 201, "200 kept plus the ellipsis");
   assert.ok(body.endsWith("…"));
@@ -409,6 +520,36 @@ test("makeOnceCache: a cached falsy value still counts as cached", async () => {
   assert.equal(calls, 1);
 });
 
+test("makeOnceCache: a fetch in flight when invalidate() lands is discarded, not cached", async () => {
+  // Change account or sign out and the old token's request may still be in
+  // the air. However late it lands, it must not write the previous account's
+  // value back, or every page after it renders an install command carrying
+  // the old account's token.
+  const defer = () => { let r; const p = new Promise((res) => (r = res)); return { p, r }; };
+  let calls = 0; const pending = [];
+  const c = makeOnceCache(() => { calls += 1; const d = defer(); pending.push(d); return d.p; });
+  const inFlight = c.get();
+  c.invalidate();                       // account changed
+  pending[0].r({ token: "OLD" });       // only now does the old request land
+  assert.equal(await inFlight, null, "a superseded fetch must not hand back the old value");
+  const next = c.get();
+  assert.equal(calls, 2, "the cache must be empty, so the next get() refetches");
+  pending[1].r({ token: "NEW" });
+  assert.deepEqual(await next, { token: "NEW" });
+  assert.deepEqual(await c.get(), { token: "NEW" });
+  assert.equal(calls, 2, "the new value is cached normally");
+});
+
+test("makeOnceCache: without an invalidate in between, a slow fetch still caches", async () => {
+  // The guard keys on invalidate(), not on how long the fetch took: slowness
+  // alone must not stop a result being cached.
+  let calls = 0;
+  const c = makeOnceCache(async () => { calls += 1; await new Promise((r) => setTimeout(r, 5)); return { token: "t" }; });
+  assert.deepEqual(await c.get(), { token: "t" });
+  assert.deepEqual(await c.get(), { token: "t" });
+  assert.equal(calls, 1);
+});
+
 test("skillInstallCmd: a real token becomes an Authorization header", () => {
   const cmd = skillInstallCmd({ kind: "user", token: "rsk_abc", configured: true }, "codex", "https://rp.example");
   assert.ok(cmd.includes('-H "Authorization: Bearer rsk_abc"'));
@@ -521,7 +662,7 @@ test("httpErrorMessage: the HTTP <code> prefix jobsErrorText classifies on survi
   for (const s of [500, 502, 503]) {
     assert.match(httpErrorMessage(s, "x", "/p"), /^HTTP 5\d\d/);
     assert.equal(
-      jobsErrorText(new Error(httpErrorMessage(s, "x", "/p"))),
+      jobsErrorText(new Error(httpErrorMessage(s, "x", "/p")), "jobs"),
       "任务列表加载失败:服务暂时不可用,稍后自动重试",
       `status ${s} must land in the 5xx branch`,
     );
@@ -529,7 +670,7 @@ test("httpErrorMessage: the HTTP <code> prefix jobsErrorText classifies on survi
   for (const s of [400, 401, 403, 404, 429]) {
     assert.match(httpErrorMessage(s, "x", "/p"), /^HTTP 4\d\d/);
     assert.match(
-      jobsErrorText(new Error(httpErrorMessage(s, "x", "/p"))),
+      jobsErrorText(new Error(httpErrorMessage(s, "x", "/p")), "jobs"),
       /^任务列表加载失败:HTTP 4\d\d/,
       `status ${s} must land in the 4xx branch`,
     );
@@ -546,8 +687,8 @@ test("httpErrorMessage: the 4xx list wording is byte-for-byte what it used to be
   for (const len of [10, 100, 200, 400]) {
     const detail = "boom ".repeat(Math.ceil(len / 5)).slice(0, len);
     assert.equal(
-      jobsErrorText(new Error(httpErrorMessage(404, detail, "/api/jobs?limit=50"))),
-      jobsErrorText(new Error(oldMessage(404, detail, "/api/jobs?limit=50"))),
+      jobsErrorText(new Error(httpErrorMessage(404, detail, "/api/jobs?limit=50")), "jobs"),
+      jobsErrorText(new Error(oldMessage(404, detail, "/api/jobs?limit=50")), "jobs"),
       `detail length ${len}`,
     );
   }
@@ -555,11 +696,11 @@ test("httpErrorMessage: the 4xx list wording is byte-for-byte what it used to be
   // take the " for <path>" tail down with it when the first line was cut.
   const multi = "boom\nstack frame 1\nstack frame 2";
   assert.equal(
-    jobsErrorText(new Error(httpErrorMessage(404, multi, "/api/jobs?limit=50"))),
+    jobsErrorText(new Error(httpErrorMessage(404, multi, "/api/jobs?limit=50")), "jobs"),
     "任务列表加载失败:HTTP 404: boom for /api/jobs?limit=50",
   );
   assert.equal(
-    jobsErrorText(new Error(oldMessage(404, multi, "/api/jobs?limit=50"))),
+    jobsErrorText(new Error(oldMessage(404, multi, "/api/jobs?limit=50")), "jobs"),
     "任务列表加载失败:HTTP 404: boom",
   );
 });
@@ -576,7 +717,7 @@ test("httpErrorMessage: a missing detail or path does not render 'undefined'", (
 });
 
 test("elideSecret: the DISPLAYED command abbreviates the token it carries", () => {
-  // build.mjs renders <pre data-copy="<real cmd>" title="<real cmd>">elideSecret(cmd)</pre>:
+  // build.mjs renders <pre data-copy="<real cmd>" title="<elided cmd>">elideSecret(cmd)</pre>:
   // the copy button must keep the working command, the visible text must not
   // run 80 characters off the edge of the block.
   const tok = "rsk_" + "a".repeat(40);
@@ -617,4 +758,74 @@ test("jobsBackoffMs: the three steps loadJobs actually uses", () => {
   assert.equal(jobsBackoffMs(3), 60000);
   assert.equal(jobsBackoffMs(4), 60000);
   assert.equal(jobsBackoffMs(99), 60000, "60s is the ceiling");
+});
+
+// ---- installBlockHtml ----
+const INST_TOK = "rsk_" + "a".repeat(40);
+const INST_CMD = 'curl -fsSL -H "Authorization: Bearer ' + INST_TOK + '" https://o/skill/claude/install.sh | sh';
+// Attribute values come back HTML-escaped, so decode them: what the browser
+// hands code back from `el.title` / `el.dataset.copy` is the decoded value,
+// and that is the thing these tests are about. `&amp;` is reversed last so a
+// literal "&quot;" in the command is not decoded twice.
+const instUnesc = (v) => v
+  .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"')
+  .replace(/&#39;/g, "'").replace(/&amp;/g, "&");
+const instAttrs = (html) =>
+  Object.fromEntries([...html.matchAll(/([\w-]+)="([^"]*)"/g)].map((m) => [m[1], instUnesc(m[2])]));
+const instRawAttrs = (html) =>
+  Object.fromEntries([...html.matchAll(/([\w-]+)="([^"]*)"/g)].map((m) => [m[1], m[2]]));
+const instVisible = (html) => instUnesc(html.split("</pre>")[0].split(">").pop());
+
+test("installBlockHtml: the tooltip carries the elided command, never the full token", () => {
+  const html = installBlockHtml("Claude Code", "~/.claude/skills/", INST_CMD);
+  const a = instAttrs(html);
+  // One rule, no alternatives: title === visible text === elideSecret(cmd).
+  assert.equal(a.title, elideSecret(INST_CMD));
+  assert.equal(a.title, instVisible(html));
+  assert.ok(!a.title.includes(INST_TOK));
+  // Structural, not a substring check: every title attribute in the returned
+  // string has to pass, however many the block grows.
+  for (const m of html.matchAll(/title="([^"]*)"/g)) {
+    assert.doesNotMatch(instUnesc(m[1]), /Bearer \S{28,}/, `tooltip still carries a full token: ${m[1]}`);
+  }
+});
+
+// At build.mjs:1050 (the card shown right after minting a personal token) the
+// tooltip is shorter than something already on screen: build.mjs:1048 prints
+// the whole token in a <code>. That is deliberate, not an oversight — the
+// full token comes from that <code>, the full command from the copy button,
+// and the tooltip was never either. Pinned so it is not "fixed" back later.
+test("installBlockHtml: a freshly minted rpat_ token is elided in the tooltip too", () => {
+  const tok = "rpat_" + "b".repeat(40);
+  const cmd = 'curl -H "Authorization: Bearer ' + tok + '" https://o/x';
+  const a = instAttrs(installBlockHtml("Codex", "~/.codex/skills/", cmd));
+  assert.ok(!a.title.includes(tok));
+  assert.ok(a["data-copy"].includes(tok)); // required by copy; accepted residual exposure
+});
+
+test("installBlockHtml: data-copy keeps the working command, the body is elided", () => {
+  const html = installBlockHtml("Claude Code", "~/.claude/skills/", INST_CMD);
+  assert.equal(instAttrs(html)["data-copy"], INST_CMD);
+  assert.equal(instVisible(html), elideSecret(INST_CMD));
+  assert.ok(!instVisible(html).includes(INST_TOK));
+});
+
+test("installBlockHtml: label, dir and cmd are all escaped", () => {
+  const html = installBlockHtml('A&B<c>"d"', "~/'x'/&y/", `echo '<&">' && curl -H "Authorization: Bearer ${INST_TOK}" x`);
+  // No attribute was cut short by a quote: none of the five controlled
+  // characters may reach an attribute value as itself.
+  for (const [k, v] of Object.entries(instRawAttrs(html))) {
+    if (k === "class") continue;
+    assert.doesNotMatch(v, /[<>"']/, `${k} is not escaped: ${v}`);
+  }
+  assert.match(html, /<label>A&amp;B&lt;c&gt;&quot;d&quot;</);
+});
+
+// Existing behaviour, not a bug: skillInstallCmd may return null, and this
+// renders it as the literal "null". Whether that is reachable, and whether it
+// should change, is a separate round — this only pins what happens today.
+test('installBlockHtml: a null command renders the literal "null" (existing behaviour)', () => {
+  const a = instAttrs(installBlockHtml("x", "y", null));
+  assert.equal(a["data-copy"], "null");
+  assert.equal(instVisible(installBlockHtml("x", "y", null)), "null");
 });

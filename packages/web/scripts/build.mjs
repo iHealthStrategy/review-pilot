@@ -651,7 +651,19 @@ const html = `<!doctype html>
           console.error("api failed", path, res.status, detail); // raw text: console only
           throw new Error(httpErrorMessage(res.status, detail, path));
         }
-        return res.status === 204 ? null : res.json();
+        if (res.status === 204) return null;
+        // A 2xx whose body is not JSON: a reverse proxy, a WAF, a captive
+        // portal. V8 puts the first ten characters of that body into the
+        // SyntaxError's message, and 16 places in this file put e.message
+        // straight on screen (9 alert, 7 out.textContent) — so the parse
+        // failure, not just the HTTP failure, is a channel the response body
+        // can travel out on. A fixed string carrying no fragment of it, the
+        // same discipline httpErrorMessage's 5xx branch follows. No status is
+        // interpolated either: this text reaches all 16 sinks verbatim.
+        // The await has to be INSIDE the try, or the rejection escapes it:
+        // returning the promise would hand the caller an un-caught rejection.
+        try { return await res.json(); }
+        catch { throw new Error("响应格式异常:服务返回的内容不是合法 JSON"); }
       }
       async function load(path, fallback) {
         try { return await api(path); } catch { return fallback; }
@@ -776,12 +788,12 @@ const html = `<!doctype html>
       // HTML. A later successful render replaces the whole block.
       function showJobsError(err) {
         if (!document.getElementById("jobs-error")) {
-          document.querySelector("#jobs").innerHTML = jobsErrorBarHtml();
+          document.querySelector("#jobs").innerHTML = jobsErrorBarHtml("jobs");
           document.getElementById("jobs-error-retry").onclick = () => {
             jobsFailStreak = 0; jobsSkipUntil = 0; loadJobs();
           };
         }
-        document.getElementById("jobs-error-text").textContent = jobsErrorText(err);
+        document.getElementById("jobs-error-text").textContent = jobsErrorText(err, "jobs");
       }
 
       async function showJob(id) {
@@ -972,8 +984,7 @@ const html = `<!doctype html>
       function installBlocks(cmdFor) {
         return '<div class="inst-grid">' + SKILL_HOSTS.map((h) => {
           const cmd = cmdFor(h.id);
-          // data-copy carries the REAL command; the block shows the short form.
-          return \`<div class="inst"><label>\${esc(h.label)}<span class="inst-dir">\${esc(h.dir)}</span></label><pre data-copy="\${esc(cmd)}" title="\${esc(cmd)}">\${esc(elideSecret(cmd))}</pre></div>\`;
+          return installBlockHtml(h.label, h.dir, cmd);
         }).join("") + "</div>";
       }
       // The same three commands as compact copy-only buttons (for table cells).
@@ -1011,16 +1022,51 @@ const html = `<!doctype html>
           addCopyButtons(document.querySelector("#tokens"));
           return;
         }
-        const tokens = await load("/api/tokens", []);
-        const rows = tokens.map((t) =>
-          \`<tr><td class="clip" title="\${esc(t.name)}">\${esc(t.name)}</td><td><code>\${esc(t.prefix)}…</code></td><td class="muted">\${esc(t.lastUsedAt || "从未使用")}</td><td class="actions"><span class="btn-row"><button class="secondary" data-revoke="\${esc(t.id)}">吊销</button></span></td></tr>\`
-        ).join("");
+        // Not load(path, []): load() hands the fallback back on ANY failure, and
+        // an empty array renders the "you can make one if you like" paragraph
+        // below — a page that cannot tell "you have none" from "this did not
+        // load". The modal on this very view then invites the reader to mint a
+        // credential they already hold, or to conclude theirs was revoked.
+        // null rather than [] also makes a 200 that really returned [] structurally
+        // impossible to confuse with a failure — the same reasoning as
+        // getSkillTokenOnce: failure has to be DISTINGUISHABLE, not merely uncached.
+        let tokens = null, err = null;
+        try { tokens = await api("/api/tokens"); }
+        catch (e) {
+          // api() has already cleared the token and raised the login gate: the
+          // section is behind an overlay, and a retry button under it would only
+          // earn another 401. Same precedent as loadJobs.
+          if (e && e.message === "unauthorized") return;
+          err = e;
+        }
+        // The bar replaces the TABLE / EMPTY STATE and nothing else. The install
+        // card above comes from a different request and has its own fallback; it
+        // still works, and blanking it too would be the #rulesets admin-403 bug
+        // in a new place. The error bar's scope is the section its failed data
+        // source feeds, not the innerHTML container it happens to share.
+        let section;
+        if (err) {
+          section = jobsErrorBarHtml("tokens");
+        } else {
+          const rows = tokens.map((t) =>
+            \`<tr><td class="clip" title="\${esc(t.name)}">\${esc(t.name)}</td><td><code>\${esc(t.prefix)}…</code></td><td class="muted">\${esc(t.lastUsedAt || "从未使用")}</td><td class="actions"><span class="btn-row"><button class="secondary" data-revoke="\${esc(t.id)}">吊销</button></span></td></tr>\`
+          ).join("");
+          section = tokens.length
+            ? \`<table><thead><tr><th>名称</th><th>前缀</th><th>上次使用</th><th class="actions">操作</th></tr></thead><tbody>\${rows}</tbody></table>\`
+            : \`<p class="muted">这些是<b>可吊销</b>的额外令牌,供脚本 / CI / MCP 调用 API。skill 安装用上面那条即可,不必在此创建。</p>\`;
+        }
         document.querySelector("#tokens").innerHTML =
           card
           + \`<h3>② 个人访问令牌(可选,用于 API / MCP)</h3>\`
-          + (tokens.length
-              ? \`<table><thead><tr><th>名称</th><th>前缀</th><th>上次使用</th><th class="actions">操作</th></tr></thead><tbody>\${rows}</tbody></table>\`
-              : \`<p class="muted">这些是<b>可吊销</b>的额外令牌,供脚本 / CI / MCP 调用 API。skill 安装用上面那条即可,不必在此创建。</p>\`);
+          + section;
+        if (err) {
+          // textContent, never innerHTML: jobsErrorText's 4xx branch carries the
+          // server's own wording and is not html-escaped.
+          document.getElementById("tokens-error-text").textContent = jobsErrorText(err, "tokens");
+          // Re-run the whole render, and set no timer: #tokens is not polled, and
+          // jobsSkipUntil / jobsFailStreak are the jobs list's state, not this one's.
+          document.getElementById("tokens-error-retry").onclick = () => { renderTokens(); };
+        }
         document.querySelectorAll('#tokens [data-revoke]').forEach((b) => {
           b.onclick = async () => {
             if (!confirm("确定吊销该令牌?使用它的调用将立即失效。")) return;
