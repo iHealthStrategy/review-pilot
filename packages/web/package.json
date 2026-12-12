@@ -7,6 +7,7 @@
     "build": "node scripts/build.mjs",
     "lint": "node --check scripts/build.mjs",
     "test": "node --test test/*.test.mjs",
+    "test-dom": "RP_DOM_REQUIRED=1 node --test test/dom.test.mjs",
     "clean": "rm -rf dist"
   }
 }

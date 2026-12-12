@@ -1,0 +1,334 @@
+/**
+ * A repo-local DOM harness: it drives the REAL `dist/index.html` in a headless
+ * Chrome and reads the DOM back, so the renderers in `scripts/build.mjs` and
+ * `src/render-jobs.mjs` can be asserted on at RUNTIME instead of by grepping
+ * their source.
+ *
+ * Why this exists: most of the page is an inline `<script>` inside a template
+ * literal. A source-string assertion there can only catch "this line is gone";
+ * it cannot catch "this line moved somewhere that no longer runs". The two
+ * judgements this harness was built for (`test/dom.test.mjs`) are exactly that
+ * kind: HTML escaping at one call site, and a cache invalidation on account
+ * switch. Both have a mutation that leaves every existing assertion green.
+ *
+ * Shape of a run:
+ *   1. copy `scripts/` + `src/` into a temp tree (never the repo's own `dist/`,
+ *      which `build.test.mjs` deletes and rebuilds concurrently),
+ *   2. optionally mutate the copy (negative controls),
+ *   3. run the real build in the copy,
+ *   4. serve the build output plus stub `/api/*` from `node:http` on 127.0.0.1,
+ *   5. open it in headless Chrome with a probe `<script>` appended,
+ *   6. read the probe's result back out of `--dump-dom`.
+ *
+ * Zero npm dependencies: everything here is a node builtin plus a Chrome that
+ * may or may not be installed. No browser → the tests skip loudly, unless
+ * RP_DOM_REQUIRED=1 or CI=true, which turns "no browser" into a failure.
+ *
+ * This file is deliberately NOT named `*.test.mjs`: `npm test` globs
+ * `test/*.test.mjs`, and this one holds no tests (same trick as
+ * `test/jobs-fixture.mjs`).
+ */
+import { strict as assert } from "node:assert";
+import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
+import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+
+const execFileP = promisify(execFile);
+const HERE = dirname(fileURLToPath(import.meta.url));
+const WEB_ROOT = dirname(HERE); // packages/web
+
+/** Where a Chrome/Chromium usually lives, in the order we try them. */
+export const CHROME_CANDIDATES = [
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  "/Applications/Chromium.app/Contents/MacOS/Chromium",
+  "/usr/bin/google-chrome",
+  "/usr/bin/google-chrome-stable",
+  "/usr/bin/chromium",
+  "/usr/bin/chromium-browser",
+];
+
+/**
+ * The browser to drive, or `null` when there is none.
+ *
+ * `CHROME_PATH` (the name puppeteer and lighthouse use) overrides the search.
+ * Once it is set it is the ONLY thing consulted: pointing it at a file that
+ * does not exist must yield `null`, because that is how the skip/force
+ * behaviour is demonstrated without editing code. An empty value reads as
+ * "not set".
+ */
+export function findChrome() {
+  const override = process.env.CHROME_PATH;
+  if (override) return existsSync(override) ? override : null;
+  for (const c of CHROME_CANDIDATES) if (existsSync(c)) return c;
+  return null;
+}
+
+/** Is the harness in "a missing browser is a failure" mode? */
+export function domForced() {
+  // Written out literally on purpose: this is the guard-rail switch, so what
+  // counts as "on" may have exactly one answer. `RP_DOM_REQUIRED=true` or
+  // `=yes` is NOT on — a loose parser here would let a mistyped CI value fall
+  // back to skipping, silently, which is the whole failure mode being guarded.
+  return process.env.RP_DOM_REQUIRED === "1" || process.env.CI === "true";
+}
+
+const SKIPPED_JUDGEMENTS =
+  "J1 渲染转义 / J2 换账号令牌失效 / 两条阴性对照 / 探针完成标记自检";
+
+function searchedPaths() {
+  const override = process.env.CHROME_PATH;
+  if (override) return [`CHROME_PATH=${override}`];
+  return ["CHROME_PATH=(未设置)", ...CHROME_CANDIDATES];
+}
+
+/**
+ * The one gate every DOM case opens with:
+ *
+ *   const gate = domGate(t); if (!gate) return;
+ *
+ * Returns `{ chrome }` when there is a browser. Otherwise it fails the test in
+ * forced mode, or skips it — loudly — in the default mode. The notice goes to
+ * stderr: `node --test` writes TAP on stdout and a reporter can swallow
+ * anything mixed into it.
+ */
+export function domGate(t) {
+  const chrome = findChrome();
+  if (chrome) return { chrome };
+  const where = searchedPaths().map((p) => `  ${p}`).join("\n");
+  if (domForced()) {
+    assert.fail(
+      `RP_DOM_REQUIRED=1 / CI=true 要求 DOM 判定必须实跑，但未找到可用的 Chrome/Chromium。已查找：\n${where}\n` +
+        `本应执行的判定：${SKIPPED_JUDGEMENTS}\n` +
+        `用 CHROME_PATH=/path/to/chrome 指定浏览器，或在没有浏览器的环境里不要设 RP_DOM_REQUIRED / CI。`,
+    );
+  }
+  console.error(
+    `\n================= DOM 判定已跳过 =================\n` +
+      `未找到可用的 Chrome/Chromium。已查找：\n${where}\n` +
+      `本次跳过的判定：${SKIPPED_JUDGEMENTS}\n` +
+      `要强制执行请设 RP_DOM_REQUIRED=1（找不到 Chrome 将直接失败），或用 CHROME_PATH 指定浏览器。\n` +
+      `单独跑：npm run test-dom\n` +
+      `==================================================\n`,
+  );
+  t.skip("no Chrome/Chromium — see the notice on stderr");
+  return null;
+}
+
+/**
+ * A throwaway copy of the buildable source tree.
+ *
+ * The layout has to be `<dir>/scripts/build.mjs` + `<dir>/src/render-jobs.mjs`:
+ * build.mjs derives its root as `dirname(dirname(import.meta.url))`, so one
+ * directory level short and the output lands somewhere else entirely.
+ *
+ * `tag` goes into the directory name — `$TMPDIR` can be shared with other
+ * sessions on the same machine, so generic names are a hazard.
+ */
+export async function makeTree(tag) {
+  const dir = await mkdtemp(join(tmpdir(), `rp_dom_${tag}_`));
+  const scripts = join(dir, "scripts");
+  const src = join(dir, "src");
+  await cp(join(WEB_ROOT, "scripts"), scripts, { recursive: true });
+  await cp(join(WEB_ROOT, "src"), src, { recursive: true });
+  return {
+    dir,
+    scripts,
+    src,
+    dist: join(dir, "dist"),
+    buildMjs: join(scripts, "build.mjs"),
+    renderJobs: join(src, "render-jobs.mjs"),
+    cleanup: () => rm(dir, { recursive: true, force: true }),
+  };
+}
+
+/**
+ * Edit one exact string in a copied file (negative controls only — never the
+ * repo's own sources).
+ *
+ * The occurrence count is asserted rather than assumed: a mutation that landed
+ * on a different line than intended, or on none at all, would make the control
+ * prove nothing while still looking like it ran.
+ */
+export async function mutate(file, needle, replacement) {
+  const src = await readFile(file, "utf8");
+  const n = src.split(needle).length - 1;
+  assert.equal(n, 1, `变异锚点必须恰好出现 1 次，实际 ${n} 次：${needle}`);
+  await writeFile(file, src.replace(needle, replacement), "utf8");
+}
+
+/** Run the real build inside a tree; answers the path of its index.html. */
+export async function buildTree(tree) {
+  await execFileP(process.execPath, [tree.buildMjs]);
+  return join(tree.dist, "index.html");
+}
+
+const NO_CONTENT = Symbol("204");
+
+/**
+ * The stub API the page boots against. Every request the page can make needs
+ * an answer: a missing one takes `api()` down its failure branch and paints an
+ * error bar over the very DOM being judged.
+ *
+ * `/__probe/stage?s=N` is the harness's own channel, not something the page
+ * ever calls. It moves the skill-token stub onto the next token, which is how
+ * "the account just changed" is said out loud in the probe instead of being
+ * hidden in a request counter on this side.
+ */
+function defaultRoutes(cfg) {
+  const skillTokens = cfg.skillTokens || [""];
+  return {
+    "/api/auth/me": () => ({
+      user: { id: "u_probe", handle: "probe-admin", name: "Probe Admin", role: "admin" },
+      rolesManagedExternally: false,
+    }),
+    "/api/jobs": () => cfg.jobs || [],
+    "/api/schedules": () => [],
+    "/api/auth/skill-token": (_req, state) => ({
+      kind: "admin",
+      token: skillTokens[state.stage - 1] ?? "",
+      configured: true,
+    }),
+    "/__probe/stage": (_req, state, url) => {
+      state.stage = Number(url.searchParams.get("s")) || 1;
+      return NO_CONTENT;
+    },
+  };
+}
+
+/**
+ * Serve a page, open it in Chrome, read the probe's answer back.
+ *
+ * Returns `{ done, title, result, rawHtml, unmatched, error }`.
+ *
+ * `done` is the ONLY thing that says a run finished: the probe sets
+ * `document.title = "PROBE_DONE"` after its last await settles. `--dump-dom`
+ * dumps whatever the DOM looks like when the virtual clock runs out, which may
+ * be before the probe got anywhere — and a probe that never ran reports no
+ * failures at all. Assert `done` first, always, including in negative controls
+ * (see `test/dom.test.mjs`).
+ *
+ * `result` is parsed out of the `<pre id="rp-probe">` ELEMENT, not grepped out
+ * of the dump: the dump also contains the probe's own source text, so any
+ * substring search for `rp-probe` matches unconditionally.
+ */
+export async function runProbe(opts) {
+  const { chrome, html, probe } = opts;
+  const cfg = opts.cfg || {};
+  const budget = opts.budget || 8000;
+
+  // The same check build.mjs makes on the inlined render functions: '</script'
+  // anywhere in here would cut the script short and the probe would never run.
+  assert.ok(!/<\/script/i.test(probe), "探针源码不得含 '</script'");
+  const cfgJson = JSON.stringify(cfg);
+  assert.ok(!/<\/script/i.test(cfgJson), "探针配置 JSON 不得含 '</script'");
+
+  // Config travels through `window.__RP_PROBE_CFG__` rather than being spliced
+  // into the probe text, so the probe source stays a static string.
+  const page =
+    html +
+    `\n<script>window.__RP_PROBE_CFG__ = ${cfgJson};</script>\n` +
+    `<script>\n${probe}\n</script>\n`;
+
+  const state = { stage: 1, unmatched: [] };
+  const routes = { ...defaultRoutes(cfg), ...(opts.routes || {}) };
+  const prefixes = Object.keys(routes).sort((a, b) => b.length - a.length);
+
+  const srv = createServer((req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    const p = url.pathname;
+    if (!p.startsWith("/api") && !p.startsWith("/__probe")) {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(page);
+      return;
+    }
+    const key = prefixes.find((k) => p === k || p.startsWith(k + "/") || p.startsWith(k + "?"));
+    if (!key) {
+      state.unmatched.push(p);
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "no stub" }));
+      return;
+    }
+    let out;
+    try {
+      out = routes[key](req, state, url);
+    } catch (e) {
+      state.unmatched.push(`${p} (stub threw: ${e && e.message})`);
+      res.writeHead(500, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "stub failed" }));
+      return;
+    }
+    if (out === NO_CONTENT) {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify(out));
+  });
+
+  let profile = null;
+  try {
+    await new Promise((resolve, reject) => {
+      srv.once("error", reject);
+      srv.listen(0, "127.0.0.1", resolve);
+    });
+    const { port } = srv.address();
+    profile = await mkdtemp(join(tmpdir(), "rp_dom_profile_"));
+    const url = `http://127.0.0.1:${port}/${opts.hash || ""}`;
+    let rawHtml = "";
+    let error = null;
+    try {
+      const { stdout } = await execFileP(
+        chrome,
+        [
+          "--headless=new",
+          "--disable-gpu",
+          "--no-first-run",
+          "--no-default-browser-check",
+          "--disable-extensions",
+          `--user-data-dir=${profile}`,
+          // Bigger is NOT better: this budget also decides how many times the
+          // page's own `setInterval(refresh, 5000)` fires mid-probe. 8000 lets
+          // it fire once, which is what a real page does too.
+          `--virtual-time-budget=${budget}`,
+          "--dump-dom",
+          url,
+        ],
+        { maxBuffer: 64 * 1024 * 1024, timeout: 60_000 },
+      );
+      rawHtml = stdout;
+    } catch (e) {
+      error = String((e && e.message) || e);
+      rawHtml = (e && e.stdout) || "";
+    }
+    return { ...parseDump(rawHtml), rawHtml, unmatched: state.unmatched, error };
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+    if (profile) await rm(profile, { recursive: true, force: true });
+  }
+}
+
+/** Pull `<title>` and the `<pre id="rp-probe">` payload out of a DOM dump. */
+export function parseDump(rawHtml) {
+  const tm = /<title>([^<]*)<\/title>/.exec(rawHtml);
+  const title = tm ? tm[1] : null;
+  const pm = /<pre id="rp-probe">([\s\S]*?)<\/pre>/.exec(rawHtml);
+  let result = null;
+  if (pm) {
+    // The probe percent-encodes its JSON. Writing raw JSON into a text node
+    // would come back HTML-escaped (`<b` → `&lt;b`), and J1 has to read the
+    // literal `<b` — re-decoding entities on this side is exactly the kind of
+    // guesswork this harness exists to remove.
+    try {
+      result = JSON.parse(decodeURIComponent(pm[1]));
+    } catch {
+      result = null;
+    }
+  }
+  return { title, done: title === "PROBE_DONE", result };
+}
