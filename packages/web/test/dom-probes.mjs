@@ -153,3 +153,91 @@ export const RAW_PROBE = `
   document.title = "PROBE_DONE";
 })();
 `;
+
+/**
+ * The #tokens probe: one boot, eight explicitly driven stages.
+ *
+ * Stages advance because the probe asks for them (`/__probe/stage?s=N`), never
+ * because the page happened to make its Nth request. Counting requests couples
+ * the scenario to the implementation: one extra poll and every stage is off by
+ * one, and the intent lives in a counter on the server where no reader of this
+ * file would find it.
+ *
+ * Each stage has its OWN try/catch and its own field (`out.s1` … `out.s8`), so
+ * a throw in one is reported as that stage's failure and cannot be mistaken
+ * for, or hide, another's. That is the condition for sharing one browser start
+ * between this many judgements, not an optimisation on top of it.
+ *
+ * Stage order is load-bearing:
+ *   - stage 8 (401) is LAST: api() clears the token, drops `me` and raises the
+ *     login gate, so the page is signed out afterwards.
+ *   - the stage before it must leave #tokens in a NON-error state (hence 6).
+ *     On 401 renderTokens returns early and does not rewrite #tokens at all —
+ *     if stage 7 had left a bar there, stage 8 would read that stale bar and
+ *     the judgement would be red for the wrong reason.
+ *   - stage 7 (create a token) comes before the logout, for the same reason.
+ */
+export const TOKENS_PROBE = `
+(async () => {
+  const out = {};
+  const until = async (pred, ms, what) => {
+    const t0 = Date.now();
+    for (;;) {
+      try { if (pred()) return; } catch (e) {}
+      if (Date.now() - t0 > ms) throw new Error("timeout waiting for " + what);
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  };
+
+  const snap = () => {
+    const root = document.querySelector("#tokens");
+    const bar = root.querySelector("#tokens-error");
+    const txt = root.querySelector("#tokens-error-text");
+    return {
+      bar: !!bar,
+      barText: txt ? txt.textContent : null,
+      barAria: bar ? bar.getAttribute("aria-live") : null,
+      retry: !!root.querySelector("#tokens-error-retry"),
+      // The ① install card's own marker: skillInstallCard renders three
+      // <pre data-copy=…> blocks and nothing else on this view does.
+      card: !!root.querySelector("[data-copy]"),
+      h3: Array.prototype.map.call(root.querySelectorAll("h3"), (e) => e.textContent),
+      empty: root.textContent.indexOf("的额外令牌,供脚本") >= 0,
+      table: !!root.querySelector("table"),
+      probeEls: root.querySelectorAll("[data-probe]").length,
+      // Scoped to #tokens, never document.body: the dump carries the page's
+      // own inline script source, so a whole-page search is always a hit.
+      html: root.innerHTML,
+      found: true,
+    };
+  };
+
+  const stage = async (n) => {
+    await fetch("/__probe/stage?s=" + n);
+    await renderTokens();
+    return snap();
+  };
+
+  try {
+    await until(() => me !== null, 8000, "boot (me)");
+    out.booted = true;
+  } catch (e) { out.boot = String((e && e.message) || e); }
+
+  for (const n of [1, 2, 3, 4, 5, 6]) {
+    try { out["s" + n] = await stage(n); }
+    catch (e) { out["s" + n] = { error: String((e && e.message) || e) }; }
+  }
+
+  // Stage 7 (create a token) is added with the api() JSON-parse fix: without
+  // it there is nothing yet to judge there.
+
+  try { out.s8 = await stage(8); }
+  catch (e) { out.s8 = { error: String((e && e.message) || e) }; }
+
+  const pre = document.createElement("pre");
+  pre.id = "rp-probe";
+  pre.textContent = encodeURIComponent(JSON.stringify(out));
+  document.body.appendChild(pre);
+  document.title = "PROBE_DONE";
+})();
+`;

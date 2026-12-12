@@ -1,0 +1,324 @@
+/**
+ * Runtime DOM judgements for the #tokens section's error state.
+ *
+ * bl_1f29c2b2-ebb: the personal-token list used to be `load("/api/tokens",
+ * [])`, and `load()` hands its fallback back on ANY failure. A 500 therefore
+ * rendered the empty state — "you have none, create one if you like" — on the
+ * one view whose job is telling the reader which credentials exist. Nothing
+ * short of a real render could tell that apart from "you genuinely have none",
+ * which is why the judgements live here and not in a source assertion.
+ *
+ * Everything needs a real browser; see `test/dom-harness.mjs` for the gate.
+ */
+import test, { after } from "node:test";
+import { strict as assert } from "node:assert";
+import { readFile } from "node:fs/promises";
+
+import { buildTree, domGate, makeTree, mutate, rawResponse, runProbe } from "./dom-harness.mjs";
+import { TOKENS_PROBE } from "./dom-probes.mjs";
+
+// Canaries: ten characters each, and each one sits at byte 0 of its body.
+// V8's SyntaxError quotes only the first ten characters of what it failed to
+// parse, so a canary placed any later could not be detected even if it leaked.
+const C500 = "CANARY500X";
+const C200 = "CANARY200X";
+// The 4xx branch passes the server's own wording through. No double quote, for
+// the reason spelled out in dom.test.mjs: the same text has to survive both a
+// textContent and (under the mutation) an innerHTML write, and the judgement
+// must not hinge on the parser's error recovery.
+const C4XX = "<b data-probe=x>BOOM</b>";
+
+const NOT_JSON = " <!DOCTYPE html><html>proxy</html>";
+
+// Obviously fake, and shaped like nothing real: no rp_ / rpat_ / rsk_ prefix,
+// so nothing here can be mistaken for a credential in a dump or a log.
+const FAKE_ROW = { id: "tok_fake_1", name: "probe-fake", prefix: "FAKEPFX", lastUsedAt: null };
+
+const H3_CARD = "① 安装本地 Skill(命令已内置 token)";
+const H3_LIST = "② 个人访问令牌(可选,用于 API / MCP)";
+
+const TOKENS_CFG = {
+  // The jobs list is not what this file judges, but the page polls it and an
+  // unanswered route would paint an error bar over the DOM being read.
+  jobs: [],
+};
+
+function tokenRoutes() {
+  return {
+    // defaultRoutes answers kind:"admin", and renderTokens returns early for
+    // admin (build.mjs:1008) — the whole branch below it would never run.
+    "/api/auth/skill-token": () => ({ kind: "user", token: "SKILLTOKFAKE", configured: true }),
+    "/api/tokens": (_req, state) => {
+      switch (state.stage) {
+        case 1: return [];
+        case 2: return [FAKE_ROW];
+        case 3: return rawResponse(500, "application/json", JSON.stringify({ error: C500 }));
+        case 4: return rawResponse(200, "text/html; charset=utf-8", C200 + NOT_JSON);
+        case 5: return rawResponse(403, "application/json", JSON.stringify({ error: C4XX }));
+        case 6: return [FAKE_ROW];
+        case 8: return rawResponse(401, "application/json", JSON.stringify({ error: "nope" }));
+        default: return [];
+      }
+    },
+  };
+}
+
+const trees = [];
+after(async () => {
+  for (const tr of trees) await tr.cleanup().catch(() => {});
+});
+
+async function runScenario(chrome, tag, mutation) {
+  const tree = await makeTree(tag);
+  trees.push(tree);
+  if (mutation) await mutate(mutation.file(tree), mutation.needle, mutation.replacement);
+  const html = await readFile(await buildTree(tree), "utf8");
+  return runProbe({
+    chrome,
+    html,
+    probe: TOKENS_PROBE,
+    cfg: TOKENS_CFG,
+    routes: tokenRoutes(),
+    hash: "#rp_session=TOKA",
+    // Eight stages behind one boot. The default 8000 is sized for a single
+    // render; this one has to get through seven of them plus the page's own
+    // polling.
+    budget: 20000,
+  });
+}
+
+let tokensRun = null;
+const getRun = (chrome) => (tokensRun ??= runScenario(chrome, "tokens", null));
+
+/** done + no stub holes + this stage did not throw. Every case opens with it. */
+function stageOf(r, key) {
+  assert.equal(r.done, true, `probe did not finish (title=${r.title}, error=${r.error})`);
+  assert.deepEqual(r.unmatched, [], "the page asked for a route the stub server does not serve");
+  assert.equal(r.result.booted, true, "the page never finished booting");
+  const s = r.result[key];
+  assert.equal(s.error, undefined, `${key} threw in the browser: ${s.error}`);
+  assert.equal(s.found, true, `${key} did not report`);
+  return s;
+}
+
+/**
+ * The premise every other case rests on: the branch under judgement is
+ * REACHED. build.mjs returns early for an env-admin skill token, so until this
+ * scenario started answering kind:"user", the personal-token path had never
+ * run under a probe at all. Without this, "no error bar appeared" could just
+ * mean "nothing rendered".
+ */
+test("premise: the personal-token section really renders for a DB user", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const s = stageOf(await getRun(gate.chrome), "s1");
+
+  assert.deepEqual(s.h3, [H3_CARD, H3_LIST], "both headings, in order");
+  assert.equal(s.empty, true, "a genuine empty list still says so");
+  assert.equal(s.bar, false);
+  assert.equal(s.table, false);
+  assert.equal(s.card, true);
+});
+
+test("a token list that loaded renders the table, not an error", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const s = stageOf(await getRun(gate.chrome), "s2");
+
+  assert.equal(s.table, true);
+  assert.equal(s.bar, false);
+  assert.equal(s.empty, false, "a non-empty list must not also claim to be empty");
+  assert.ok(s.html.includes("FAKEPFX"), "the row really came from the stub");
+});
+
+test("a 500 shows an error bar, and never the empty state", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const s = stageOf(await getRun(gate.chrome), "s3");
+
+  // The bar itself, with the affordances the jobs one has.
+  assert.equal(s.bar, true, "a failed load must say so");
+  assert.equal(s.barAria, "polite");
+  assert.equal(s.retry, true, "and offer a way to try again");
+
+  // The lie that is being removed: "you have no tokens" when the truth is
+  // "we could not find out".
+  assert.equal(s.empty, false, "the empty state must not be shown on a failure");
+  assert.equal(s.table, false, "and neither must a stale table");
+
+  // ...and only that section. The install card above comes from a different
+  // request and still works; blanking it too would be the #rulesets
+  // admin-403 bug in a new place.
+  assert.equal(s.card, true, "the ① install card survives");
+  assert.deepEqual(s.h3, [H3_CARD, H3_LIST], "both headings survive");
+
+  assert.ok(s.barText.startsWith("个人访问令牌加载失败"), s.barText);
+  // No auto-retry is promised: nothing polls this section.
+  assert.doesNotMatch(s.barText, /自动重试/);
+});
+
+test("the server's 500 body never reaches the DOM", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await getRun(gate.chrome);
+  const s3 = stageOf(r, "s3");
+  const s4 = stageOf(r, "s4");
+
+  // 5xx wording is fixed and interpolates nothing: rest-api.ts hands an
+  // unclassified exception's own text back, which can carry a connection
+  // string's password or an internal hostname.
+  assert.ok(!s3.html.includes(C500), "the 500 body leaked into #tokens");
+  assert.ok(!s4.html.includes(C200), "the non-JSON body leaked into #tokens");
+});
+
+test("a 200 whose body is not JSON is a failure, not an empty list", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const s = stageOf(await getRun(gate.chrome), "s4");
+
+  // NOTE: this case does NOT verify that api() wraps res.json() — with or
+  // without that wrapping the wording lands in jobsErrorText's else branch and
+  // reads identically. What it does hold down is that a parse failure takes
+  // the error path at all rather than the fallback one. The judgement with
+  // teeth for the wrapping is "a create that gets a non-JSON 200..." below.
+  assert.equal(s.bar, true);
+  assert.equal(s.empty, false);
+  assert.equal(s.table, false);
+  assert.equal(s.card, true);
+});
+
+test("a 4xx shows the server's own wording as text, never as markup", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const s = stageOf(await getRun(gate.chrome), "s5");
+
+  assert.equal(s.bar, true);
+  assert.ok(s.barText.startsWith("个人访问令牌加载失败:"), s.barText);
+  // Both halves, and they are not one assertion said twice: the first alone
+  // would pass if the wording were dropped entirely, the second alone if it
+  // were rendered as text AND as an element.
+  assert.ok(s.barText.includes(C4XX), "the server's wording really is shown");
+  assert.equal(s.probeEls, 0, "...and it did not become an element");
+});
+
+test("a later success replaces the bar instead of stacking under it", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const s = stageOf(await getRun(gate.chrome), "s6");
+
+  assert.equal(s.bar, false, "the bar from the previous failure is gone");
+  assert.equal(s.table, true);
+  assert.equal(s.retry, false);
+});
+
+test("a 401 leaves the login gate to it and paints no bar", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const s = stageOf(await getRun(gate.chrome), "s8");
+
+  // Why stage 6 sits immediately before this one: on 401 renderTokens returns
+  // without rewriting #tokens at all, so whatever the previous stage left is
+  // what gets read. If that were a bar, this case would be red for a reason
+  // that has nothing to do with the 401 path.
+  assert.equal(s.bar, false, "an HTTP banner under the login overlay only misleads");
+  assert.equal(s.table, true, "the previous stage's content is simply left alone");
+});
+
+// ---------------------------------------------------------------------------
+// Negative controls. One mutation each, so a red one names exactly which
+// judgement stopped holding, and every one asserts the probe FINISHED before
+// it asserts the judgement inverted — a control that is red because the page
+// never booted proves nothing.
+// ---------------------------------------------------------------------------
+
+const M1 = {
+  file: (tree) => tree.buildMjs,
+  needle: 'let tokens = null, err = null;\n        try { tokens = await api("/api/tokens"); }',
+  replacement: 'let tokens = await load("/api/tokens", []), err = null;\n        try { /* M1 */ }',
+};
+
+const M2 = {
+  file: (tree) => tree.buildMjs,
+  // The bar takes over the whole container instead of its own section.
+  needle: "          card\n          + ",
+  replacement: '          ""\n          + ',
+};
+
+const M3 = {
+  file: (tree) => tree.buildMjs,
+  // The bar goes up AND the empty state is rendered underneath it.
+  needle: '          section = jobsErrorBarHtml("tokens");',
+  replacement:
+    '          section = jobsErrorBarHtml("tokens") + ' +
+    "'<p class=\"muted\">这些是可吊销的额外令牌,供脚本 / CI / MCP 调用 API。</p>';",
+};
+
+const M7 = {
+  file: (tree) => tree.buildMjs,
+  needle: '          if (e && e.message === "unauthorized") return;\n          err = e;',
+  replacement: "          err = e;",
+};
+
+const M9 = {
+  file: (tree) => tree.buildMjs,
+  needle: 'document.getElementById("tokens-error-text").textContent = jobsErrorText(err, "tokens");',
+  replacement: 'document.getElementById("tokens-error-text").innerHTML = jobsErrorText(err, "tokens");',
+};
+
+test("negative control: load(path, []) really does render the empty state on a 500", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await runScenario(gate.chrome, "tok_m1", M1);
+
+  assert.equal(r.done, true, `the control's own run must finish too (title=${r.title}, error=${r.error})`);
+  const s3 = r.result.s3;
+  assert.equal(s3.error, undefined, `s3 threw: ${s3.error}`);
+  assert.equal(s3.bar, false, "with the fallback back, no bar is drawn");
+  assert.equal(s3.empty, true, "and the page claims you have no tokens");
+  // The 200-but-not-JSON stage goes the same way, which is the other half of
+  // what the fallback was hiding.
+  assert.equal(r.result.s4.bar, false);
+  assert.equal(r.result.s4.empty, true);
+});
+
+test("negative control: a bar that replaces the whole container loses the install card", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await runScenario(gate.chrome, "tok_m2", M2);
+
+  assert.equal(r.done, true, `the control's own run must finish too (title=${r.title}, error=${r.error})`);
+  assert.equal(r.result.s3.error, undefined, `s3 threw: ${r.result.s3.error}`);
+  assert.equal(r.result.s3.bar, true, "the bar itself still appears");
+  assert.equal(r.result.s3.card, false, "but the ① install card is gone with it");
+});
+
+test("negative control: rendering the empty state under the bar is caught", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await runScenario(gate.chrome, "tok_m3", M3);
+
+  assert.equal(r.done, true, `the control's own run must finish too (title=${r.title}, error=${r.error})`);
+  assert.equal(r.result.s3.error, undefined, `s3 threw: ${r.result.s3.error}`);
+  assert.equal(r.result.s3.bar, true, "the bar is up");
+  assert.equal(r.result.s3.empty, true, "and the lie is right underneath it");
+});
+
+test("negative control: without the 401 guard a bar is drawn under the login overlay", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await runScenario(gate.chrome, "tok_m7", M7);
+
+  assert.equal(r.done, true, `the control's own run must finish too (title=${r.title}, error=${r.error})`);
+  assert.equal(r.result.s8.error, undefined, `s8 threw: ${r.result.s8.error}`);
+  assert.equal(r.result.s8.bar, true, "the 401 now paints a bar of its own");
+});
+
+test("negative control: writing the bar's wording as innerHTML executes the 4xx body", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await runScenario(gate.chrome, "tok_m9", M9);
+
+  assert.equal(r.done, true, `the control's own run must finish too (title=${r.title}, error=${r.error})`);
+  assert.equal(r.result.s5.error, undefined, `s5 threw: ${r.result.s5.error}`);
+  assert.ok(r.result.s5.probeEls >= 1, "the server's wording really does become an element");
+});

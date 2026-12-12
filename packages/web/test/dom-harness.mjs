@@ -91,7 +91,8 @@ export function domForced() {
 }
 
 const SKIPPED_JUDGEMENTS =
-  "J1 错误列转义 / J3 PR 标题转义 / J2 换账号令牌失效 / 三条阴性对照 / " +
+  "J1 错误列转义 / J3 PR 标题转义 / J2 换账号令牌失效 / " +
+  "#tokens 分段错误态(8 个阶段) / 八条阴性对照 / " +
   "探针完成标记自检 / raw 响应哨兵自检";
 
 function searchedPaths() {
@@ -336,7 +337,14 @@ export async function runProbe(opts) {
           "--dump-dom",
           url,
         ],
-        { maxBuffer: 64 * 1024 * 1024, timeout: 60_000 },
+        // A wall-clock guard against a browser that hung, not a budget:
+        // how much PAGE time elapses is --virtual-time-budget's job. 60s
+        // was not enough headroom once this suite grew past a handful of
+        // launches — a cold start on a loaded machine crossed it and
+        // reported as 'the probe never finished', which is a false red for
+        // a judgement that is fine. Raising it costs nothing when Chrome
+        // behaves (a warm run here is well under a second).
+        { maxBuffer: 64 * 1024 * 1024, timeout: 180_000 },
       );
       rawHtml = stdout;
     } catch (e) {

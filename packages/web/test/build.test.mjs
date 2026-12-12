@@ -280,6 +280,55 @@ test("no second, unredacted rendering path survives in dist", async () => {
   );
 });
 
+test("renderTokens keeps the install card up when the token list fails", async () => {
+  // bl_1f29c2b2-ebb: the section used to be `load("/api/tokens", [])`, and
+  // load() hands the fallback back on ANY failure — so a 500 rendered the
+  // "you have none, make one if you like" paragraph. The page could not tell
+  // "you have no tokens" from "this did not load", on the one view whose
+  // whole job is telling you which credentials exist.
+  //
+  // These are source assertions and they are weak by construction: they catch
+  // a line being deleted, not a line wired somewhere that no longer runs. The
+  // judgement with teeth is in test/dom-tokens.test.mjs, which drives this
+  // function in a browser and reads the DOM back.
+  const src = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
+  const i = src.indexOf("async function renderTokens(");
+  assert.ok(i >= 0, "renderTokens still exists");
+  const body = src.slice(i, src.indexOf("\n      document.getElementById(\"token-form\")", i));
+  assert.doesNotMatch(body, /load\("\/api\/tokens"/, "the swallowing fallback is gone");
+  assert.match(body, /let tokens = null, err = null;/);
+  assert.match(body, /try \{ tokens = await api\("\/api\/tokens"\); \}/);
+  // The table/empty-state is built in the else branch only: on failure
+  // `tokens` is null, so a stray `tokens.map` outside it would throw rather
+  // than quietly render a lie.
+  assert.equal(body.split("tokens.map(").length - 1, 1, "one tokens.map, and it is guarded");
+  assert.ok(
+    body.indexOf("} else {") < body.indexOf("tokens.map("),
+    "tokens.map must sit inside the else branch",
+  );
+  // card and the ② heading are concatenated unconditionally — the bar replaces
+  // the section its failed request feeds, not the whole container.
+  // build.mjs is itself a template literal, so an inner backtick reads `\``.
+  const paint = body.slice(body.indexOf('document.querySelector("#tokens").innerHTML =\n          card'));
+  assert.match(
+    paint,
+    /^document\.querySelector\("#tokens"\)\.innerHTML =\n {10}card\n {10}\+ \\`<h3>② /,
+    "card and the ② heading are concatenated unconditionally",
+  );
+  assert.match(paint, /\+ section;/);
+  // The 401 guard is renderTokens's own, and it precedes everything that
+  // paints: same reason as loadJobs's, which has its own case below.
+  assert.match(body, /if \(e && e\.message === "unauthorized"\) return;/);
+  assert.ok(
+    body.indexOf('e.message === "unauthorized"') < body.indexOf('jobsErrorBarHtml("tokens")'),
+    "the guard comes before the bar is built",
+  );
+  // And the wording goes in as text. innerHTML here would be an XSS: the 4xx
+  // branch of jobsErrorText carries the server's own, unescaped wording.
+  assert.match(body, /getElementById\("tokens-error-text"\)\.textContent = jobsErrorText\(err, "tokens"\)/);
+  assert.doesNotMatch(body, /tokens-error-text"\)\.innerHTML/);
+});
+
 test("loadJobs returns on 401 before it ever renders an error bar", async () => {
   // Source-level assertion, deliberately weaker than the runtime ones above:
   // loadJobs lives inside build.mjs's template literal, so it cannot be
@@ -289,14 +338,17 @@ test("loadJobs returns on 401 before it ever renders an error bar", async () => 
   // first refresh after signing back in.
   const src = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
   const guard = 'if (e && e.message === "unauthorized") return;';
-  assert.equal(
-    src.split(guard).length - 1,
-    1,
-    "exactly one 401 early-return guard",
+  // Scoped to loadJobs. renderTokens carries the same guard now, for the same
+  // reason, and has its own case; counting across the whole file would make
+  // this one answer for both and stop being about loadJobs at all.
+  const i = src.indexOf("async function loadJobs(");
+  assert.ok(i >= 0, "loadJobs still exists");
+  const body = src.slice(i, src.indexOf("\n      // Replace the list with an error bar", i));
+  assert.equal(body.split(guard).length - 1, 1, "exactly one 401 early-return guard in loadJobs");
+  assert.ok(
+    body.indexOf("showJobsError(e)") > body.indexOf(guard),
+    "the guard comes before the error bar is rendered",
   );
-  const g = src.indexOf(guard);
-  const show = src.indexOf("showJobsError(e)");
-  assert.ok(show > g, "the guard comes before the error bar is rendered");
 });
 
 test("the failure path of getSkillToken cannot regress to the old write-through cache", async () => {
@@ -375,22 +427,26 @@ test("every error-bar call site passes a literal kind", async () => {
   const src = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
   assert.deepEqual(
     [...src.matchAll(/jobsErrorBarHtml\(([^)]*)\)/g)].map((m) => m[1]),
-    ['"jobs"'],
+    ['"jobs"', '"tokens"'],
   );
   assert.deepEqual(
     [...src.matchAll(/jobsErrorText\(([^)]*)\)/g)].map((m) => m[1]),
-    ['err, "jobs"'],
+    ['err, "jobs"', 'err, "tokens"'],
   );
 });
 
-test("the 401 literal api() throws and loadJobs compares stays byte-identical", async () => {
-  // The two halves are coupled by a bare string; a typo on either side turns
+test("the 401 literal api() throws and its readers compare stays byte-identical", async () => {
+  // The halves are coupled by a bare string; a typo on either side turns
   // "the login gate is already up" into "render an HTTP banner over it".
   const src = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
   const thrown = 'throw new Error("unauthorized")';
   const compared = 'e.message === "unauthorized"';
   assert.equal(src.split(thrown).length - 1, 1, `exactly one ${thrown}`);
-  assert.equal(src.split(compared).length - 1, 1, `exactly one ${compared}`);
+  // Two readers now: loadJobs and renderTokens. Both return before painting a
+  // bar, for the same reason — the login overlay is already covering the view,
+  // so an HTTP banner under it would only be misleading, and its retry button
+  // could earn nothing but another 401.
+  assert.equal(src.split(compared).length - 1, 2, `exactly two ${compared}`);
   // And api()'s new message channel must not have swallowed the 401 path: the
   // throw has to come before the !ok branch that calls httpErrorMessage.
   assert.ok(
