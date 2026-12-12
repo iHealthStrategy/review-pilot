@@ -70,11 +70,24 @@ export function findChrome() {
 
 /** Is the harness in "a missing browser is a failure" mode? */
 export function domForced() {
-  // Written out literally on purpose: this is the guard-rail switch, so what
-  // counts as "on" may have exactly one answer. `RP_DOM_REQUIRED=true` or
-  // `=yes` is NOT on — a loose parser here would let a mistyped CI value fall
-  // back to skipping, silently, which is the whole failure mode being guarded.
-  return process.env.RP_DOM_REQUIRED === "1" || process.env.CI === "true";
+  // RP_DOM_REQUIRED has exactly ONE "on" value: "1". Anything else non-empty
+  // is a mistake and fails loudly, right here.
+  //
+  // The comment this replaces claimed the strict compare stopped a mistyped
+  // value from "silently falling back to skip". It did the opposite: measured
+  // on 37256da, `RP_DOM_REQUIRED=true` skipped all five cases in dom.test.mjs
+  // without a word (fu_20ba5263). An empty value still reads as "not set" —
+  // `RP_DOM_REQUIRED=` is how a shell unsets it, the same rule CHROME_PATH
+  // uses. `CI=true` stays a separate, standard signal and is NOT validated
+  // here: the platform sets it, a person does not type it.
+  const raw = process.env.RP_DOM_REQUIRED;
+  if (raw !== undefined && raw !== "" && raw !== "1") {
+    assert.fail(
+      `RP_DOM_REQUIRED 无法识别的取值 ${JSON.stringify(raw)}:只接受 "1"(强制执行) 或不设置/空(默认档)。` +
+        `不按「未设置」处理 —— 那正是 fu_20ba5263 要消掉的静默回落。`,
+    );
+  }
+  return raw === "1" || process.env.CI === "true";
 }
 
 const SKIPPED_JUDGEMENTS =
