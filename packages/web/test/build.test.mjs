@@ -479,6 +479,76 @@ test("api() routes every non-ok response through httpErrorMessage, raw text to c
   assert.doesNotMatch(thrown[1], /\$\{|" \+|\+ "/, `interpolated: ${thrown[1]}`);
 });
 
+/*
+ * bl_1d13f29c（16 处 e.message 直接上屏可能回显明文凭证）—— 关单记录
+ *
+ * 范围（本记录写作时在当前检出上实测，口径 = 下面两条 grep）：
+ *   grep -n 'alert(e.message)' scripts/build.mjs
+ *     → 9 处：815 / 877 / 888 / 895 / 1074 / 1572 / 1577 / 1597 / 1944
+ *   grep -n 'textContent = "✗ " + e.message' scripts/build.mjs
+ *     → 7 处：842 / 956 / 1100 / 1280 / 1442 / 1894 / 1908
+ *   合计 16，与 src/render-jobs.mjs:42-47 的注释逐字一致（书面依据直接引用该
+ *   注释，不另写论证）。行号会随改动漂移，数目与两条 grep 命令不会。
+ *
+ * 结论：在 redactJobError 现有脱敏规则覆盖范围内等价闭合。
+ *   这 16 处显示的 e.message 全部由 api() 产出，而 api() 的三条出口都已收口：
+ *     · 401 抛固定串 "unauthorized"；
+ *     · !ok 抛 httpErrorMessage(...)：5xx 完全不插 detail，4xx 过 redactJobError；
+ *     · 2xx 非 JSON 自本轮起抛固定串（api() 里 res.json() 外面那层 try）。
+ *
+ * 三条前提，任一变化即重开此条：
+ *   1. 那 16 处只读 e.message、不读第二来源。已核：9 处全是 alert(e.message)，
+ *      7 处全是 out.textContent = "✗ " + e.message，没有第二个取值点。
+ *   2. e.message 里带着 api() 的 path。**设计稿说「只有一处 path 不是常量」，
+ *      实测不成立** —— 16 处里有 8 处的 path 是拼出来的：
+ *        815  /api/jobs/<id>/retry                   id 来自 data-job
+ *        877  /api/schedules/<id>/run                data-run
+ *        895  /api/schedules/<id>                    data-del
+ *        1074 /api/tokens/<id>                       data-revoke
+ *        1572 /api/rulesets/<id>                     data-del-rs
+ *        1577 /api/rulesets/<id>/fork                data-fork-rs
+ *        1944 /api/users/<id>/role                   data-role-for
+ *        1907 /api/attest/policy?project=<proj>      row.dataset.proj（encodeURIComponent）
+ *      插进去的全是**页面自己刚渲染出来的服务端行标识**（任务 / 排期 / 令牌行 /
+ *      规则集 / 用户 / 项目名），不是凭证——令牌那条拼的是 tok_ 行 id，不是
+ *      令牌明文。前提因此改写为：这些 data-* 属性里只能是行标识；哪天有谁把
+ *      凭证写进某个 data-* 并用它拼 path，这一条就得重开。
+ *   3. 4xx 分支依赖 redactJobError 的规则覆盖面。短串、带点的 JWT、邮箱、
+ *      百分号编码仍有缺口，这是已知残留、不是已闭合，见 bl_3f50dd6e-6d0。
+ *      按 s_abfd696d，该正则与服务端 git-safety.ts 的 redactCreds 字面量同源，
+ *      前端不得单方面扩充。
+ *
+ * 下面那条 fetch( 唯一性断言的局限（开发的保留意见，原样记录）：
+ *   它只挡「页面里新开一条 fetch」。挡不住在 api() 的 try 里写 res.text()、
+ *   挡不住 new Error(detail) 把服务端原文塞回 message，也挡不住
+ *   globalThis.fetch。不得据此声称闸门被永久守住。
+ *
+ * 状态变更不由本流水线落槌：本轮只产出本记录与下面的锁定断言，是否正式关闭
+ * 交监督员 / 人。
+ */
+test("the page opens exactly one fetch(), so api() is the only HTTP gate", async () => {
+  const html = await readFile(resolve(root, "dist", "index.html"), "utf8");
+  const n = html.split("fetch(").length - 1;
+  assert.equal(n, 1, `dist/index.html 里 fetch( 应恰好 1 处(api() 内),实际 ${n} 处`);
+});
+
+test("the 16 e.message sinks still read e.message and nothing else", async () => {
+  // The count, not the line numbers: this is the premise the close-out record
+  // above rests on, and it is the half that can be mechanically re-checked.
+  const src = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
+  assert.equal(src.split("alert(e.message)").length - 1, 9);
+  assert.equal(src.split('textContent = "✗ " + e.message').length - 1, 7);
+  // No sink reads a second property off the exception (e.stack, e.cause, …).
+  assert.deepEqual(
+    [...src.matchAll(/alert\(e\.(\w+)/g)].map((m) => m[1]).filter((k) => k !== "message"),
+    [],
+  );
+  assert.deepEqual(
+    [...src.matchAll(/textContent = "✗ " \+ e\.(\w+)/g)].map((m) => m[1]).filter((k) => k !== "message"),
+    [],
+  );
+});
+
 test("the jobs backoff ladder is computed by the tested pure function", async () => {
   const html = await readFile(resolve(root, "dist", "index.html"), "utf8");
   assert.match(html, /const wait = jobsBackoffMs\(jobsFailStreak\)/);
