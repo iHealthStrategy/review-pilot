@@ -13,12 +13,12 @@
  */
 
 /**
- * The real-page probe. Two judgements, `out.j1` and `out.j2`.
+ * The real-page probe. Three judgements, `out.j1`, `out.j3` and `out.j2`.
  *
  * Three rules this probe must keep:
  *
- *  1. J1 and J2 each get their OWN try/catch. If one throws, the other still
- *     has to report, or one red judgement hides the other's true state.
+ *  1. Each judgement gets its OWN try/catch. If one throws, the others still
+ *     have to report, or one red judgement hides the others' true state.
  *  2. The completion marker is written LAST and in a fixed order: the `<pre>`
  *     first, `document.title` after it. The other way round would leave a run
  *     that says "finished" while carrying no result.
@@ -30,7 +30,7 @@
 export const MAIN_PROBE = `
 (async () => {
   const CFG = window.__RP_PROBE_CFG__;
-  const out = { j1: {}, j2: {} };
+  const out = { j1: {}, j2: {}, j3: {} };
   const until = async (pred, ms, what) => {
     const t0 = Date.now();
     for (;;) {
@@ -53,6 +53,19 @@ export const MAIN_PROBE = `
     out.j1.titleAttr = cell.getAttribute("title");
     out.j1.found = true;
   } catch (e) { out.j1.error = String((e && e.message) || e); }
+
+  // ---- J3: a PR title that is markup lands in the PR cell as text ----
+  // Its own try/catch and its own fields: J1 reads the error column, J3 the
+  // PR column, and the two escape call sites are different lines.
+  try {
+    await until(() => document.querySelector(rowSel), 8000, "jobs row");
+    const cell = document.querySelector(rowSel + " td:first-child");
+    if (!cell) throw new Error("no PR cell in the jobs row");
+    out.j3.probeEls = cell.querySelectorAll("[data-probe]").length;
+    out.j3.text = cell.textContent;
+    out.j3.titleAttr = cell.getAttribute("title");
+    out.j3.found = true;
+  } catch (e) { out.j3.error = String((e && e.message) || e); }
 
   // ---- J2: switching accounts drops the cached skill token ----
   try {

@@ -125,7 +125,14 @@ const MAIN_CFG = {
       progress: 100,
       logs: [],
       createdAt: "2026-01-01T11:57:00.000Z",
-      pullRequest: null,
+      // The SAME payload in the PR title. jobsTableHtml escapes it at a
+      // different call site (render-jobs.mjs:134) than the error column's
+      // (:139), and until this round only the error column had a runtime
+      // judgement — dropping escHtml(pr.title) left the whole suite green
+      // (fu_666161ab). The no-double-quote rule above applies here for the
+      // same reason and doubly so: :142 puts prText in title="…" AND in the
+      // cell body.
+      pullRequest: { number: 7, title: PAYLOAD, url: "https://example.invalid/pr/7" },
       findingsCount: 0,
       error: PAYLOAD,
     },
@@ -139,6 +146,13 @@ const M1 = {
   // unescape the whole page and the judgement would stop being about this line.
   needle: "escHtml(redactJobError(j.error, 120))",
   replacement: "redactJobError(j.error, 120)",
+};
+
+/** Mutation M5: drop the escaping at the ONE call site that renders pr.title. */
+const M5 = {
+  file: (tree) => tree.renderJobs,
+  needle: "escHtml(pr.title)",
+  replacement: "pr.title",
 };
 
 /** Mutation M2: drop the cache invalidation setToken does on account switch. */
@@ -195,6 +209,28 @@ test("a failed job's error text is rendered as text, not as markup", async (t) =
   assert.ok(j1.text.includes("<b"), "the raw text must be visible as text");
   assert.equal(j1.text, PAYLOAD);
   assert.equal(j1.titleAttr, PAYLOAD, "and the tooltip carries the same text, unparsed");
+});
+
+test("a PR title that is markup is rendered as text, not as markup", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await getMainRun(gate.chrome);
+
+  assert.equal(r.done, true, `probe did not finish (title=${r.title}, error=${r.error})`);
+  assert.deepEqual(r.unmatched, [], "the page asked for a route the stub server does not serve");
+  const j3 = r.result.j3;
+  assert.equal(j3.error, undefined, `J3 threw in the browser: ${j3.error}`);
+  assert.equal(j3.found, true);
+
+  // The expected string is built HERE, from the literals in
+  // render-jobs.mjs:134 ("#" + number + " " + title) — not by calling escHtml
+  // or jobsTableHtml. An expectation computed by the code under test stays
+  // green when that code breaks.
+  const expected = "#7 " + PAYLOAD;
+  assert.equal(j3.probeEls, 0, "the title must not have become an element in the cell");
+  assert.ok(j3.text.includes("<b"), "the raw text must be visible as text");
+  assert.equal(j3.text, expected);
+  assert.equal(j3.titleAttr, expected, "and the tooltip carries the same text, unparsed");
 });
 
 test("switching accounts invalidates the cached skill token", async (t) => {
@@ -254,4 +290,17 @@ test("negative control: dropping _skillTokCache.invalidate() turns J2 red", asyn
     j2.copy2.includes("SKILLTOKA"),
     "without invalidate() the second render must still serve account A's cached token",
   );
+});
+
+test("negative control: dropping escHtml at the pr.title call site turns J3 red", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await runScenario(gate.chrome, "m5", M5);
+
+  assert.equal(r.done, true, `the control's own run must finish too (title=${r.title}, error=${r.error})`);
+  const j3 = r.result.j3;
+  assert.equal(j3.error, undefined, `J3 threw in the browser: ${j3.error}`);
+  assert.equal(j3.found, true, "the mutated page must still render the row");
+  assert.ok(j3.probeEls >= 1, "without escHtml the title must really become an element");
+  assert.ok(!j3.text.includes("<b"), "...and must stop being visible as text");
 });

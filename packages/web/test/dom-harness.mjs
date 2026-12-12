@@ -91,7 +91,8 @@ export function domForced() {
 }
 
 const SKIPPED_JUDGEMENTS =
-  "J1 渲染转义 / J2 换账号令牌失效 / 两条阴性对照 / 探针完成标记自检";
+  "J1 错误列转义 / J3 PR 标题转义 / J2 换账号令牌失效 / 三条阴性对照 / " +
+  "探针完成标记自检 / raw 响应哨兵自检";
 
 function searchedPaths() {
   const override = process.env.CHROME_PATH;
