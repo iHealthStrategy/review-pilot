@@ -251,6 +251,35 @@ export const TOKENS_PROBE = `
     out.s7 = { resultText: document.getElementById("token-result").textContent, found: true };
   } catch (e) { out.s7 = { error: String((e && e.message) || e) }; }
 
+  // ---- stage 9: the retry button is PRESSED, not merely counted. Until
+  // fu_595a6a4d this probe only checked that #tokens-error-retry existed;
+  // deleting the line that binds its onclick left the whole forced suite
+  // green, so the button could have been decorative and nothing would have
+  // said so.
+  //
+  // The bar goes up on 9 (503), the stub is flipped to a healthy list on 10,
+  // and only the click can turn one into the other. Nothing polls #tokens —
+  // renderTokens runs on showView("account"), on a revoke and on a create,
+  // never on a timer — so unlike #schedules the DOM outcome here really is
+  // caused by the click and can be asserted directly.
+  //
+  // The wait is bounded and does NOT throw: with the onclick deleted (the
+  // negative control) this still has to produce a clean snapshot of "it
+  // stayed broken", not a stage that reports as an exception.
+  try {
+    await fetch("/__probe/stage?s=9");
+    await renderTokens();
+    const before = snap();
+    const btn = document.getElementById("tokens-error-retry");
+    out.s9 = { before: before, hadButton: !!btn };
+    await fetch("/__probe/stage?s=10");
+    if (btn) btn.click();
+    try { await until(() => !document.getElementById("tokens-error"), 2000, "the retry to land"); }
+    catch (e) { out.s9.timedOut = true; }
+    out.s9.after = snap();
+    out.s9.found = true;
+  } catch (e) { out.s9 = { error: String((e && e.message) || e) }; }
+
   try { out.s8 = await stage(8); }
   catch (e) { out.s8 = { error: String((e && e.message) || e) }; }
 

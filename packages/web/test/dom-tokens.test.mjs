@@ -63,6 +63,11 @@ function tokenRoutes() {
         case 4: return rawResponse(200, "text/html; charset=utf-8", C200 + NOT_JSON);
         case 5: return rawResponse(403, "application/json", JSON.stringify({ error: C4XX }));
         case 6: return [FAKE_ROW];
+        // 9 / 10 are the retry-click pair (fu_595a6a4d): fail, then recover.
+        // They take numbers nothing else uses so the probe can visit them
+        // between 7 and 8 without renumbering a single existing judgement.
+        case 9: return rawResponse(503, "application/json", JSON.stringify({ error: C500 }));
+        case 10: return [FAKE_ROW];
         case 8: return rawResponse(401, "application/json", JSON.stringify({ error: "nope" }));
         default: return [];
       }
@@ -235,10 +240,12 @@ test("a 401 leaves the login gate to it and paints no bar", async (t) => {
   if (!gate) return;
   const s = stageOf(await getRun(gate.chrome), "s8");
 
-  // Why stage 6 sits immediately before this one: on 401 renderTokens returns
-  // without rewriting #tokens at all, so whatever the previous stage left is
-  // what gets read. If that were a bar, this case would be red for a reason
-  // that has nothing to do with the 401 path.
+  // Why the stage before this one must leave #tokens in a NON-error state: on
+  // 401 renderTokens returns without rewriting #tokens at all, so whatever the
+  // previous stage left is what gets read. If that were a bar, this case would
+  // be red for a reason that has nothing to do with the 401 path. That used to
+  // be stage 6; since fu_595a6a4d it is the retry-click stage, which ends on a
+  // recovered, healthy table — so the premise still holds.
   assert.equal(s.bar, false, "an HTTP banner under the login overlay only misleads");
   assert.equal(s.table, true, "the previous stage's content is simply left alone");
 });
@@ -263,6 +270,30 @@ test("a create that gets a non-JSON 200 reports a format error, not the body", a
 
   assert.ok(!s.resultText.includes(CPOST), `the response body reached the screen: ${s.resultText}`);
   assert.ok(s.resultText.includes("响应格式异常"), s.resultText);
+});
+
+test("the retry button really re-issues the request and brings the list back", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await getRun(gate.chrome);
+  assert.equal(r.done, true, `probe did not finish (title=${r.title}, error=${r.error})`);
+  const s = r.result.s9;
+  assert.equal(s.error, undefined, `s9 threw in the browser: ${s.error}`);
+  assert.equal(s.found, true);
+
+  // fu_595a6a4d. Every case above checked only that the button EXISTED —
+  // deleting the line that binds its onclick left the whole forced suite
+  // green, so the button could have been decorative and nothing would have
+  // said so.
+  assert.equal(s.hadButton, true, "premise: there was a button to press");
+  assert.equal(s.before.bar, true, "premise: it started from the failure state");
+  assert.equal(s.before.table, false);
+  assert.equal(s.timedOut, undefined, "the retry never landed");
+  assert.equal(s.after.bar, false, "the bar is gone");
+  assert.equal(s.after.table, true, "and the real list is back");
+  // Nothing polls #tokens — renderTokens runs on showView("account"), on a
+  // revoke and on a create — so the click is the only thing that can have
+  // turned one into the other.
 });
 
 // ---------------------------------------------------------------------------
@@ -380,6 +411,29 @@ const M4 = {
     '        catch { throw new Error("响应格式异常:服务返回的内容不是合法 JSON"); }',
   replacement: "        return res.json();",
 };
+
+const M10 = {
+  file: (tree) => tree.buildMjs,
+  // The whole binding line, deleted. This is the hole fu_595a6a4d reported:
+  // on the unmutated tree the forced suite was 106/106 green with this line
+  // gone.
+  needle: '          document.getElementById("tokens-error-retry").onclick = () => { renderTokens(); };\n',
+  replacement: "",
+};
+
+test("negative control: a retry button with no handler stays broken", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await runScenario(gate.chrome, "tok_m10", M10);
+
+  assert.equal(r.done, true, `the control's own run must finish too (title=${r.title}, error=${r.error})`);
+  const s = r.result.s9;
+  assert.equal(s.error, undefined, `s9 threw: ${s.error}`);
+  assert.equal(s.hadButton, true, "the button is still rendered — it just does nothing");
+  assert.equal(s.timedOut, true, "so the recovery never arrives");
+  assert.equal(s.after.bar, true, "the bar is still up");
+  assert.equal(s.after.table, false, "and the list never came back");
+});
 
 test("negative control: without the try, the response body is printed verbatim", async (t) => {
   const gate = domGate(t);
