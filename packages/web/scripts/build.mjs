@@ -1946,10 +1946,50 @@ curl \${o}/api/jobs      -H "Authorization: Bearer rpat_…"</pre>
         });
       }
 
+      // #schedules is the same shape as #jobs: one section fed by exactly one
+      // request, repainted by the same 5s refresh(). So it gets the same bar
+      // and the same no-rebuild rule — see showJobsError above for why that
+      // rule is load-bearing rather than cosmetic (a rebuilt bar swaps the
+      // retry button out from under a finger every 5 seconds).
+      //
+      // It does NOT get a backoff, and that is scoped out on purpose rather
+      // than forgotten: the request rhythm stays byte-identical to what it is
+      // today. jobsBackoffMs(1) is 0 anyway, so even over in loadJobs one
+      // failure already means "try again on the next 5s tick".
+      function showSchedulesError(err) {
+        if (!document.getElementById("schedules-error")) {
+          document.querySelector("#schedules").innerHTML = jobsErrorBarHtml("schedules");
+          document.getElementById("schedules-error-retry").onclick = () => { loadSchedules(); };
+        }
+        document.getElementById("schedules-error-text").textContent = jobsErrorText(err, "schedules");
+      }
+
+      // Not load("/api/schedules", []): that swallowed every failure into the
+      // fallback, and renderSchedules turns [] into "暂无定时扫描。点上方 +
+      // 新建定时扫描" — telling a reader with ten live scans that they have
+      // none, every 5 seconds, and inviting them to make another.
+      async function loadSchedules() {
+        let schedules;
+        try {
+          schedules = await api("/api/schedules");
+        } catch (e) {
+          // api() already cleared the token and raised the login gate on a
+          // 401, so the section sits behind an overlay; a banner under it
+          // would only mislead. Same guard, same reason, as loadJobs and
+          // renderTokens.
+          if (e && e.message === "unauthorized") return;
+          console.error(e);                        // already redacted; see api()
+          showSchedulesError(e);
+          return;
+        }
+        renderSchedules(schedules);
+      }
+
       // The jobs list deliberately does not go through load(): when it fails the
       // user has to see that it failed, not demo rows standing in for real ones.
       // The backoff is scoped to this one call — the 5s setInterval below and
-      // the other loaders are untouched.
+      // the other loaders are untouched (loadSchedules just above deliberately
+      // has none this round: same request rhythm as before).
       let jobsSkipUntil = 0;
       let jobsFailStreak = 0;
       async function loadJobs() {
@@ -1979,7 +2019,7 @@ curl \${o}/api/jobs      -H "Authorization: Bearer rpat_…"</pre>
 
       async function refresh() {
         if (!me) return;
-        renderSchedules(await load("/api/schedules", []));
+        await loadSchedules();
         await loadJobs();
         // Keep an open task detail's progress/logs fresh while polling.
         const [v, sub] = (location.hash.slice(1) || "").split("/");

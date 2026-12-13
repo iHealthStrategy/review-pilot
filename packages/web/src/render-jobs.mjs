@@ -193,7 +193,7 @@ function scanBranchErrorHtml(error) {
  *   prefix    -> the DOM ids (#<prefix>-error / -error-text / -error-retry).
  *                Two bars on one page sharing ids means getElementById binds
  *                the retry button to whichever rendered first, i.e. to the
- *                other section (build.mjs:779-784).
+ *                other section (build.mjs:790-795, showJobsError's if block).
  *   subject   -> whose load failed. Free text at the call site is how the
  *                account page ends up saying "任务列表加载失败:服务暂时不可用".
  *   autoRetry -> a FACT about the caller, not a matter of taste. `loadJobs`
@@ -202,6 +202,11 @@ function scanBranchErrorHtml(error) {
  *                after a revoke and after a create — `refresh()` never touches
  *                it, so promising a retry that never comes would be the same
  *                lie this round takes out of the empty state.
+ *                A backoff is NOT what makes this true: `loadSchedules` runs
+ *                on the same 5s `refresh()` and has none of its own (scoped
+ *                out this round; the backoff is its own pool item). The
+ *                promise holds either way — adding a backoff later only makes
+ *                the retry slower, never absent.
  *
  * Shape check BEFORE the table lookup, and `hasOwnProperty` rather than a
  * truthiness test: the prefix is interpolated into HTML ids, and
@@ -213,8 +218,10 @@ function scanBranchErrorHtml(error) {
  * failure this component exists to prevent. Both call sites pass a literal,
  * so nothing on the production path can reach either throw.
  *
- * Adding a section (#rulesets is next) = one row here. Do not copy the two
- * builders below.
+ * Adding a section = one row here. Do not copy the two builders below.
+ * (#schedules was this round's; #rulesets still needs its own — it has four
+ * loads feeding one container, so it needs a failure-granularity decision
+ * first, which is why it is not simply a third row.)
  */
 function errorBarKind(kind) {
   if (typeof kind !== "string" || !/^[a-z][a-z-]*$/.test(kind)) {
@@ -223,6 +230,7 @@ function errorBarKind(kind) {
   const table = {
     jobs: { subject: "任务列表", autoRetry: true },
     tokens: { subject: "个人访问令牌", autoRetry: false },
+    schedules: { subject: "定时扫描列表", autoRetry: true },
   };
   if (!Object.prototype.hasOwnProperty.call(table, kind)) {
     throw new Error("unknown error bar kind: " + kind);
@@ -244,8 +252,11 @@ function errorBarKind(kind) {
  * `#<prefix>-error-text` with `textContent`, NEVER as HTML — the 4xx branch
  * carries the server's own wording and is not escaped.
  *
- * The `jobs` in both names is history: they serve #jobs and #tokens alike. A
- * new section adds a row to `errorBarKind`, it does not copy this function.
+ * The `jobs` in both names is history: they serve #jobs, #tokens and
+ * #schedules alike. A new section adds a row to `errorBarKind`, it does not
+ * copy this function. Renaming them is a separate, behaviour-free round —
+ * doing it here would bury this round's semantic diff and cut `git log -L`
+ * exactly where the meaning changed.
  */
 function jobsErrorBarHtml(kind) {
   const p = errorBarKind(kind).prefix;

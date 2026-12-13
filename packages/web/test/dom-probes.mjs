@@ -261,3 +261,291 @@ export const TOKENS_PROBE = `
   document.title = "PROBE_DONE";
 })();
 `;
+
+/**
+ * The #schedules probe. Twelve stages behind ONE boot, each with its own
+ * try/catch writing its own field, because a stage that throws must not take
+ * the others' verdicts down with it.
+ *
+ * Stage ORDER is load-bearing and is not the same thing as the stage NUMBERS
+ * (those are just stub selectors, server-side and sticky):
+ *   - s8 (401) runs LAST: api() clears the token and raises the login gate on
+ *     a 401, which stops refresh() for good. Anything after it would be
+ *     judging a page that no longer polls.
+ *   - s6b (a healthy empty list) runs immediately before s7/s8 so the section
+ *     is in a NON-error state before the stages that cannot clean up after
+ *     themselves.
+ *   - the backoff reading (jobsFailStreak) is taken BEFORE s7, which is the
+ *     only stage that fails /api/jobs and therefore the only one that moves
+ *     it. Read it after and it says nothing.
+ *
+ * No backtick and no dollar-brace anywhere in here: this whole file is a
+ * template literal, and either one would end it early and report the syntax
+ * error somewhere else entirely.
+ */
+export const SCHEDULES_PROBE = `
+(async () => {
+  const out = { timeline: [] };
+  const until = async (pred, ms, what) => {
+    const t0 = Date.now();
+    for (;;) {
+      try { if (pred()) return; } catch (e) {}
+      if (Date.now() - t0 > ms) throw new Error("timeout waiting for " + what);
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  };
+
+  // What the section is showing, as one word. "empty" is the state this whole
+  // round exists to keep out of a failure.
+  const kindOf = (root) => {
+    if (!root) return "gone";
+    if (root.querySelector("#schedules-error")) return "bar";
+    if (root.querySelector("table")) return "table";
+    if (root.querySelector("[data-loading]")) return "loading";
+    if (root.textContent.indexOf("暂无定时扫描") >= 0) return "empty";
+    return "other";
+  };
+
+  // Installed before the first render lands: the page's inline script ends on
+  // init(), which is async and parks on await api("/api/auth/me"), so this
+  // script runs while #schedules still holds its static loading div. The
+  // section element itself is never replaced (only its innerHTML), so one
+  // observer on it sees every repaint.
+  const root0 = document.querySelector("#schedules");
+  out.timeline.push(kindOf(root0));
+  if (root0) {
+    new MutationObserver(() => {
+      const k = kindOf(document.querySelector("#schedules"));
+      if (out.timeline[out.timeline.length - 1] !== k) out.timeline.push(k);
+    }).observe(root0, { childList: true, subtree: true, characterData: true });
+  }
+
+  const snap = () => {
+    const root = document.querySelector("#schedules");
+    const bar = root.querySelector("#schedules-error");
+    const txt = root.querySelector("#schedules-error-text");
+    const btn = root.querySelector("#schedules-error-retry");
+    return {
+      bar: !!bar,
+      barText: txt ? txt.textContent : null,
+      barAria: bar ? bar.getAttribute("aria-live") : null,
+      retry: !!btn,
+      // Marks this probe wrote onto the live nodes. They are how "the bar was
+      // not rebuilt" is judged: the rendered bytes are identical either way,
+      // so a DOM snapshot comparison would be green for both.
+      retryMark: btn ? (btn.dataset.probeMark || null) : null,
+      barMark: bar ? (bar.dataset.probeMark || null) : null,
+      empty: root.textContent.indexOf("暂无定时扫描") >= 0,
+      table: !!root.querySelector("table"),
+      loading: !!root.querySelector("[data-loading]"),
+      probeEls: root.querySelectorAll("[data-probe]").length,
+      // OUTSIDE the section: the sub-head and its + button are not fed by
+      // /api/schedules and must come through a failure untouched.
+      headAlive: !!document.getElementById("open-schedule-modal"),
+      jobsBar: !!document.querySelector("#jobs-error"),
+      activeId: document.activeElement ? document.activeElement.id : null,
+      // The backoff belongs to loadJobs alone; a failing #schedules must not
+      // move it.
+      failStreak: jobsFailStreak,
+      skipUntil: jobsSkipUntil,
+      stageSeen: null,
+      // Scoped to #schedules, never document.body: the dump carries the
+      // page's own inline script source, so a whole-page search always hits.
+      html: root.innerHTML,
+      found: true,
+    };
+  };
+
+  const stage = async (n) => {
+    await fetch("/__probe/stage?s=" + n);
+    await loadSchedules();
+    const s = snap();
+    s.stageSeen = n;
+    return s;
+  };
+
+  try {
+    await until(() => me !== null, 8000, "boot (me)");
+    out.booted = true;
+  } catch (e) { out.boot = String((e && e.message) || e); }
+
+  // ---- s1: the main corpus. 503 is the only failure GET /api/schedules
+  // produces naturally (rest-api.ts:1714, "schedule store not available").
+  try { out.s1 = await stage(1); }
+  catch (e) { out.s1 = { error: String((e && e.message) || e) }; }
+
+  // ---- s2: the SAME failure twice more. Node identity plus a mark put on
+  // the node itself, because the bar's bytes do not change between a rewrite
+  // and a rebuild.
+  try {
+    const btn1 = document.getElementById("schedules-error-retry");
+    btn1.dataset.probeMark = "m1";
+    btn1.focus();
+    const focusedFirst = document.activeElement === btn1;
+    await stage(2);
+    const s2 = await stage(2);
+    const btn2 = document.getElementById("schedules-error-retry");
+    out.s2 = Object.assign({}, s2, {
+      sameNode: btn2 === btn1,
+      focusedFirst: focusedFirst,
+      found: true,
+    });
+  } catch (e) { out.s2 = { error: String((e && e.message) || e) }; }
+
+  // ---- s2b: focus is somewhere else when the next failure lands. The bar
+  // must not reach out and take it.
+  try {
+    const other = document.getElementById("open-schedule-modal");
+    other.focus();
+    const focusedOther = document.activeElement === other;
+    const s = await stage(2);
+    out.s2b = Object.assign({}, s, { focusedOther: focusedOther, found: true });
+  } catch (e) { out.s2b = { error: String((e && e.message) || e) }; }
+
+  // ---- s3: a 4xx carries the server's own wording. It has to reach the
+  // screen as TEXT.
+  try { out.s3 = await stage(3); }
+  catch (e) { out.s3 = { error: String((e && e.message) || e) }; }
+
+  // ---- s4: a 4xx with no detail at all, which is the shape httpErrorMessage
+  // falls back on.
+  try { out.s4 = await stage(4); }
+  catch (e) { out.s4 = { error: String((e && e.message) || e) }; }
+
+  // ---- s5: 200, body is not JSON (a proxy, a WAF, a captive portal).
+  try { out.s5 = await stage(5); }
+  catch (e) { out.s5 = { error: String((e && e.message) || e) }; }
+
+  // ---- s5b: the network itself fails. The stub server cannot produce this
+  // (its route functions return a response; they cannot drop a connection,
+  // and an unrouted path lands in state.unmatched, which every case asserts
+  // is empty), so window.fetch is replaced for this one stage, narrowed to
+  // /api/schedules, and restored in a finally.
+  try {
+    const real = window.fetch;
+    window.fetch = (u, o) => (String(u).indexOf("/api/schedules") >= 0
+      ? Promise.reject(new TypeError("Failed to fetch"))
+      : real(u, o));
+    try { await loadSchedules(); } finally { window.fetch = real; }
+    out.s5b = Object.assign({}, snap(), { found: true });
+  } catch (e) { out.s5b = { error: String((e && e.message) || e) }; }
+
+  // ---- s6: it comes back. The bar is replaced, not stacked under.
+  try { out.s6 = await stage(6); }
+  catch (e) { out.s6 = { error: String((e && e.message) || e) }; }
+
+  // ---- s6b: a healthy EMPTY list. The linchpin negative control: "暂无定时
+  // 扫描" is correct here and must still be said.
+  try { out.s6b = await stage(9); }
+  catch (e) { out.s6b = { error: String((e && e.message) || e) }; }
+
+  // ---- s7: both sections down at once. First time two bars share a page.
+  try {
+    await fetch("/__probe/stage?s=7");
+    await loadSchedules();
+    await loadJobs();
+    const s = snap();
+    const sb = document.getElementById("schedules-error");
+    const jb = document.getElementById("jobs-error");
+    const sr = document.getElementById("schedules-error-retry");
+    const jr = document.getElementById("jobs-error-retry");
+    if (sb) sb.dataset.probeMark = "s7bar";
+    out.s7 = Object.assign({}, s, {
+      bothBars: !!sb && !!jb,
+      // The documented hazard: two bars sharing ids would make
+      // getElementById hand back whichever rendered first, binding one
+      // section's retry button to the other's loader.
+      idUnique: document.querySelectorAll("#schedules-error-retry").length === 1
+        && document.querySelectorAll("#jobs-error-retry").length === 1,
+      schedRetryInSched: !!sr && document.querySelector("#schedules").contains(sr),
+      jobsRetryInJobs: !!jr && document.querySelector("#jobs").contains(jr),
+      crossed: !!sr && !!jr && sr === jr,
+      found: true,
+    });
+  } catch (e) { out.s7 = { error: String((e && e.message) || e) }; }
+
+  // ---- s8: 401, and it runs LAST. loadSchedules returns before touching
+  // #schedules, so what is read here is whatever s7 left — which is why the
+  // judgement is "this tick did not repaint it" (same node, same wording),
+  // not "there is no bar".
+  try { out.s8 = await stage(8); }
+  catch (e) { out.s8 = { error: String((e && e.message) || e) }; }
+
+  const pre = document.createElement("pre");
+  pre.id = "rp-probe";
+  pre.textContent = encodeURIComponent(JSON.stringify(out));
+  document.body.appendChild(pre);
+  document.title = "PROBE_DONE";
+})();
+`;
+
+/**
+ * The retry button, PRESSED.
+ *
+ * How the click is told apart from the page's own 5s poll: NOT by a short
+ * virtual-time budget. That was tried and does not hold — Chrome runs the
+ * page in real time once the virtual budget is spent and before --dump-dom
+ * fires, and an extra refresh() tick was observed inside a 4500 budget. A
+ * server-side request count is therefore a race, not a judgement.
+ *
+ * What does hold: api() calls fetch() synchronously, and loadSchedules calls
+ * api() synchronously, so the click's request is issued INSIDE click()
+ * itself. Counting on the page's own fetch and reading the counter either
+ * side of click() with no await in between leaves no suspension point for a
+ * timer to slip through. The delta is caused by the click or by nothing.
+ */
+export const SCHEDULES_RETRY_PROBE = `
+(async () => {
+  const out = {};
+  const until = async (pred, ms, what) => {
+    const t0 = Date.now();
+    for (;;) {
+      try { if (pred()) return; } catch (e) {}
+      if (Date.now() - t0 > ms) throw new Error("timeout waiting for " + what);
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  };
+
+  // Count the page's own requests for /api/schedules. Installed before
+  // anything is clicked; "/__probe/stage" does not contain that path, so the
+  // stage flip is not counted.
+  let schedFetches = 0;
+  const realFetch = window.fetch;
+  window.fetch = (u, o) => {
+    if (String(u).indexOf("/api/schedules") >= 0) schedFetches += 1;
+    return realFetch(u, o);
+  };
+
+  try {
+    await until(() => document.getElementById("schedules-error"), 4000, "the error bar");
+    const btn = document.getElementById("schedules-error-retry");
+    out.hadButton = !!btn;
+    out.before = {
+      bar: !!document.getElementById("schedules-error"),
+      table: !!document.querySelector("#schedules table"),
+    };
+    await fetch("/__probe/stage?s=6");
+    // The three lines below run as ONE synchronous block: no await, so no
+    // timer and no poll can run between the two readings.
+    const n0 = schedFetches;
+    if (btn) btn.click();
+    out.clickIssued = schedFetches - n0;
+    // Bounded, and it must NOT throw: with the onclick removed (the negative
+    // control) this has to report a clean "it stayed broken", not an
+    // exception that reads like the stage never ran.
+    try { await until(() => !document.getElementById("schedules-error"), 2000, "recovery"); }
+    catch (e) { out.timedOut = true; }
+    out.after = {
+      bar: !!document.getElementById("schedules-error"),
+      table: !!document.querySelector("#schedules table"),
+    };
+    out.found = true;
+  } catch (e) { out.error = String((e && e.message) || e); }
+
+  const pre = document.createElement("pre");
+  pre.id = "rp-probe";
+  pre.textContent = encodeURIComponent(JSON.stringify(out));
+  document.body.appendChild(pre);
+  document.title = "PROBE_DONE";
+})();
+`;

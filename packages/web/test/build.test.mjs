@@ -72,6 +72,19 @@ test("web build emits a static index.html artifact", async () => {
   assert.match(html, /getElementById\("jobs-error-retry"\)/);
   assert.match(html, /getElementById\("jobs-error-text"\)/);
   assert.match(html, /aria-live="polite"/);
+  // Same three, for #schedules: the call site that picks the prefix and the
+  // wiring that looks those ids back up both have to survive the inlining.
+  assert.match(html, /jobsErrorBarHtml\("schedules"\)/);
+  assert.match(html, /getElementById\("schedules-error"\)/);
+  assert.match(html, /getElementById\("schedules-error-retry"\)/);
+  assert.match(html, /getElementById\("schedules-error-text"\)/);
+  // ...and the fallback call it replaces is gone: load() swallowed every
+  // failure into [], which renderSchedules renders as "you have no scans".
+  // Anchored on the whole call expression, not on the load(...) fragment:
+  // loadSchedules names the old call in a comment, and a looser pattern would
+  // be answered by that comment forever after.
+  assert.doesNotMatch(html, /renderSchedules\(await load\("\/api\/schedules", \[\]\)\)/);
+  assert.match(html, /await loadSchedules\(\);/);
   // The list gained a created-at and an error column.
   assert.match(html, /<th>创建时间<\/th><th>错误<\/th>/);
   // State survives refresh: view restored from hash (with localStorage fallback),
@@ -343,12 +356,68 @@ test("loadJobs returns on 401 before it ever renders an error bar", async () => 
   // this one answer for both and stop being about loadJobs at all.
   const i = src.indexOf("async function loadJobs(");
   assert.ok(i >= 0, "loadJobs still exists");
-  const body = src.slice(i, src.indexOf("\n      // Replace the list with an error bar", i));
+  // The end anchor used to be the "// Replace the list with an error bar"
+  // comment, which sits ABOVE loadJobs — indexOf(..., i) answered -1 and
+  // slice(i, -1) quietly became "loadJobs to the end of the file". It was
+  // green only because nothing below loadJobs happened to carry a second
+  // guard; loadSchedules would have been counted as loadJobs's own had it
+  // gone underneath. Anchor on what really follows loadJobs, and assert the
+  // anchor was FOUND so this can never silently widen again.
+  const end = src.indexOf("\n      async function refresh(", i);
+  assert.ok(end > i, "the end anchor must be found — a miss silently slices to EOF");
+  const body = src.slice(i, end);
   assert.equal(body.split(guard).length - 1, 1, "exactly one 401 early-return guard in loadJobs");
   assert.ok(
     body.indexOf("showJobsError(e)") > body.indexOf(guard),
     "the guard comes before the error bar is rendered",
   );
+});
+
+test("loadSchedules returns on 401 before it ever renders an error bar", async () => {
+  // The same source-level case loadJobs has, and deliberately the same
+  // weakness: loadSchedules lives inside build.mjs's template literal and
+  // cannot be imported. The runtime judgement for this is s8 in
+  // test/dom-schedules.test.mjs, with M4 as its negative control.
+  const src = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
+  const guard = 'if (e && e.message === "unauthorized") return;';
+  const i = src.indexOf("async function loadSchedules(");
+  assert.ok(i >= 0, "loadSchedules still exists");
+  const end = src.indexOf("\n      // The jobs list deliberately does not go through load()", i);
+  assert.ok(end > i, "the end anchor must be found — a miss silently slices to EOF");
+  const body = src.slice(i, end);
+  assert.equal(body.split(guard).length - 1, 1, "exactly one 401 early-return guard in loadSchedules");
+  assert.ok(
+    body.indexOf("showSchedulesError(e)") > body.indexOf(guard),
+    "the guard comes before the error bar is rendered",
+  );
+  // It must never throw: refresh() awaits it BEFORE loadJobs, so an escaping
+  // rejection would take the jobs list down with it on the same tick.
+  assert.doesNotMatch(body, /throw/, "loadSchedules swallows its own failure by design");
+  assert.equal(body.split("return;").length - 1, 2, "both catch paths return");
+});
+
+test("the #schedules bar is rewritten, never rebuilt, and its wording is text", async () => {
+  // Three properties of showSchedulesError, all source-level; the runtime
+  // judgements are s2 / s2b / s3 in test/dom-schedules.test.mjs.
+  const src = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
+  const i = src.indexOf("function showSchedulesError(");
+  assert.ok(i >= 0, "showSchedulesError still exists");
+  const body = src.slice(i, src.indexOf("\n      async function loadSchedules(", i));
+
+  // 1. The container is only written while no bar is up. Rebuilding it every
+  //    tick would swap the retry button out from under a finger every 5s.
+  assert.match(body, /if \(!document\.getElementById\("schedules-error"\)\) \{/);
+  assert.ok(
+    body.indexOf('if (!document.getElementById("schedules-error"))')
+      < body.indexOf('querySelector("#schedules").innerHTML'),
+    "the existence check guards the rebuild",
+  );
+  // 2. The wording goes in as text. innerHTML here would be an XSS: the 4xx
+  //    branch of jobsErrorText carries the server's own, unescaped wording.
+  assert.match(body, /getElementById\("schedules-error-text"\)\.textContent = jobsErrorText\(err, "schedules"\)/);
+  assert.doesNotMatch(body, /schedules-error-text"\)\.innerHTML/);
+  // 3. The retry button carries no data of its own and only re-runs the load.
+  assert.match(body, /getElementById\("schedules-error-retry"\)\.onclick = \(\) => \{ loadSchedules\(\); \};/);
 });
 
 test("the failure path of getSkillToken cannot regress to the old write-through cache", async () => {
@@ -425,13 +494,17 @@ test("every error-bar call site passes a literal kind", async () => {
   // nobody is watching. Scoped to build.mjs, where the two definitions do not
   // live, so `errorBarKind(kind)` inside them cannot answer for this.
   const src = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
+  // The order is source order: showJobsError, renderTokens, then
+  // showSchedulesError, which sits just above loadJobs. Adding a section is
+  // meant to be visible here — that is the whole point of the closed table,
+  // and a new row that nobody noticed is the failure it guards against.
   assert.deepEqual(
     [...src.matchAll(/jobsErrorBarHtml\(([^)]*)\)/g)].map((m) => m[1]),
-    ['"jobs"', '"tokens"'],
+    ['"jobs"', '"tokens"', '"schedules"'],
   );
   assert.deepEqual(
     [...src.matchAll(/jobsErrorText\(([^)]*)\)/g)].map((m) => m[1]),
-    ['err, "jobs"', 'err, "tokens"'],
+    ['err, "jobs"', 'err, "tokens"', 'err, "schedules"'],
   );
 });
 
@@ -442,11 +515,11 @@ test("the 401 literal api() throws and its readers compare stays byte-identical"
   const thrown = 'throw new Error("unauthorized")';
   const compared = 'e.message === "unauthorized"';
   assert.equal(src.split(thrown).length - 1, 1, `exactly one ${thrown}`);
-  // Two readers now: loadJobs and renderTokens. Both return before painting a
-  // bar, for the same reason — the login overlay is already covering the view,
-  // so an HTTP banner under it would only be misleading, and its retry button
-  // could earn nothing but another 401.
-  assert.equal(src.split(compared).length - 1, 2, `exactly two ${compared}`);
+  // Three readers now: loadJobs, renderTokens and loadSchedules. All three
+  // return before painting a bar, for the same reason — the login overlay is
+  // already covering the view, so an HTTP banner under it would only be
+  // misleading, and its retry button could earn nothing but another 401.
+  assert.equal(src.split(compared).length - 1, 3, `exactly three ${compared}`);
   // And api()'s new message channel must not have swallowed the 401 path: the
   // throw has to come before the !ok branch that calls httpErrorMessage.
   assert.ok(
