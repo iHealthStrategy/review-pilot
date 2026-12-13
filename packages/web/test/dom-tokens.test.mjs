@@ -183,15 +183,27 @@ test("a 200 whose body is not JSON is a failure, not an empty list", async (t) =
   if (!gate) return;
   const s = stageOf(await getRun(gate.chrome), "s4");
 
-  // NOTE: this case does NOT verify that api() wraps res.json() — with or
-  // without that wrapping the wording lands in jobsErrorText's else branch and
-  // reads identically. What it does hold down is that a parse failure takes
-  // the error path at all rather than the fallback one. The judgement with
-  // teeth for the wrapping is "a create that gets a non-JSON 200..." below.
+  // This case holds down that a parse failure takes the error path at all
+  // rather than the fallback one.
+  //
+  // The NOTE here used to say it could not tell whether api() wraps
+  // res.json(), because wrapped or not the wording landed in jobsErrorText's
+  // else branch and read identically. fu_60caad52 ended that: the string
+  // api() throws now has a branch of its own, so the wording below really
+  // does differ between the two. Under M4 (the try removed) this stage shows
+  // a RAW SyntaxError, which still falls to else and reads
+  // "…加载失败:网络连接失败,点「重试」重新加载" instead.
   assert.equal(s.bar, true);
   assert.equal(s.empty, false);
   assert.equal(s.table, false);
   assert.equal(s.card, true);
+  // Strengthened by fu_60caad52 (it was unasserted before, because before
+  // that round there was nothing here to tell apart). This is now the #tokens
+  // half of that round's contrast table, judged on a real render.
+  assert.equal(
+    s.barText,
+    "个人访问令牌加载失败:服务返回格式异常,点「重试」重新加载",
+  );
 });
 
 test("a 4xx shows the server's own wording as text, never as markup", async (t) => {

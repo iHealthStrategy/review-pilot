@@ -257,12 +257,17 @@ function jobsErrorBarHtml(kind) {
 }
 
 /**
- * Three branches, because the old two lied:
+ * Four branches, because the old two lied:
  *   5xx  -> a fixed string. `rest-api.ts` hands an unclassified exception's own
  *          text back to the client, which can carry a connection string's
  *          password, an internal hostname or a filesystem path.
  *   4xx  -> the server's own wording (ours, and redacted + truncated anyway).
- *   else -> network failure / JSON parse failure / no status at all. This used
+ *   格式异常 -> api()'s own fixed string for a 2xx whose body is not JSON.
+ *          Before fu_60caad52 this fell through to `else`, which told the
+ *          reader their NETWORK was down while the server was in fact up and
+ *          answering with something that is not JSON (a proxy, a WAF, a
+ *          captive portal). Neither half of that sentence was true.
+ *   else -> network failure / a raw parse failure / no status at all. This used
  *          to be folded into the 5xx wording, which told an offline user the
  *          SERVER was broken (`TypeError: Failed to fetch` became "HTTP 5xx").
  *
@@ -271,9 +276,12 @@ function jobsErrorBarHtml(kind) {
  * (`loadJobs`, asserted in `build.test.mjs`; `renderTokens` likewise).
  *
  * `kind` picks the subject and the tail out of `errorBarKind`'s closed table.
- * A JSON parse failure still lands in the `else` branch and reads as a network
- * failure — that merge is deliberate and pinned by a test below; revisiting it
- * is its own round.
+ *
+ * The string api() throws for a non-JSON 2xx has a branch of its own now
+ * (fu_60caad52) — that is the round the previous note here deferred. A RAW
+ * SyntaxError, one that did NOT come through api(), still lands in `else` and
+ * still reads as a network failure; it is a different thing from the fixed
+ * string api() throws, and both are pinned by tests below.
  */
 function jobsErrorText(err, kind) {
   const k = errorBarKind(kind);
@@ -285,6 +293,13 @@ function jobsErrorText(err, kind) {
   const msg = err && err.message ? String(err.message) : "";
   if (/^HTTP 5\d\d/.test(msg)) return k.subject + "加载失败:服务暂时不可用" + tail;
   if (/^HTTP 4\d\d/.test(msg)) return k.subject + "加载失败:" + redactJobError(msg, 200);
+  // api() turns a 2xx whose body is not JSON into this ONE fixed string.
+  // Anchored with ^, never `includes`: the 4xx branch above carries the
+  // server's own wording, and a server that echoes this phrase back must not
+  // be able to relabel its own failure as ours. This branch DOES take the
+  // tail — it is a fixed string carrying no server data, so the reason the
+  // 4xx branch goes without one does not apply here.
+  if (/^响应格式异常:/.test(msg)) return k.subject + "加载失败:服务返回格式异常" + tail;
   return k.subject + "加载失败:网络连接失败" + tail;
 }
 

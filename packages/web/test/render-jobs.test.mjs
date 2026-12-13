@@ -164,7 +164,12 @@ test("jobsErrorText: a network failure no longer claims the server is broken", (
   // The distinguishing assertion: without it, collapsing the two branches back
   // into one would still pass everything above.
   assert.notEqual(offline, server, "the two causes must read differently");
-  // A JSON parse failure and a message-less error take the same branch.
+  // A RAW parse failure and a message-less error take the same branch. Raw is
+  // the operative word since fu_60caad52: this is V8's own SyntaxError text,
+  // which is NOT what api() throws — api() replaces it with a fixed
+  // "响应格式异常:…" string that now has a branch of its own. The two are
+  // different inputs landing in different branches, and this assertion is
+  // still about the untouched one.
   assert.equal(jobsErrorText(new Error("Unexpected token < in JSON"), "jobs"), offline);
   assert.equal(jobsErrorText(new Error(""), "jobs"), offline);
   assert.equal(jobsErrorText(undefined, "jobs"), offline);
@@ -231,6 +236,103 @@ test("jobsErrorText: the #jobs wording is byte-for-byte what it has always been"
     jobsErrorText(new Error("HTTP 403: forbidden for /api/jobs?limit=50"), "jobs"),
     "任务列表加载失败:HTTP 403: forbidden for /api/jobs?limit=50",
   );
+});
+
+test("jobsErrorText recognises the exact string api() throws, cut from its source", async () => {
+  // fu_60caad52. Deliberately NOT a literal comparison: the string lives in
+  // build.mjs's template literal, so a copy here could drift out of step with
+  // the thrower and this case would keep passing while the branch went dead.
+  // Cutting it out of the source means the two can only ever be judged
+  // together.
+  const src = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
+  const m = [...src.matchAll(/throw new Error\("(响应格式异常:[^"]*)"\)/g)];
+  assert.equal(m.length, 1, "build.mjs must throw 响应格式异常 from exactly one place");
+  const thrown = m[0][1];
+
+  // Both halves are needed. The first says it reached the new branch; the
+  // second names the failure mode — a silent fall-through to `else` — and
+  // would be the one to go red if the branch were deleted or reordered below
+  // a regex that swallows it.
+  assert.equal(
+    jobsErrorText(new Error(thrown), "jobs"),
+    "任务列表加载失败:服务返回格式异常,稍后自动重试",
+  );
+  assert.notEqual(
+    jobsErrorText(new Error(thrown), "jobs"),
+    "任务列表加载失败:网络连接失败,稍后自动重试",
+    "falling back to the network wording is the regression this guards",
+  );
+});
+
+test("jobsErrorText: the non-JSON-2xx wording, both sections, before and after", () => {
+  // The contrast table from fu_60caad52, as assertions. Expected values are
+  // written out by hand on this side: computing them with jobsErrorText would
+  // pass no matter what the function did.
+  const thrown = "响应格式异常:服务返回的内容不是合法 JSON";
+  // Before this round both of these read "…加载失败:网络连接失败…" — the server
+  // was up and answering, and we blamed the reader's network.
+  assert.equal(
+    jobsErrorText(new Error(thrown), "jobs"),
+    "任务列表加载失败:服务返回格式异常,稍后自动重试",
+  );
+  assert.equal(
+    jobsErrorText(new Error(thrown), "tokens"),
+    "个人访问令牌加载失败:服务返回格式异常,点「重试」重新加载",
+  );
+});
+
+test("jobsErrorText: the 格式异常 branch is anchored, so a server cannot borrow it", () => {
+  // The one input that tells /^响应格式异常:/ apart from .includes("响应格式异常:").
+  // A 4xx body is echoed back verbatim by the branch above, so a server that
+  // repeated this phrase could otherwise relabel its own failure as ours.
+  assert.equal(
+    jobsErrorText(new Error("Failed to fetch 响应格式异常:x"), "jobs"),
+    "任务列表加载失败:网络连接失败,稍后自动重试",
+  );
+  // ...and the anchored form still matches when it really is at the front.
+  assert.equal(
+    jobsErrorText(new Error("响应格式异常:x"), "jobs"),
+    "任务列表加载失败:服务返回格式异常,稍后自动重试",
+  );
+});
+
+test("jobsErrorText: the 4xx branch is still tried before the 格式异常 one", async () => {
+  // A SOURCE-LEVEL assertion, and deliberately labelled as the weak kind: it
+  // does NOT verify the branch order at runtime, and nothing here can.
+  //
+  // Both regexes are ^-anchored at the front of the message, so no string
+  // matches both and swapping the two lines changes no output for any input.
+  // That is why this order has no runtime case of its own — the judgement
+  // with teeth next door is the ANCHORING one ("...so a server cannot borrow
+  // it"), which a real input does tell apart.
+  //
+  // Kept anyway, as a latch: the day /^HTTP 4\d\d/ is loosened — an
+  // .includes, a dropped ^, a 4xx body allowed to lead with other text — the
+  // order starts deciding real cases, and a server could relabel its own
+  // failure as ours. Pinning it costs one line and makes that change arrive
+  // as a red test instead of silently.
+  const src = await readFile(resolve(root, "src/render-jobs.mjs"), "utf8");
+  // Anchored on the whole `if`, never on the bare regex: /^HTTP 4\d\d/ also
+  // appears in a docstring further down the file, so indexOf on the bare form
+  // would quietly start answering for THAT line the moment this branch was
+  // deleted — and report the order as fine.
+  const fourxx = "if (/^HTTP 4\\d\\d/.test(msg))";
+  const fmt = "if (/^响应格式异常:/.test(msg))";
+  assert.equal(src.split(fourxx).length - 1, 1, "exactly one 4xx branch");
+  assert.equal(src.split(fmt).length - 1, 1, "exactly one 格式异常 branch");
+  assert.ok(
+    src.indexOf(fourxx) < src.indexOf(fmt),
+    "the 4xx branch must stay above the 格式异常 one",
+  );
+});
+
+test("jobsErrorText: the 格式异常 branch carries each kind's own tail", () => {
+  // The reverse check for autoRetry on this branch. 4xx cannot be used for it
+  // — that branch has no tail by design — so the corpus is the fixed string.
+  const e = new Error("响应格式异常:服务返回的内容不是合法 JSON");
+  assert.match(jobsErrorText(e, "jobs"), /,稍后自动重试$/);
+  assert.match(jobsErrorText(e, "tokens"), /,点「重试」重新加载$/);
+  assert.notEqual(jobsErrorText(e, "jobs"), jobsErrorText(e, "tokens"));
 });
 
 test("jobsErrorText: #tokens names its own subject and promises no auto-retry", () => {
