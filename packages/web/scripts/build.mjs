@@ -1355,13 +1355,37 @@ const html = `<!doctype html>
       // Everyone is held to these, so everyone reads them the same way — one
       // call, every project. Deriving the list from your own rulesets would hide
       // them from exactly the person who has grown none yet.
+      // api(), not load(path, fallback): this one THROWS, because its caller
+      // has to tell a failed load apart from a project with no mandatory
+      // rules. Kept as a function of its own even at one line — the note above
+      // is about it, and inlining it would cut git log -L exactly where the
+      // meaning changed.
       async function loadProjectRules() {
-        return (await load("/api/project-rules", { rulesets: [] })).rulesets || [];
+        return (await api("/api/project-rules")).rulesets || [];
       }
-      function projectRulesSection(rulesets) {
+      // rulesets and err: exactly one of them is meaningful. Success passes an
+      // array and null; failure passes null and an Error. Leaving the list null
+      // on failure is what makes the empty state structurally unreachable down
+      // the failure path, rather than something an assertion has to catch.
+      function projectRulesSection(rulesets, err) {
+        // The count comes off in the failure state: with no data in hand any
+        // number here is invented. The heading and the paragraph stay — every
+        // sentence in them is about the institution itself (who promotes, whom
+        // it binds, what share of the budget it takes, that the original author
+        // is kept), and all of it is still true, and still worth reading, when
+        // the list did not load. Case (1) of r_81b26342.
+        // A ternary, not a compute-then-branch: on the failure path rulesets is
+        // null and .length must not be read at all.
+        const tally = err ? "" : \` <span class="muted">\${rulesets.length} 个项目</span>\`;
         const intro =
-          \`<h3 style="margin-top:26px">项目必选规则 <span class="muted">\${rulesets.length} 个项目</span></h3>
+          \`<h3 style="margin-top:26px">项目必选规则\${tally}</h3>
            <p class="muted">管理员从个人规则中<b>提升</b>上来的规则,对该项目的<b>每个人</b>生效 —— 不需要谁去安装或借用,评审时自动加载,并占用每次预算里约 <b>1/3</b> 的保底名额。每条规则保留<b>原作者</b>,提升后不再受原作者编辑或停用的影响。</p>\`;
+        // The bar replaces the BODY of this section — the cards, or the empty
+        // state. Not the container: everything else under #rulesets comes from
+        // other requests and still works. Order is fixed, explanation above and
+        // bar below. Ahead of the empty-state branch, which must never be the
+        // thing a failure renders.
+        if (err) return intro + jobsErrorBarHtml("project-rules");
         if (!rulesets.length) {
           return intro + \`<p class="muted">还没有项目必选规则。\${isAdmin()
             ? "在下方「全部用户规则集」里点某个规则集的「提升规则」,把好用的个人规则变成全项目必选。"
@@ -1458,7 +1482,21 @@ const html = `<!doctype html>
         // Everyone's rulesets, private included — admin-only on the server (403
         // otherwise), so only ask when the caller actually is one.
         const all = isAdmin() ? await load("/api/rulesets?scope=all", []) : [];
-        const projectRulesets = await loadProjectRules();
+        // Not load(path, {rulesets:[]}): load() hands its fallback back on ANY
+        // failure, and an empty array renders 还没有项目必选规则 — a positive
+        // claim that nobody on this project is bound by a mandatory rule. That
+        // is the one sentence this section must never say while it does not
+        // know. Keeping the error and leaving the list null makes "it failed"
+        // and "it is genuinely empty" two different shapes.
+        let projectRulesets = null, projectRulesErr = null;
+        try { projectRulesets = await loadProjectRules(); }
+        catch (e) {
+          // api() has already cleared the token and raised the login gate: a
+          // banner under that overlay would only mislead, and its retry button
+          // could earn nothing but another 401. Same precedent as renderTokens.
+          if (e && e.message === "unauthorized") return;
+          projectRulesErr = e;
+        }
         // What to tell colleagues to type. The display name is what people know
         // each other by; the handle is a fallback for accounts the IdP gave no
         // name. The server resolves either, so both work.
@@ -1539,7 +1577,7 @@ const html = `<!doctype html>
 
         document.querySelector("#rulesets").innerHTML =
           orchestrator
-          + projectRulesSection(projectRulesets)
+          + projectRulesSection(projectRulesets, projectRulesErr)
           + \`<p class="muted" style="margin-top:26px">规则<strong>按项目</strong>独立管理。每个规则集含「通用规则(始终生效)」+「按需规则(命中改动文件的选择器时才加载)」。skill 自动沉淀的规则<strong>默认采纳生效</strong>,可在「编辑」里随时<strong>停用</strong>某条(停用的既不应用、也不对外公开)。</p>
              <h3>我的规则集</h3>\`
           + (mine.length
@@ -1559,6 +1597,16 @@ const html = `<!doctype html>
                  <input id="rs-admin-filter" style="max-width:320px;margin-bottom:10px" placeholder="按用户 / 规则集 / 项目筛选" />
                  <div id="rs-admin-list"></div>\`
               : "");
+
+        if (projectRulesErr) {
+          // textContent, never innerHTML: jobsErrorText's 4xx branch carries
+          // the server's own wording and is not html-escaped.
+          document.getElementById("project-rules-error-text").textContent =
+            jobsErrorText(projectRulesErr, "project-rules");
+          // Re-run the whole render and set no timer: #rulesets is not polled,
+          // so there is no backoff to reset and the button carries no data.
+          document.getElementById("project-rules-error-retry").onclick = () => { renderRulesets(); };
+        }
 
         // Community entries are indexed too: everyone can open their read-only
         // detail, and an admin's 编辑 button reuses the same editor.

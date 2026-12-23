@@ -207,6 +207,10 @@ function scanBranchErrorHtml(error) {
  *                out this round; the backoff is its own pool item). The
  *                promise holds either way — adding a backoff later only makes
  *                the retry slower, never absent.
+ *                `renderRulesets` is the same case as `renderTokens`: all six
+ *                of its call sites are user actions (a view switch, a delete,
+ *                a fork, a demote), and `refresh()` never touches it — so
+ *                `project-rules` is false for the reason `tokens` is.
  *
  * Shape check BEFORE the table lookup, and `hasOwnProperty` rather than a
  * truthiness test: the prefix is interpolated into HTML ids, and
@@ -219,9 +223,13 @@ function scanBranchErrorHtml(error) {
  * so nothing on the production path can reach either throw.
  *
  * Adding a section = one row here. Do not copy the two builders below.
- * (#schedules was this round's; #rulesets still needs its own — it has four
- * loads feeding one container, so it needs a failure-granularity decision
- * first, which is why it is not simply a third row.)
+ * (#rulesets has its first row now, and the granularity question that row was
+ * waiting on is settled: ONE BAR PER DATA SOURCE, not one per container.
+ * #rulesets is fed by four loads; `project-rules` covers the 项目必选规则
+ * section and nothing else — the install card, 我的规则集 and 社区规则集 keep
+ * rendering from their own requests even while this one is down (r_81b26342).
+ * The other three loads are all `/api/rulesets` and are bl_9e610ae3; they need
+ * a section split of their own, and they do not reopen this decision.)
  */
 function errorBarKind(kind) {
   if (typeof kind !== "string" || !/^[a-z][a-z-]*$/.test(kind)) {
@@ -230,6 +238,7 @@ function errorBarKind(kind) {
   const table = {
     jobs: { subject: "任务列表", autoRetry: true },
     tokens: { subject: "个人访问令牌", autoRetry: false },
+    "project-rules": { subject: "项目必选规则", autoRetry: false },
     schedules: { subject: "定时扫描列表", autoRetry: true },
   };
   if (!Object.prototype.hasOwnProperty.call(table, kind)) {

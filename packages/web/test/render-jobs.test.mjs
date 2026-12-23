@@ -390,8 +390,9 @@ test("errorBarKind: anything outside the closed table throws, and emits no HTML"
       assert.doesNotMatch(String(e.message), /<div id=/, `${String(k)} leaked a built bar`);
     }
   }
-  // ...while the two real sections are accepted.
-  for (const k of ["jobs", "tokens"]) {
+  // ...while the four real sections are accepted. (This list used to stop at
+  // two: #schedules had been added to the table without being added here.)
+  for (const k of ["jobs", "tokens", "project-rules", "schedules"]) {
     assert.equal(errorBarKind(k).prefix, k);
     assert.ok(errorBarKind(k).subject.length > 0);
   }

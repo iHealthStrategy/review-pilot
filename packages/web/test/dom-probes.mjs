@@ -578,3 +578,138 @@ export const SCHEDULES_RETRY_PROBE = `
   document.title = "PROBE_DONE";
 })();
 `;
+
+/**
+ * The #rulesets probe: the 项目必选规则 section's failure state.
+ *
+ * Eight stages behind ONE boot, each with its own try/catch writing its own
+ * field, because a stage that throws must not take the others' verdicts down
+ * with it.
+ *
+ * Stage ORDER is load-bearing:
+ *   - s8 (401) runs LAST. api() clears the token and raises the login gate on
+ *     a 401, and renderRulesets returns without rewriting #rulesets at all —
+ *     so what the PREVIOUS stage left is what that case reads. The stage just
+ *     before it therefore has to leave the section in a NON-error state, and
+ *     the retry pair does: it ends on stage 7's healthy render.
+ *   - s6/s7 are the retry pair: the bar goes up on 503, the stub is flipped to
+ *     a healthy body, and only the click can turn one into the other. Nothing
+ *     polls #rulesets — renderRulesets runs on showView("rulesets"), on a
+ *     delete, a fork and a demote, never on a timer — so the DOM outcome
+ *     really is caused by the click.
+ *
+ * Stage numbers are set out loud with /__probe/stage?s=N, never by counting
+ * requests on the server side.
+ *
+ * Everything is scoped to #rulesets, never document.body: the dump carries the
+ * page's own inline script source, so a whole-page search always hits.
+ *
+ * No backtick and no dollar-brace anywhere in here: this whole file is a
+ * template literal, and either one would end it early and report the syntax
+ * error somewhere else entirely.
+ */
+export const RULESETS_PROBE = `
+(async () => {
+  const out = {};
+  const until = async (pred, ms, what) => {
+    const t0 = Date.now();
+    for (;;) {
+      try { if (pred()) return; } catch (e) {}
+      if (Date.now() - t0 > ms) throw new Error("timeout waiting for " + what);
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  };
+
+  // Count the calls the page makes to the endpoint under judgement, so the
+  // retry case can say "it really asked again" rather than inferring it from
+  // what happens to be on screen afterwards.
+  let prCalls = 0;
+  const realFetch = window.fetch.bind(window);
+  window.fetch = (input, init) => {
+    const u = typeof input === "string" ? input : (input && input.url) || "";
+    if (String(u).indexOf("/api/project-rules") >= 0) prCalls++;
+    return realFetch(input, init);
+  };
+
+  const snap = () => {
+    const root = document.querySelector("#rulesets");
+    const bar = root.querySelector("#project-rules-error");
+    const txt = root.querySelector("#project-rules-error-text");
+    return {
+      bar: !!bar,
+      barText: txt ? txt.textContent : null,
+      barAria: bar ? bar.getAttribute("aria-live") : null,
+      retry: !!root.querySelector("#project-rules-error-retry"),
+      // The positive falsehood this round exists to take out.
+      emptyLie: root.textContent.indexOf("还没有项目必选规则") >= 0,
+      h3: Array.prototype.map.call(root.querySelectorAll("h3"), (e) => e.textContent),
+      // The institution paragraph, which stays up in the failure state.
+      intro: root.textContent.indexOf("管理员从个人规则中") >= 0,
+      // The invented count, which does not.
+      tally: root.textContent.indexOf("个项目") >= 0,
+      demote: root.querySelectorAll("[data-demote-project]").length,
+      // The install card: its own request, its own fallback, and it has to go
+      // on rendering while project-rules is down.
+      card: root.querySelectorAll(".inst pre[data-copy]").length > 0,
+      mine: root.textContent.indexOf("FAKERS-MINE") >= 0,
+      pub: root.textContent.indexOf("FAKERS-PUB") >= 0,
+      pr: root.textContent.indexOf("PRFAKE-TITLE") >= 0,
+      probeEls: root.querySelectorAll("[data-probe]").length,
+      html: root.innerHTML,
+      found: true,
+    };
+  };
+
+  // A render that THROWS is recorded as a field, not raised: a mutated page
+  // can paint the DOM and then die on the next line (dropping the bar leaves
+  // the wording write with nothing to write into), and the negative control
+  // has to be able to read what was painted. Every healthy stage asserts
+  // renderThrew is absent, so this does not quietly accept a broken render.
+  const stage = async (n) => {
+    await fetch("/__probe/stage?s=" + n);
+    let threw;
+    try { await renderRulesets(); } catch (e) { threw = String((e && e.message) || e); }
+    const s = snap();
+    if (threw !== undefined) s.renderThrew = threw;
+    return s;
+  };
+
+  try {
+    await until(() => me !== null, 8000, "boot (me)");
+    out.booted = true;
+  } catch (e) { out.boot = String((e && e.message) || e); }
+
+  for (const n of [1, 2, 3, 4, 5]) {
+    try { out["s" + n] = await stage(n); }
+    catch (e) { out["s" + n] = { error: String((e && e.message) || e) }; }
+  }
+
+  // ---- the retry pair. The wait is bounded and does NOT throw: with the
+  // onclick binding deleted (the negative control) this still has to produce a
+  // clean snapshot of "it stayed broken", not a stage reported as an
+  // exception.
+  try {
+    const before = await stage(6);
+    const btn = document.getElementById("project-rules-error-retry");
+    out.s6 = { before: before, hadButton: !!btn };
+    await fetch("/__probe/stage?s=7");
+    const callsBefore = prCalls;
+    if (btn) btn.click();
+    try {
+      await until(() => !document.getElementById("project-rules-error"), 2000, "the retry to land");
+    } catch (e) { out.s6.timedOut = true; }
+    out.s6.after = snap();
+    out.s6.calls = prCalls - callsBefore;
+    out.s6.found = true;
+  } catch (e) { out.s6 = { error: String((e && e.message) || e) }; }
+
+  try { out.s8 = await stage(8); }
+  catch (e) { out.s8 = { error: String((e && e.message) || e) }; }
+
+  const pre = document.createElement("pre");
+  pre.id = "rp-probe";
+  pre.textContent = encodeURIComponent(JSON.stringify(out));
+  document.body.appendChild(pre);
+  document.title = "PROBE_DONE";
+})();
+`;

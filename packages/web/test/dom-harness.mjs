@@ -93,6 +93,8 @@ export function domForced() {
 const SKIPPED_JUDGEMENTS =
   "J1 错误列转义 / J3 PR 标题转义 / J2 换账号令牌失效 / " +
   "#tokens 分段错误态(8 个阶段) / #tokens 重试按钮真点击 / " +
+  "#rulesets 项目必选规则失败态(8 个阶段:正常 / 真空 / 500 / 4xx 注入 / " +
+  "非 JSON / 重试真点击 / 401) / #rulesets 两条阴性对照 / " +
   "#schedules 加载失败态(12 个阶段:503 / 4xx / 4xx 空 detail / 非法 JSON / " +
   "断网 / 恢复 / 空列表阴性对照 / 不推进 jobs 退避 / 双错误条同屏 / 401) / " +
   "#schedules 重试按钮真点击 / 十六条阴性对照 / " +
