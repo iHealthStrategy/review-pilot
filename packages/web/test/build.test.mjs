@@ -342,6 +342,52 @@ test("renderTokens keeps the install card up when the token list fails", async (
   assert.doesNotMatch(body, /tokens-error-text"\)\.innerHTML/);
 });
 
+test("renderUsers no longer turns a failed /api/users into an empty user table", async () => {
+  // bl_5f0e0f7f-dab, the users slice. The section was `load("/api/users", [])`,
+  // and load() hands its fallback back on ANY failure — so a 500 / 403 / a
+  // non-JSON 2xx all rendered a table with nothing but a header, which on the
+  // one section that answers "who is on this deployment" reads as "the IdP
+  // synced nobody".
+  //
+  // WHAT THIS CASE DOES NOT VERIFY (s_76358bb0): these are source assertions
+  // and weak by construction. They catch a line being deleted; they cannot
+  // catch a line wired into a branch that no longer runs, and they say nothing
+  // about what the browser actually paints. The judgements with teeth are in
+  // test/dom-users.test.mjs, which drives renderUsers in a real browser and
+  // reads #users back.
+  const src = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
+  const i = src.indexOf("async function renderUsers(");
+  assert.ok(i >= 0, "renderUsers still exists");
+  const body = src.slice(i, src.indexOf("\n      // #schedules is the same shape", i));
+  assert.doesNotMatch(body, /load\("\/api\/users"/, "the swallowing fallback is gone");
+  assert.match(body, /let users = null, err = null;/);
+  assert.match(body, /try \{ users = await api\("\/api\/users"\); \}/);
+  // The table is built in the else branch only: on failure `users` is null, so
+  // a stray `users.map` outside it would throw rather than quietly render a lie.
+  assert.equal(body.split("users.map(").length - 1, 1, "one users.map, and it is guarded");
+  assert.ok(
+    body.indexOf("} else {") < body.indexOf("users.map("),
+    "users.map must sit inside the else branch",
+  );
+  // The note is concatenated unconditionally and FIRST: it comes from
+  // /api/auth/me, a different request that succeeded, and its second sentence
+  // is still actionable with the table gone (r_81b26342 case 3).
+  assert.match(body, /innerHTML = note \+ section;/);
+  assert.ok(
+    body.indexOf("const note = rolesManagedExt") > body.indexOf('jobsErrorBarHtml("users")'),
+    "the note is still built from rolesManagedExt, independent of the bar",
+  );
+  // The 401 guard precedes everything that paints, same as renderTokens's.
+  assert.ok(
+    body.indexOf('e.message === "unauthorized"') < body.indexOf('jobsErrorBarHtml("users")'),
+    "the guard comes before the bar is built",
+  );
+  // And the wording goes in as text. innerHTML here would be an XSS: the 4xx
+  // branch of jobsErrorText carries the server's own, unescaped wording.
+  assert.match(body, /getElementById\("users-error-text"\)\.textContent = jobsErrorText\(err, "users"\)/);
+  assert.doesNotMatch(body, /users-error-text"\)\.innerHTML/);
+});
+
 test("loadJobs returns on 401 before it ever renders an error bar", async () => {
   // Source-level assertion, deliberately weaker than the runtime ones above:
   // loadJobs lives inside build.mjs's template literal, so it cannot be
@@ -495,20 +541,27 @@ test("every error-bar call site passes a literal kind", async () => {
   // live, so `errorBarKind(kind)` inside them cannot answer for this.
   const src = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
   // The order is source order: showJobsError, renderTokens, then the two
-  // project-rules sites, then showSchedulesError, which sits just above
-  // loadJobs. The project-rules pair is split across two functions —
+  // project-rules sites, then renderUsers, then showSchedulesError, which sits
+  // just above loadJobs. The project-rules pair is split across two functions —
   // projectRulesSection builds the bar, renderRulesets writes its wording
-  // after the innerHTML — and both land between renderTokens and
-  // showSchedulesError. Adding a section is meant to be visible here — that is
+  // after the innerHTML — and both land between renderTokens and renderUsers.
+  // renderUsers is fourth, not last: its bar is built at build.mjs:2000 and its
+  // wording written at 2014, both ahead of showSchedulesError's 2043/2046. Adding a section is meant to be visible here — that is
   // the whole point of the closed table, and a new row that nobody noticed is
   // the failure it guards against.
   assert.deepEqual(
     [...src.matchAll(/jobsErrorBarHtml\(([^)]*)\)/g)].map((m) => m[1]),
-    ['"jobs"', '"tokens"', '"project-rules"', '"schedules"'],
+    ['"jobs"', '"tokens"', '"project-rules"', '"users"', '"schedules"'],
   );
   assert.deepEqual(
     [...src.matchAll(/jobsErrorText\(([^)]*)\)/g)].map((m) => m[1]),
-    ['err, "jobs"', 'err, "tokens"', 'projectRulesErr, "project-rules"', 'err, "schedules"'],
+    [
+      'err, "jobs"',
+      'err, "tokens"',
+      'projectRulesErr, "project-rules"',
+      'err, "users"',
+      'err, "schedules"',
+    ],
   );
 });
 
@@ -519,12 +572,12 @@ test("the 401 literal api() throws and its readers compare stays byte-identical"
   const thrown = 'throw new Error("unauthorized")';
   const compared = 'e.message === "unauthorized"';
   assert.equal(src.split(thrown).length - 1, 1, `exactly one ${thrown}`);
-  // Four readers now: loadJobs, renderTokens, renderRulesets and
-  // loadSchedules. All four return before painting a bar, for the same reason
+  // Five readers now: loadJobs, renderTokens, renderRulesets, renderUsers and
+  // loadSchedules. All five return before painting a bar, for the same reason
   // — the login overlay is already covering the view, so an HTTP banner under
   // it would only be misleading, and its retry button could earn nothing but
   // another 401.
-  assert.equal(src.split(compared).length - 1, 4, `exactly four ${compared}`);
+  assert.equal(src.split(compared).length - 1, 5, `exactly five ${compared}`);
   // And api()'s new message channel must not have swallowed the 401 path: the
   // throw has to come before the !ok branch that calls httpErrorMessage.
   assert.ok(

@@ -211,6 +211,16 @@ function scanBranchErrorHtml(error) {
  *                of its call sites are user actions (a view switch, a delete,
  *                a fork, a demote), and `refresh()` never touches it — so
  *                `project-rules` is false for the reason `tokens` is.
+ *                `renderUsers` is the same case again, and this one was
+ *                counted rather than assumed: THREE call sites, all of them
+ *                a person doing something — a view switch (build.mjs:764),
+ *                this bar's own retry button (build.mjs:2017) and the
+ *                re-render after a failed role change (build.mjs:2027).
+ *                `refresh()` never touches it and there is no interval behind
+ *                it, so `users` is false for the reason `tokens` is.
+ *                (Written down rather than left implicit: a bare `false` here
+ *                reads as taste, and the next round would have no way to tell
+ *                whether anybody had checked.)
  *
  * Shape check BEFORE the table lookup, and `hasOwnProperty` rather than a
  * truthiness test: the prefix is interpolated into HTML ids, and
@@ -239,6 +249,7 @@ function errorBarKind(kind) {
     jobs: { subject: "任务列表", autoRetry: true },
     tokens: { subject: "个人访问令牌", autoRetry: false },
     "project-rules": { subject: "项目必选规则", autoRetry: false },
+    users: { subject: "用户列表", autoRetry: false },
     schedules: { subject: "定时扫描列表", autoRetry: true },
   };
   if (!Object.prototype.hasOwnProperty.call(table, kind)) {

@@ -325,10 +325,19 @@ const M3 = {
     "'<p class=\"muted\">这些是可吊销的额外令牌,供脚本 / CI / MCP 调用 API。</p>';",
 };
 
+// The guard's two lines are byte-identical in renderTokens and renderUsers —
+// renderUsers was written by copying this shape — so the anchor carries the
+// comment that follows renderTokens's catch to stay unique. `mutate` requires
+// exactly one occurrence, and without the extra context this control would
+// fail outright rather than mutate the wrong function silently.
 const M7 = {
   file: (tree) => tree.buildMjs,
-  needle: '          if (e && e.message === "unauthorized") return;\n          err = e;',
-  replacement: "          err = e;",
+  needle:
+    '          if (e && e.message === "unauthorized") return;\n          err = e;\n        }\n' +
+    "        // The bar replaces the TABLE / EMPTY STATE and nothing else.",
+  replacement:
+    "          err = e;\n        }\n" +
+    "        // The bar replaces the TABLE / EMPTY STATE and nothing else.",
 };
 
 const M9 = {

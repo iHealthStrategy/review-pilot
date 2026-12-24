@@ -355,6 +355,34 @@ test("jobsErrorText: #tokens names its own subject and promises no auto-retry", 
   assert.doesNotMatch(four, /任务列表/);
 });
 
+test("jobsErrorText: #users names its own subject and promises no auto-retry", () => {
+  const SUBJ = "用户列表加载失败:";
+  const fivexx = jobsErrorText(new Error("HTTP 500: x"), "users");
+  const offline = jobsErrorText(new Error("Failed to fetch"), "users");
+  for (const t of [fivexx, offline]) {
+    assert.ok(t.startsWith(SUBJ), t);
+    // renderUsers has no interval behind it: showView("users") and the
+    // re-render after a failed role change are its only two call sites, and
+    // refresh() never touches it. "稍后自动重试" would be a promise nothing
+    // keeps — the same lie the empty table was.
+    assert.doesNotMatch(t, /自动重试/, "no auto-retry is promised here");
+    assert.match(t, /点「重试」重新加载$/, "it points at the button instead");
+  }
+  assert.notEqual(fivexx, offline, "the two causes still read differently");
+  // 4xx keeps the server's own wording, with no tail on either kind.
+  const four = jobsErrorText(new Error("HTTP 403: forbidden for /api/users"), "users");
+  assert.equal(four, SUBJ + "HTTP 403: forbidden for /api/users");
+  // And the subject really is per-kind, not a shared constant.
+  assert.doesNotMatch(four, /任务列表/);
+  // Nothing in any of the four branches may make a positive claim about the
+  // user list. An empty table was the old lie; "暂无用户" would be a new one.
+  for (const t of [fivexx, offline, four]) {
+    for (const lie of ["没有用户", "暂无用户", "一个都没有", "还没有"]) {
+      assert.ok(t.indexOf(lie) < 0, `${t} must not claim ${lie}`);
+    }
+  }
+});
+
 // V12: the guard. A kind that is not in the table must throw, not fall back —
 // a fallback is how a mistyped call site silently emits another section's ids.
 test("errorBarKind: anything outside the closed table throws, and emits no HTML", () => {
@@ -390,9 +418,12 @@ test("errorBarKind: anything outside the closed table throws, and emits no HTML"
       assert.doesNotMatch(String(e.message), /<div id=/, `${String(k)} leaked a built bar`);
     }
   }
-  // ...while the four real sections are accepted. (This list used to stop at
+  // ...while the five real sections are accepted. (This list used to stop at
   // two: #schedules had been added to the table without being added here.)
-  for (const k of ["jobs", "tokens", "project-rules", "schedules"]) {
+  // Adding a row to errorBarKind's table without adding it here leaves this
+  // case green while covering nothing — which is the exact mistake the note
+  // above records, so #users was put in the same round the row was.
+  for (const k of ["jobs", "tokens", "project-rules", "users", "schedules"]) {
     assert.equal(errorBarKind(k).prefix, k);
     assert.ok(errorBarKind(k).subject.length > 0);
   }

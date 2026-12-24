@@ -1964,7 +1964,26 @@ curl \${o}/api/jobs      -H "Authorization: Bearer rpat_…"</pre>
 
       async function renderUsers() {
         if (!isAdmin()) { document.querySelector("#users").innerHTML = '<p class="muted">仅管理员可见。</p>'; return; }
-        const users = await load("/api/users", []);
+        // The user list used to come through load() with an empty-array
+        // fallback, and load() hands its fallback back on ANY failure — so a
+        // 500, a 403 or a 2xx that is not JSON all painted a table with nothing
+        // but a header, and, when roles are IdP-managed, a note above it saying
+        // the roles come from authentik. On the one section that answers "who
+        // is on this deployment", those two read together as "the IdP synced
+        // nobody" — to the one reader who would then go digging through
+        // authentik groups for users that were never missing.
+        // null rather than [] on purpose: a 200 that really returned [] has to
+        // stay structurally distinguishable from a failure (same reasoning as
+        // renderTokens).
+        let users = null, err = null;
+        try { users = await api("/api/users"); }
+        catch (e) {
+          // api() has already cleared the token and raised the login gate: the
+          // section is behind an overlay, and a retry button under it would only
+          // earn another 401. Same precedent as renderTokens.
+          if (e && e.message === "unauthorized") return;
+          err = e;
+        }
         const roleOpts = (sel) => ["viewer", "member", "admin"]
           .map((r) => \`<option value="\${r}"\${r === sel ? " selected" : ""}>\${ROLE_LABEL[r]}</option>\`).join("");
         // When roles are IdP-managed, show them read-only; otherwise an editable select.
@@ -1973,14 +1992,31 @@ curl \${o}/api/jobs      -H "Authorization: Bearer rpat_…"</pre>
           : \`<td><select data-role-for="\${esc(u.id)}">\${roleOpts(u.role)}</select></td>\`;
         // Hide the synthetic placeholder email for accounts the IdP gave no email.
         const emailOf = (u) => (u.email && !u.email.endsWith("@users.noreply.local") ? u.email : "—");
-        const rows = users.map((u) =>
-          \`<tr><td class="clip" title="\${esc(u.name || "—")}">\${esc(u.name || "—")}</td><td class="clip muted" title="\${esc(emailOf(u))}">\${esc(emailOf(u))}</td>\${roleCell(u)}<td class="muted">\${esc(u.createdAt)}</td></tr>\`
-        ).join("");
+        // The bar replaces the TABLE and nothing else. The note below comes from
+        // /api/auth/me — a different request, one that succeeded — and its second
+        // sentence ("请在 authentik 中调整用户所属的组") is still something the
+        // reader can act on with the table missing, so it stays, and stays ABOVE
+        // the bar (r_81b26342 case 3).
+        let section;
+        if (err) {
+          section = jobsErrorBarHtml("users");
+        } else {
+          const rows = users.map((u) =>
+            \`<tr><td class="clip" title="\${esc(u.name || "—")}">\${esc(u.name || "—")}</td><td class="clip muted" title="\${esc(emailOf(u))}">\${esc(emailOf(u))}</td>\${roleCell(u)}<td class="muted">\${esc(u.createdAt)}</td></tr>\`
+          ).join("");
+          section = \`<table><thead><tr><th>名称</th><th>邮箱</th><th>角色</th><th>创建时间</th></tr></thead><tbody>\${rows}</tbody></table>\`;
+        }
         const note = rolesManagedExt
           ? '<p class="muted">角色由身份提供方(authentik)按用户组统一管理,此处只读。请在 authentik 中调整用户所属的组。</p>'
           : "";
-        document.querySelector("#users").innerHTML =
-          note + \`<table><thead><tr><th>名称</th><th>邮箱</th><th>角色</th><th>创建时间</th></tr></thead><tbody>\${rows}</tbody></table>\`;
+        document.querySelector("#users").innerHTML = note + section;
+        if (err) {
+          // textContent, never innerHTML: jobsErrorText's 4xx branch carries the
+          // server's own wording and is not html-escaped.
+          document.getElementById("users-error-text").textContent = jobsErrorText(err, "users");
+          // Re-run the whole render, and set no timer: #users is not polled.
+          document.getElementById("users-error-retry").onclick = () => { renderUsers(); };
+        }
         wrapTables(document.querySelector("#users"));
         document.querySelectorAll('#users [data-role-for]').forEach((sel) => {
           sel.onchange = async () => {

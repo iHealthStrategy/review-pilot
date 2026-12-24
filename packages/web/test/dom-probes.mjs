@@ -713,3 +713,223 @@ export const RULESETS_PROBE = `
   document.title = "PROBE_DONE";
 })();
 `;
+
+/**
+ * The #users probe. Nine stages behind ONE boot, all of them driving the real
+ * `renderUsers` and reading #users back.
+ *
+ * Modelled on RULESETS_PROBE: #users is view-switch driven, not polled, so the
+ * same shape applies — the stub is flipped out loud with /__probe/stage?s=N,
+ * never by counting requests on the server side (r_a8a24674).
+ *
+ * Stage order, and why it is this order:
+ *   - s1..s5 are independent renders: healthy, genuinely empty, 500, 403 with
+ *     an injection payload, and a 2xx that is not JSON.
+ *   - s6/s7 are the retry pair: the bar goes up on 503, the stub is flipped to
+ *     a healthy body, and only the CLICK can turn one into the other. Nothing
+ *     polls #users — renderUsers runs on showView("users") and on the
+ *     re-render after a failed role change, never on a timer — so the DOM
+ *     outcome really is caused by the click.
+ *   - s8 is the known pile-up: a role PATCH fails, build.mjs alerts and
+ *     re-renders, and that re-render's GET fails too. Both the alert and the
+ *     bar are expected; this stage FIXES that as the current behaviour, it
+ *     does not improve it (the alert is bl_57e2793e-dbb, out of scope).
+ *   - s7 is then replayed to put the section back into a NON-error state
+ *     before s9. This matters: on a 401 renderUsers returns without rewriting
+ *     #users at all, so what s9 reads is whatever the stage before it left.
+ *     Going into s9 straight from s8's error bar would make "no bar under the
+ *     login gate" unreadable — the bar on screen would be s8's, not s9's.
+ *   - s9 (401) runs LAST, because api() clears the token and raises the login
+ *     gate, and every request after it goes out unauthenticated.
+ *
+ * The unhandledrejection listener is not decoration: build.mjs's role-change
+ * catch calls renderUsers() WITHOUT awaiting it, so on that one path a
+ * throwing render is a genuinely unhandled rejection that `stage()`'s own
+ * try/catch cannot see. Everywhere else a throwing render is recorded as
+ * `renderThrew` (t_150e331b).
+ *
+ * Everything is scoped to #users, never document.body: the dump carries the
+ * page's own inline script source. Where the whole body does have to be read
+ * (the canary check, which has to catch content painted into the WRONG
+ * container) the text is walked with script/style nodes skipped — the probe
+ * config itself travels through a script tag and carries the canaries.
+ *
+ * No backtick and no dollar-brace anywhere in here: this whole file is a
+ * template literal, and either one would end it early and report the syntax
+ * error somewhere else entirely.
+ */
+export const USERS_PROBE = `
+(async () => {
+  const out = {};
+  const cfg = window.__RP_PROBE_CFG__ || {};
+  const canaries = cfg.canaries || [];
+  const until = async (pred, ms, what) => {
+    const t0 = Date.now();
+    for (;;) {
+      try { if (pred()) return; } catch (e) {}
+      if (Date.now() - t0 > ms) throw new Error("timeout waiting for " + what);
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  };
+
+  // The role-change path alerts. Count it instead of letting the browser
+  // decide what to do with a modal in headless mode.
+  out.alerts = 0;
+  window.alert = () => { out.alerts++; };
+
+  // A render that is never awaited can reject with nobody listening. Collect
+  // those; every healthy case asserts the list is empty.
+  out.rejections = [];
+  window.addEventListener("unhandledrejection", (e) => {
+    out.rejections.push(String((e && e.reason && e.reason.message) || (e && e.reason) || e));
+  });
+
+  // Count the calls the page makes to the endpoint under judgement, so the
+  // retry case can say "it really asked again" and the viewer case can say
+  // "it never asked at all". The role PATCH shares the prefix and is excluded:
+  // it is a different request with a different meaning.
+  let userCalls = 0;
+  const realFetch = window.fetch.bind(window);
+  window.fetch = (input, init) => {
+    const u = String(typeof input === "string" ? input : (input && input.url) || "");
+    if (u.indexOf("/api/users") >= 0 && u.indexOf("/role") < 0) userCalls++;
+    return realFetch(input, init);
+  };
+
+  // Body text with script and style contents skipped. document.body.textContent
+  // would include the page's inline script AND the probe config, and the config
+  // is where the canaries come from — a plain substring search over the body
+  // would report a leak on every run.
+  const visibleText = () => {
+    let t = "";
+    const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    for (let n = w.nextNode(); n; n = w.nextNode()) {
+      const p = n.parentElement;
+      if (!p) continue;
+      if (p.tagName === "SCRIPT" || p.tagName === "STYLE" || p.id === "rp-probe") continue;
+      t += n.nodeValue;
+    }
+    return t;
+  };
+  const hasCanary = (text) => {
+    for (let i = 0; i < canaries.length; i++) {
+      if (String(text).indexOf(canaries[i]) >= 0) return true;
+    }
+    return false;
+  };
+
+  const snap = () => {
+    const root = document.querySelector("#users");
+    const bar = root.querySelector("#users-error");
+    const txt = root.querySelector("#users-error-text");
+    let note = null;
+    const ps = root.querySelectorAll("p");
+    for (let i = 0; i < ps.length; i++) {
+      if (ps[i].textContent.indexOf("角色由身份提供方") >= 0) { note = ps[i]; break; }
+    }
+    let noteFirst = null;
+    if (note && bar) {
+      noteFirst = !!(note.compareDocumentPosition(bar) & Node.DOCUMENT_POSITION_FOLLOWING);
+    }
+    return {
+      // "is there a TABLE element", not "are there zero rows": a header-only
+      // table is exactly the lie this round takes out, and it has zero rows.
+      table: !!root.querySelector("table"),
+      rows: root.querySelectorAll("tbody tr").length,
+      selects: root.querySelectorAll("[data-role-for]").length,
+      bar: !!bar,
+      barText: txt ? txt.textContent : null,
+      barAria: bar ? bar.getAttribute("aria-live") : null,
+      retry: !!root.querySelector("#users-error-retry"),
+      note: !!note,
+      noteFirst: noteFirst,
+      adminOnly: root.textContent.indexOf("仅管理员可见") >= 0,
+      userA: root.textContent.indexOf("USERFAKE-A") >= 0,
+      placeholderMail: root.textContent.indexOf("users.noreply.local") >= 0,
+      probeEls: root.querySelectorAll("[data-probe]").length,
+      canaryIn: hasCanary(root.textContent),
+      bodyCanary: hasCanary(visibleText()),
+      calls: userCalls,
+      html: root.innerHTML,
+      found: true,
+    };
+  };
+
+  // A render that THROWS is recorded as a field, not raised: a mutated page
+  // can paint the DOM and then die on the next line, and the negative control
+  // has to be able to read what was painted. Every healthy stage asserts
+  // renderThrew is absent, so this does not quietly accept a broken render.
+  const stage = async (n) => {
+    await fetch("/__probe/stage?s=" + n);
+    let threw;
+    try { await renderUsers(); } catch (e) { threw = String((e && e.message) || e); }
+    const s = snap();
+    if (threw !== undefined) s.renderThrew = threw;
+    return s;
+  };
+
+  try {
+    await until(() => me !== null, 8000, "boot (me)");
+    out.booted = true;
+  } catch (e) { out.boot = String((e && e.message) || e); }
+
+  for (const n of [1, 2, 3, 4, 5]) {
+    try { out["s" + n] = await stage(n); }
+    catch (e) { out["s" + n] = { error: String((e && e.message) || e) }; }
+  }
+
+  // ---- the retry pair. The wait is bounded and does NOT throw: with the
+  // onclick binding deleted (a negative control) this still has to produce a
+  // clean snapshot of "it stayed broken", not a stage reported as an exception.
+  try {
+    const before = await stage(6);
+    const btn = document.getElementById("users-error-retry");
+    out.s6 = { before: before, hadButton: !!btn };
+    await fetch("/__probe/stage?s=7");
+    const callsBefore = userCalls;
+    if (btn) btn.click();
+    try {
+      await until(() => !document.getElementById("users-error"), 2000, "the retry to land");
+    } catch (e) { out.s6.timedOut = true; }
+    out.s6.after = snap();
+    out.s6.calls = userCalls - callsBefore;
+    out.s6.found = true;
+  } catch (e) { out.s6 = { error: String((e && e.message) || e) }; }
+
+  // ---- the known pile-up: the role PATCH fails, build.mjs alerts and
+  // re-renders, and the re-render's GET fails too. Its renderUsers() is not
+  // awaited, so the bar is waited for rather than assumed.
+  try {
+    const sel = document.querySelector("#users [data-role-for]");
+    out.s8 = { hadSelect: !!sel, alertsBefore: out.alerts };
+    await fetch("/__probe/stage?s=8");
+    if (sel) {
+      sel.value = "member";
+      await sel.onchange();
+      try {
+        await until(() => document.getElementById("users-error"), 2000, "the pile-up bar");
+      } catch (e) { out.s8.timedOut = true; }
+    }
+    const after = snap();
+    for (const k in after) out.s8[k] = after[k];
+    out.s8.alertsAfter = out.alerts;
+    out.s8.found = true;
+  } catch (e) { out.s8 = { error: String((e && e.message) || e) }; }
+
+  // Put the section back into a NON-error state before the 401 stage: on 401
+  // renderUsers returns without rewriting #users, so s9 reads whatever is left
+  // here. Replaying the healthy stage is what makes "no bar" in s9 mean "s9
+  // painted none" rather than "s8's bar is still up".
+  try { out.s7again = await stage(7); }
+  catch (e) { out.s7again = { error: String((e && e.message) || e) }; }
+
+  try { out.s9 = await stage(9); }
+  catch (e) { out.s9 = { error: String((e && e.message) || e) }; }
+
+  const pre = document.createElement("pre");
+  pre.id = "rp-probe";
+  pre.textContent = encodeURIComponent(JSON.stringify(out));
+  document.body.appendChild(pre);
+  document.title = "PROBE_DONE";
+})();
+`;
