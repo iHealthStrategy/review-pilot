@@ -933,3 +933,207 @@ export const USERS_PROBE = `
   document.title = "PROBE_DONE";
 })();
 `;
+
+/**
+ * #usage, the /api/usage token tables. Drives renderUsage through the stage
+ * table in `test/usage-fixture.mjs` and reads #usage back after each one.
+ *
+ * Two things it deliberately does NOT copy from USERS_PROBE: there is no
+ * alert path on this section, and the per-endpoint request counting that
+ * answers "which of the four did it ask for" lives on the node side (the
+ * fixture's `seen` array) — from in here, a request the page never made and a
+ * request answered by a shorter route prefix look exactly alike.
+ */
+export const USAGE_PROBE = `
+(async () => {
+  const out = {};
+  const cfg = window.__RP_PROBE_CFG__ || {};
+  const canaries = cfg.canaries || [];
+  const until = async (pred, ms, what) => {
+    const t0 = Date.now();
+    for (;;) {
+      try { if (pred()) return; } catch (e) {}
+      if (Date.now() - t0 > ms) throw new Error("timeout waiting for " + what);
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  };
+
+  // A render that is never awaited can reject with nobody listening — the
+  // retry button's onclick calls renderUsage() without awaiting it. Collect
+  // those; every healthy case asserts the list is empty.
+  out.rejections = [];
+  window.addEventListener("unhandledrejection", (e) => {
+    out.rejections.push(String((e && e.reason && e.reason.message) || (e && e.reason) || e));
+  });
+
+  // Count calls to the ROOT usage endpoint only, so the retry case can say
+  // "the click really went back to the server". The "?" is what keeps the
+  // three sub-endpoints out of the count: the page always builds a query
+  // (q = "?range=" + usageRange), so the root request is always /api/usage?…
+  let usageCalls = 0;
+  const realFetch = window.fetch.bind(window);
+  window.fetch = (input, init) => {
+    const u = String(typeof input === "string" ? input : (input && input.url) || "");
+    if (u.indexOf("/api/usage?") >= 0) usageCalls++;
+    return realFetch(input, init);
+  };
+
+  // Body text with script and style contents skipped. document.body.textContent
+  // would include the page's inline script AND the probe config, and the config
+  // is where the canaries come from — a plain substring search over the body
+  // would report a leak on every run.
+  const visibleText = () => {
+    let t = "";
+    const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    for (let n = w.nextNode(); n; n = w.nextNode()) {
+      const p = n.parentElement;
+      if (!p) continue;
+      if (p.tagName === "SCRIPT" || p.tagName === "STYLE" || p.id === "rp-probe") continue;
+      t += n.nodeValue;
+    }
+    return t;
+  };
+  const hasCanary = (text) => {
+    for (let i = 0; i < canaries.length; i++) {
+      if (String(text).indexOf(canaries[i]) >= 0) return true;
+    }
+    return false;
+  };
+
+  const snap = () => {
+    const root = document.querySelector("#usage");
+    const bar = root.querySelector("#usage-tokens-error");
+    const txt = root.querySelector("#usage-tokens-error-text");
+    // The big heading is found by its TEXT, not by nth-child: how many
+    // headings precede it changes with the admin flag and with empty states.
+    let bigH3 = null;
+    const hs = root.querySelectorAll("h3");
+    for (let i = 0; i < hs.length; i++) {
+      if (hs[i].textContent.indexOf("服务端任务 Token 消耗") >= 0) { bigH3 = hs[i]; break; }
+    }
+    let bigH3First = null;
+    if (bigH3 && bar) {
+      bigH3First = !!(bigH3.compareDocumentPosition(bar) & Node.DOCUMENT_POSITION_FOLLOWING);
+    }
+    const t = root.textContent;
+    return {
+      bar: !!bar,
+      barText: txt ? txt.textContent : null,
+      barAria: bar ? bar.getAttribute("aria-live") : null,
+      retry: !!root.querySelector("#usage-tokens-error-retry"),
+      bigH3: !!bigH3,
+      bigH3First: bigH3First,
+      // The sentence this round exists to remove, counted rather than tested
+      // for presence: it is printed once per empty table, so a genuinely
+      // empty load must show exactly two.
+      zeroTokens: t.split("合计 0 tokens").length - 1,
+      noUsageData: t.indexOf("暂无用量数据") >= 0,
+      subSched: t.indexOf("定时扫描 (schedules)") >= 0,
+      subTask: t.indexOf("临时任务 (tasks)") >= 0,
+      // The other three sections. LIVE and EMPTY are read separately: both
+      // shapes print the heading, so "the heading is there" proves nothing.
+      skillLive: t.indexOf("USAGEFAKE-审") >= 0,
+      skillEmpty: t.indexOf("暂无 skill 评审记录") >= 0,
+      projLive: t.indexOf("USAGEFAKE-proj") >= 0,
+      projEmpty: t.indexOf("暂无项目数据") >= 0,
+      runsLive: t.indexOf("USAGEFAKE-运行人") >= 0,
+      runsEmpty: t.indexOf("暂无运行") >= 0,
+      // The two token tables, by a value only their rows carry: "is there a
+      // table" cannot work here, the other three sections have tables too.
+      schedTable: t.indexOf("USAGEFAKE-夜扫") >= 0,
+      taskTable: t.indexOf("USAGEFAKE-临时") >= 0,
+      probeEls: root.querySelectorAll("[data-probe]").length,
+      canaryIn: hasCanary(root.textContent),
+      canaryInHtml: hasCanary(root.innerHTML),
+      bodyCanary: hasCanary(visibleText()),
+      secretRaw: root.innerHTML.indexOf("ghp_SECRET") >= 0,
+      masked: root.textContent.indexOf("//***@") >= 0,
+      calls: usageCalls,
+      html: root.innerHTML,
+      found: true,
+    };
+  };
+
+  // A render that THROWS is recorded as a field, not raised: a mutated page
+  // can paint the DOM and then die on the next line, and the negative control
+  // has to be able to read what was painted. Every healthy stage asserts
+  // renderThrew is absent, so this does not quietly accept a broken render.
+  const stage = async (n) => {
+    await fetch("/__probe/stage?s=" + n);
+    let threw;
+    try { await renderUsage(); } catch (e) { threw = String((e && e.message) || e); }
+    const s = snap();
+    if (threw !== undefined) s.renderThrew = threw;
+    return s;
+  };
+
+  try {
+    await until(() => me !== null, 8000, "boot (me)");
+    out.booted = true;
+  } catch (e) { out.boot = String((e && e.message) || e); }
+
+  for (const n of [1, 2, 3, 4, 5]) {
+    try { out["s" + n] = await stage(n); }
+    catch (e) { out["s" + n] = { error: String((e && e.message) || e) }; }
+  }
+
+  // ---- the dropped connection. The stub server cannot produce one (its route
+  // functions always return a response), so window.fetch is replaced for this
+  // ONE stage and restored in a finally. Narrowed with the "?" ON PURPOSE:
+  // "/api/usage" alone would match /api/usage/skill as well and take the other
+  // three sections down with it, and then this stage could not show that they
+  // are unaffected. What is being staged is the TRANSPORT, not the page's own
+  // state — api() -> fetch -> catch -> jobsErrorText is walked in full.
+  try {
+    const real = window.fetch;
+    window.fetch = (u, o) => (String(u).indexOf("/api/usage?") >= 0
+      ? Promise.reject(new TypeError("Failed to fetch"))
+      : real(u, o));
+    let threw;
+    try { await renderUsage(); }
+    catch (e) { threw = String((e && e.message) || e); }
+    finally { window.fetch = real; }
+    out.s5b = snap();
+    if (threw !== undefined) out.s5b.renderThrew = threw;
+  } catch (e) { out.s5b = { error: String((e && e.message) || e) }; }
+
+  for (const n of [6, 7]) {
+    try { out["s" + n] = await stage(n); }
+    catch (e) { out["s" + n] = { error: String((e && e.message) || e) }; }
+  }
+
+  // ---- the retry pair. The wait is bounded and does NOT throw: with the
+  // onclick binding deleted (a negative control) this still has to produce a
+  // clean snapshot of "it stayed broken", not a stage reported as an exception.
+  try {
+    const before = await stage(8);
+    const btn = document.getElementById("usage-tokens-error-retry");
+    out.s8 = { before: before, hadButton: !!btn };
+    await fetch("/__probe/stage?s=9");
+    const callsBefore = usageCalls;
+    if (btn) btn.click();
+    try {
+      await until(() => !document.getElementById("usage-tokens-error"), 2000, "the retry to land");
+    } catch (e) { out.s8.timedOut = true; }
+    out.s8.after = snap();
+    out.s8.calls = usageCalls - callsBefore;
+    out.s8.found = true;
+  } catch (e) { out.s8 = { error: String((e && e.message) || e) }; }
+
+  // Put the section back into a NON-error state before the 401 stage: on 401
+  // renderUsage returns without rewriting #usage, so s10 reads whatever is
+  // left here. Replaying the healthy stage is what makes "no bar" in s10 mean
+  // "s10 painted none" rather than "s8's bar is still up".
+  try { out.s9again = await stage(9); }
+  catch (e) { out.s9again = { error: String((e && e.message) || e) }; }
+
+  try { out.s10 = await stage(10); }
+  catch (e) { out.s10 = { error: String((e && e.message) || e) }; }
+
+  const pre = document.createElement("pre");
+  pre.id = "rp-probe";
+  pre.textContent = encodeURIComponent(JSON.stringify(out));
+  document.body.appendChild(pre);
+  document.title = "PROBE_DONE";
+})();
+`;

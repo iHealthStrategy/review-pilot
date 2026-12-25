@@ -1678,11 +1678,35 @@ const html = `<!doctype html>
         // "what did this cost / who is reviewing", and split across two pages
         // they duplicated the per-user table. The project/run breakdowns stay
         // admin-only (the server enforces it too).
-        const data = await load("/api/usage" + q, { rows: [] });
+        // /api/usage is the ONE load on this page whose fallback was a
+        // SPECIFIC NUMBER: {rows:[]} fed section(), which printed 合计 0
+        // tokens over two tables. An empty list says "nothing here"; a 0 is a
+        // claim somebody can screenshot and take to a cost review. So this
+        // one reads through api() and keeps the error, the same shape
+        // loadProjectRules and renderUsers use.
+        // The other three loads below are untouched this round (their own
+        // pool item): they fall back to empty states that say "暂无", not to
+        // a number.
+        let usageData = null, usageErr = null;
+        try { usageData = await api("/api/usage" + q); }
+        catch (e) {
+          // api() has already cleared the token and raised the login gate.
+          // Returning here also means the three requests below are never
+          // issued — deliberate: painting 期内暂无 skill 评审记录 / 暂无项目数据 /
+          // 暂无运行 under a login overlay is three more empty states that
+          // are not true. Same precedent as renderTokens / renderUsers.
+          if (e && e.message === "unauthorized") return;
+          usageErr = e;
+        }
         const skill = await load("/api/usage/skill" + q, { rows: [], scope: "self" });
         const byProject = admin ? await load("/api/usage/skill/projects" + q, { rows: [] }) : { rows: [] };
         const runsRes = admin ? await load("/api/usage/skill/runs" + q + "&limit=100", { runs: [] }) : { runs: [] };
-        const rows = data.rows || [];
+        // usageErr && usageData === null: the ternary is what keeps this line
+        // from reading a property off null. Not a cosmetic guard — without it
+        // the whole render throws on the failure path and #usage keeps
+        // whatever was on it before, which is worse than the 0 this round is
+        // removing. (Same shape as projectRulesSection's tally.)
+        const rows = usageErr ? [] : (usageData.rows || []);
         const fmt = (n) => Number(n || 0).toLocaleString();
         const period = USAGE_RANGES[usageRange];
         // Prefer the identity provider's display name: a provisioned handle is
@@ -1802,16 +1826,34 @@ const html = `<!doctype html>
           return \`<h3>\${title} <span class="muted">合计 \${fmt(total)} tokens</span></h3>
             <table><thead><tr><th>周期</th><th>任务</th><th>输入</th><th>输出</th><th>合计</th><th>次数</th><th>类型</th></tr></thead><tbody>\${trs}</tbody></table>\`;
         };
+        // ONE bar, not two: both tables are fed by the SAME request, and the
+        // closed table splits by data source, not by container. The two sub
+        // headings 定时扫描 (schedules) / 临时任务 (tasks) go WITH the tables —
+        // they are data labels, and the 合计 0 tokens that this round exists
+        // to remove was printed inside them. The big heading above them stays:
+        // its period comes from the range whitelist, not from the response
+        // that failed, so it is still true and it gives the bar its context
+        // (r_81b26342 case 3).
+        const tokenTables = usageErr
+          ? jobsErrorBarHtml("usage-tokens")
+          : section("定时扫描 (schedules)", "schedule") + section("临时任务 (tasks)", "task");
         document.querySelector("#usage").innerHTML =
           \`<p class="muted">统计范围:<b>\${esc(period)}</b>(所有区块都按这个范围过滤)。Token 消耗的行按日/周/月汇总,粒度随范围自动选择;"估算"为按文本长度近似(引擎未上报真实用量时)。</p>\`
           // Order matters: the two summary tables first, then the drill-downs.
           // Token usage sat last behind ~87 expandable cards and read as missing.
           + skillSection()
           + \`<h3 style="margin-top:26px">服务端任务 Token 消耗 <span class="muted">\${esc(period)}</span></h3>\`
-          + section("定时扫描 (schedules)", "schedule")
-          + section("临时任务 (tasks)", "task")
+          + tokenTables
           + projectSection()
           + runsSection();
+        if (usageErr) {
+          // textContent, never innerHTML: jobsErrorText's 4xx branch carries
+          // the server's own wording and is NOT html-escaped.
+          document.getElementById("usage-tokens-error-text").textContent =
+            jobsErrorText(usageErr, "usage-tokens");
+          // Re-run the whole render, and set no timer: #usage is not polled.
+          document.getElementById("usage-tokens-error-retry").onclick = () => { renderUsage(); };
+        }
         wrapTables(document.querySelector("#usage"));
         // 规则贡献 → that person's rulesets. The hash change switches the view;
         // this only leaves the name behind for renderRulesets to filter by.

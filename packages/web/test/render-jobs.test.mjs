@@ -361,10 +361,10 @@ test("jobsErrorText: #users names its own subject and promises no auto-retry", (
   const offline = jobsErrorText(new Error("Failed to fetch"), "users");
   for (const t of [fivexx, offline]) {
     assert.ok(t.startsWith(SUBJ), t);
-    // renderUsers has no interval behind it: showView("users") and the
-    // re-render after a failed role change are its only two call sites, and
-    // refresh() never touches it. "稍后自动重试" would be a promise nothing
-    // keeps — the same lie the empty table was.
+    // renderUsers has no interval behind it: showView("users"), this bar's
+    // own retry button and the re-render after a failed role change are its
+    // only three call sites, and refresh() never touches it. "稍后自动重试"
+    // would be a promise nothing keeps — the same lie the empty table was.
     assert.doesNotMatch(t, /自动重试/, "no auto-retry is promised here");
     assert.match(t, /点「重试」重新加载$/, "it points at the button instead");
   }

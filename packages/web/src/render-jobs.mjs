@@ -214,10 +214,17 @@ function scanBranchErrorHtml(error) {
  *                `renderUsers` is the same case again, and this one was
  *                counted rather than assumed: THREE call sites, all of them
  *                a person doing something — a view switch (build.mjs:764),
- *                this bar's own retry button (build.mjs:2017) and the
- *                re-render after a failed role change (build.mjs:2027).
+ *                this bar's own retry button (build.mjs:2060) and the
+ *                re-render after a failed role change (build.mjs:2070).
  *                `refresh()` never touches it and there is no interval behind
  *                it, so `users` is false for the reason `tokens` is.
+ *                `usage-tokens` is the same case once more, and it was
+ *                counted too: THREE call sites of `renderUsage`, every one of
+ *                them a person doing something — a view switch, a click on a
+ *                range button, and this bar's own retry. `refresh()` does not
+ *                touch it (its body is loadSchedules / loadJobs / showJob and
+ *                nothing else) and there is no interval behind #usage, so
+ *                "稍后自动重试" would be a promise nothing keeps.
  *                (Written down rather than left implicit: a bare `false` here
  *                reads as taste, and the next round would have no way to tell
  *                whether anybody had checked.)
@@ -240,6 +247,14 @@ function scanBranchErrorHtml(error) {
  * rendering from their own requests even while this one is down (r_81b26342).
  * The other three loads are all `/api/rulesets` and are bl_9e610ae3; they need
  * a section split of their own, and they do not reopen this decision.)
+ *
+ * #usage is the same shape and gets its first row now: `usage-tokens` covers
+ * the two server-task token tables, both fed by /api/usage, and nothing else
+ * — 我的评审用量, 项目问题汇总 and 运行明细 keep rendering from their own three
+ * requests while this one is down. Those three are the next round; the names
+ * are reserved here so nobody reopens the granularity question to pick them:
+ * usage-skill (/api/usage/skill), usage-projects (/api/usage/skill/projects),
+ * usage-runs (/api/usage/skill/runs).
  */
 function errorBarKind(kind) {
   if (typeof kind !== "string" || !/^[a-z][a-z-]*$/.test(kind)) {
@@ -251,6 +266,7 @@ function errorBarKind(kind) {
     "project-rules": { subject: "项目必选规则", autoRetry: false },
     users: { subject: "用户列表", autoRetry: false },
     schedules: { subject: "定时扫描列表", autoRetry: true },
+    "usage-tokens": { subject: "服务端任务 Token 消耗", autoRetry: false },
   };
   if (!Object.prototype.hasOwnProperty.call(table, kind)) {
     throw new Error("unknown error bar kind: " + kind);

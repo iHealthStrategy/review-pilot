@@ -540,18 +540,18 @@ test("every error-bar call site passes a literal kind", async () => {
   // nobody is watching. Scoped to build.mjs, where the two definitions do not
   // live, so `errorBarKind(kind)` inside them cannot answer for this.
   const src = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
-  // The order is source order: showJobsError, renderTokens, then the two
-  // project-rules sites, then renderUsers, then showSchedulesError, which sits
-  // just above loadJobs. The project-rules pair is split across two functions —
-  // projectRulesSection builds the bar, renderRulesets writes its wording
-  // after the innerHTML — and both land between renderTokens and renderUsers.
-  // renderUsers is fourth, not last: its bar is built at build.mjs:2000 and its
-  // wording written at 2014, both ahead of showSchedulesError's 2043/2046. Adding a section is meant to be visible here — that is
-  // the whole point of the closed table, and a new row that nobody noticed is
-  // the failure it guards against.
+  // The order is SOURCE order, and it is the point of the assertion: adding a
+  // section is meant to be visible here. Reading down build.mjs: showJobsError,
+  // renderTokens, then the project-rules pair (projectRulesSection builds the
+  // bar, renderRulesets writes its wording after the innerHTML — two functions,
+  // both between renderTokens and renderUsers), then renderUsage's token
+  // tables, then renderUsers, then showSchedulesError just above loadJobs.
+  // No line numbers on purpose: the ones that used to be here were wrong by
+  // the time anyone read them (fu_8b71c59b), and every round that adds a
+  // section moves them again. Function names survive the shift.
   assert.deepEqual(
     [...src.matchAll(/jobsErrorBarHtml\(([^)]*)\)/g)].map((m) => m[1]),
-    ['"jobs"', '"tokens"', '"project-rules"', '"users"', '"schedules"'],
+    ['"jobs"', '"tokens"', '"project-rules"', '"usage-tokens"', '"users"', '"schedules"'],
   );
   assert.deepEqual(
     [...src.matchAll(/jobsErrorText\(([^)]*)\)/g)].map((m) => m[1]),
@@ -559,10 +559,28 @@ test("every error-bar call site passes a literal kind", async () => {
       'err, "jobs"',
       'err, "tokens"',
       'projectRulesErr, "project-rules"',
+      'usageErr, "usage-tokens"',
       'err, "users"',
       'err, "schedules"',
     ],
   );
+});
+
+test("renderUsage has exactly three call sites, all of them a person", async () => {
+  // The autoRetry:false in the closed table is a FACT about this function, and
+  // this is the assertion that keeps it one. If a fourth call site appears —
+  // a setInterval, a refresh() line — this turns red and whoever added it has
+  // to re-decide the tail of the wording, instead of leaving a 点「重试」
+  // promise on a section that retries itself.
+  const src = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
+  const all = [...src.matchAll(/renderUsage\(\)/g)].length;
+  const defs = [...src.matchAll(/function renderUsage\(\)/g)].length;
+  assert.equal(defs, 1, "exactly one definition");
+  // showView("usage"), the #usage-buckets range button, and the error bar's
+  // own retry. refresh() is loadSchedules / loadJobs / showJob and nothing
+  // else; a fourth site of ANY kind must be looked at by a person, so this
+  // counts them rather than naming the ones it will allow.
+  assert.equal(all - defs, 3, "three call sites");
 });
 
 test("the 401 literal api() throws and its readers compare stays byte-identical", async () => {
@@ -572,12 +590,12 @@ test("the 401 literal api() throws and its readers compare stays byte-identical"
   const thrown = 'throw new Error("unauthorized")';
   const compared = 'e.message === "unauthorized"';
   assert.equal(src.split(thrown).length - 1, 1, `exactly one ${thrown}`);
-  // Five readers now: loadJobs, renderTokens, renderRulesets, renderUsers and
-  // loadSchedules. All five return before painting a bar, for the same reason
-  // — the login overlay is already covering the view, so an HTTP banner under
-  // it would only be misleading, and its retry button could earn nothing but
-  // another 401.
-  assert.equal(src.split(compared).length - 1, 5, `exactly five ${compared}`);
+  // Six readers now: loadJobs, renderTokens, renderRulesets, renderUsage,
+  // renderUsers and loadSchedules. All six return before painting a bar, for
+  // the same reason — the login overlay is already covering the view, so an
+  // HTTP banner under it would only be misleading, and its retry button could
+  // earn nothing but another 401.
+  assert.equal(src.split(compared).length - 1, 6, `exactly six ${compared}`);
   // And api()'s new message channel must not have swallowed the 401 path: the
   // throw has to come before the !ok branch that calls httpErrorMessage.
   assert.ok(

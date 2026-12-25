@@ -1,0 +1,131 @@
+/**
+ * Stub input for the #usage DOM judgements (the /api/usage token tables).
+ *
+ * A NON-test module on purpose (the `npm test` glob is `test/*.test.mjs`, and
+ * `jobs-fixture.mjs` / `users-fixture.mjs` set the precedent): the baseline
+ * comparison in `test/baseline-usage.mjs` runs this same routing table against
+ * a build of an older commit, and importing a `*.test.mjs` would drag its
+ * cases along.
+ *
+ * ALL FOUR usage endpoints are registered here, and that is load-bearing
+ * rather than tidy. `runProbe` matches by the LONGEST registered key and falls
+ * through to shorter ones (`dom-harness.mjs`: `p === k || p.startsWith(k+"/")`),
+ * so registering only `/api/usage` would silently answer
+ * `/api/usage/skill`, `/api/usage/skill/projects` and `/api/usage/skill/runs`
+ * from the stage table too — a 500 stage would take all four sections down and
+ * "the other three sections still render" could not be judged at all. Nothing
+ * would land in `state.unmatched` to say so.
+ */
+import { rawResponse } from "./dom-harness.mjs";
+
+// Two token rows, one per source, so the healthy case has BOTH tables non-empty
+// — the "合计 0 tokens" this round removes is what an empty one prints.
+export const ROW_SCHED = {
+  bucket: "2026-12-01", source: "schedule", sourceLabel: "USAGEFAKE-夜扫",
+  inputTokens: 1000, outputTokens: 200, totalTokens: 1200, runs: 3, estimated: false,
+};
+export const ROW_TASK = {
+  bucket: "2026-12-02", source: "task", sourceLabel: "USAGEFAKE-临时",
+  inputTokens: 500, outputTokens: 50, totalTokens: 550, runs: 1, estimated: true,
+};
+
+// The other three sections. Each carries a marker of its OWN, so that "this
+// section rendered real data" is distinguishable from "this section rendered
+// its empty state" — both shapes print the section's heading, and a judgement
+// on the heading alone would be green either way.
+export const SKILL_ROW = {
+  userName: "USAGEFAKE-审", runs: 4, changesReviewed: 4, findings: 7,
+  findingsPerRun: 1.75, critical: 0, major: 1, minor: 4, info: 2, cleanFirstPass: 3,
+  fixesApplied: 2, fixesProposed: 5, p50ActiveMs: 42000, p90ActiveMs: 90000,
+  timedRuns: 4, waitRatio: 0.2, scopeWorking: 2, scopeBranch: 1, scopeWhole: 1,
+  projects: 2, activeDays: 3, rulesOwned: 6, rulesHit: 4, lastAt: "2026-12-02T09:30:00Z",
+};
+export const PROJ_ROW = {
+  project: "USAGEFAKE-proj", runs: 4, reviewers: 1, findings: 7,
+  critical: 0, major: 1, minor: 4, info: 2, problems: [],
+};
+export const RUN_ROW = {
+  // userName, not just project: the project name also appears on the project
+  // cards, so it cannot tell the runs section apart from the project one.
+  userName: "USAGEFAKE-运行人", project: "USAGEFAKE-proj", scope: "working",
+  at: "2026-12-02T10:00:00Z", critical: 0, major: 1, minor: 0, info: 0,
+  activeMs: 42000, durationMs: 60000, findings: [],
+};
+
+// The 4xx branch passes the server's own wording through. No double quote in
+// the payload: the same text has to survive a textContent write and, under the
+// mutation, an innerHTML one, and the judgement must not hinge on how the
+// parser recovers from an attribute closed early (r_d72b9562).
+export const C4XX = "<b data-probe=x>BOOM</b>";
+
+// Canaries for the 5xx body: a made-up address and a made-up token, at byte 0
+// (V8 quotes only the first ten characters of what it failed to parse).
+export const CANARY_MAIL = "canary@example.invalid";
+export const CANARY_TOK = "ghp_CANARYCANARYCANARYCANARY1234";
+// The credential-bearing 4xx detail. 4xx is the ONLY branch that carries the
+// server's detail into the wording, so it is the only one on which a redaction
+// judgement can tell a redacting build from a non-redacting one.
+export const SECRET_URL = "https://u:ghp_SECRET@host/repo.git";
+export const NOT_JSON = CANARY_MAIL + " <!DOCTYPE html><html>proxy</html>";
+
+// The page polls /api/jobs; an unanswered route would paint a different
+// section's error bar over the DOM under judgement. `canaries` is how the
+// probe learns what to look for — it cannot import this module.
+export const USAGE_CFG = { jobs: [], canaries: [CANARY_MAIL, CANARY_TOK, "ghp_SECRET"] };
+
+/**
+ * `seen` is an optional array the caller passes in to get a REQUEST LOG back.
+ *
+ * `runProbe` answers `{...parseDump, rawHtml, unmatched, error}` and no request
+ * trail, and `unmatched` has no discriminating power here: all four usage
+ * paths are registered, so a request the page did NOT make leaves no trace at
+ * all. The two judgements that turn on which requests were issued — "a 401
+ * stops before the other three" and "a healthy render asks each endpoint
+ * exactly once" — read this array instead. Entries are `"<stage> <pathname>"`,
+ * because the stage is something only the probe knows.
+ *
+ * Kept in this closure rather than added to `dom-harness.mjs`: zero change to
+ * the shared facility, zero regression surface for the other DOM suites.
+ *
+ * Stage numbers are stub selectors, sticky, and set by the probe out loud via
+ * /__probe/stage?s=N — never advanced by counting requests (r_a8a24674).
+ *
+ *   1 healthy, both tables non-empty · 2 a 200 that really is empty
+ *   3 500 with the canaries · 4 403 with an injection payload
+ *   5 a 2xx that is not JSON · 6 400 with no detail at all
+ *   7 403 whose detail carries a credential · 8/9 the retry pair (503, healthy)
+ *   10 401 — last, because api() clears the token and raises the login gate.
+ */
+export function usageRoutes(seen) {
+  const log = (state, url) => { if (seen) seen.push(state.stage + " " + url.pathname); };
+  const sub = (body) => (_req, state, url) => { log(state, url); return body; };
+  // Written longest-first to make the prefix matching visible to the next
+  // reader; the harness sorts by length itself, so the order is not relied on.
+  return {
+    "/api/usage/skill/projects": sub({ rows: [PROJ_ROW] }),
+    "/api/usage/skill/runs": sub({ runs: [RUN_ROW] }),
+    "/api/usage/skill": sub({ rows: [SKILL_ROW], scope: "self" }),
+    // The three above answer the SAME thing on every stage: what the failure
+    // stages are about is /api/usage failing while they do not.
+    "/api/usage": (_req, state, url) => {
+      log(state, url);
+      switch (state.stage) {
+        case 1: return { rows: [ROW_SCHED, ROW_TASK] };
+        case 2: return { rows: [] };
+        case 3:
+          return rawResponse(
+            500, "application/json",
+            JSON.stringify({ error: CANARY_MAIL + " " + CANARY_TOK }),
+          );
+        case 4: return rawResponse(403, "application/json", JSON.stringify({ error: C4XX }));
+        case 5: return rawResponse(200, "text/html; charset=utf-8", NOT_JSON);
+        case 6: return rawResponse(400, "application/json", JSON.stringify({}));
+        case 7: return rawResponse(403, "application/json", JSON.stringify({ error: SECRET_URL }));
+        case 8: return rawResponse(503, "application/json", JSON.stringify({ error: "down" }));
+        case 9: return { rows: [ROW_SCHED, ROW_TASK] };
+        case 10: return rawResponse(401, "application/json", JSON.stringify({ error: "nope" }));
+        default: return { rows: [] };
+      }
+    },
+  };
+}
