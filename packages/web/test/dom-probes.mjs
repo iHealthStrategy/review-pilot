@@ -1,0 +1,1401 @@
+/**
+ * Browser-side probes, as source strings. `test/dom-harness.mjs` appends one
+ * of these to the built page in a `<script>` tag, so the code below runs in
+ * the SAME global scope as the page's own inline script and can call its
+ * functions (`setToken`, `renderTokens`) and read its variables (`me`)
+ * directly — no module boundary, no stubbing.
+ *
+ * They live in their own file because they are browser code: mixed into the
+ * harness, two runtimes' worth of code would be interleaved on one screen.
+ *
+ * Config arrives as `window.__RP_PROBE_CFG__` (the harness writes it just
+ * before this script). Nothing is interpolated into these strings.
+ */
+
+/**
+ * The real-page probe. Three judgements, `out.j1`, `out.j3` and `out.j2`.
+ *
+ * Three rules this probe must keep:
+ *
+ *  1. Each judgement gets its OWN try/catch. If one throws, the others still
+ *     have to report, or one red judgement hides the others' true state.
+ *  2. The completion marker is written LAST and in a fixed order: the `<pre>`
+ *     first, `document.title` after it. The other way round would leave a run
+ *     that says "finished" while carrying no result.
+ *  3. The payload is percent-encoded. J1 needs to read a literal `<b` back;
+ *     raw JSON in a text node comes out of `--dump-dom` HTML-escaped.
+ *     `encodeURIComponent` output contains no `&`, `<` or `>`, so it survives
+ *     the dump byte for byte.
+ */
+export const MAIN_PROBE = `
+(async () => {
+  const CFG = window.__RP_PROBE_CFG__;
+  const out = { j1: {}, j2: {}, j3: {} };
+  const until = async (pred, ms, what) => {
+    const t0 = Date.now();
+    for (;;) {
+      try { if (pred()) return; } catch (e) {}
+      if (Date.now() - t0 > ms) throw new Error("timeout waiting for " + what);
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  };
+  const rowSel = '#jobs tr[data-job="' + CFG.jobId + '"]';
+
+  // ---- J1: a failed job's error text is rendered as text, not as markup ----
+  try {
+    await until(() => document.querySelector(rowSel), 8000, "jobs row");
+    const cell = document.querySelector(rowSel + " td:last-child");
+    if (!cell) throw new Error("no error cell in the jobs row");
+    // Scoped to the cell, never the document: the probe's own payload string
+    // appears elsewhere in the page (in this script's source, for one).
+    out.j1.probeEls = cell.querySelectorAll("[data-probe]").length;
+    out.j1.text = cell.textContent;
+    out.j1.titleAttr = cell.getAttribute("title");
+    out.j1.found = true;
+  } catch (e) { out.j1.error = String((e && e.message) || e); }
+
+  // ---- J3: a PR title that is markup lands in the PR cell as text ----
+  // Its own try/catch and its own fields: J1 reads the error column, J3 the
+  // PR column, and the two escape call sites are different lines.
+  try {
+    await until(() => document.querySelector(rowSel), 8000, "jobs row");
+    const cell = document.querySelector(rowSel + " td:first-child");
+    if (!cell) throw new Error("no PR cell in the jobs row");
+    out.j3.probeEls = cell.querySelectorAll("[data-probe]").length;
+    out.j3.text = cell.textContent;
+    out.j3.titleAttr = cell.getAttribute("title");
+    out.j3.found = true;
+  } catch (e) { out.j3.error = String((e && e.message) || e); }
+
+  // ---- J2: switching accounts drops the cached skill token ----
+  try {
+    await until(() => me !== null, 8000, "boot (me)");
+    out.j2.tokenA = localStorage.getItem("rp_session");
+
+    // Awaited, not fire-and-forget: makeOnceCache counts generations, so a
+    // setToken() landing while the first fetch is still in flight makes that
+    // fetch answer null and renderTokens paint the "unavailable" block — no
+    // [data-copy] at all, and the judgement turns into a TypeError instead of
+    // a clear result.
+    await renderTokens();
+    const c1 = document.querySelector('#tokens [data-copy]');
+    out.j2.copy1 = c1 ? c1.getAttribute("data-copy") : null;
+
+    await fetch("/__probe/stage?s=2");   // the server now hands out token B
+    setToken(CFG.tokenB);                // the line under test runs here
+    out.j2.tokenB = localStorage.getItem("rp_session");
+
+    await renderTokens();
+    const c2 = document.querySelector('#tokens [data-copy]');
+    out.j2.copy2 = c2 ? c2.getAttribute("data-copy") : null;
+    out.j2.found = true;
+  } catch (e) { out.j2.error = String((e && e.message) || e); }
+
+  const pre = document.createElement("pre");
+  pre.id = "rp-probe";
+  pre.textContent = encodeURIComponent(JSON.stringify(out));
+  document.body.appendChild(pre);
+  document.title = "PROBE_DONE";
+})();
+`;
+
+/**
+ * A probe that never finishes, for the harness's own self-check.
+ *
+ * Chrome dumps the DOM when the virtual time budget runs out whether or not
+ * the page is done, and exits 0 either way. This probe makes that happen on
+ * purpose: if the harness ever reported such a run as complete, every other
+ * judgement here could pass without running.
+ */
+export const STUCK_PROBE = `
+(async () => {
+  const out = { reached: true };
+  await new Promise(() => {});          // never settles
+  const pre = document.createElement("pre");
+  pre.id = "rp-probe";
+  pre.textContent = encodeURIComponent(JSON.stringify(out));
+  document.body.appendChild(pre);
+  document.title = "PROBE_DONE";
+})();
+`;
+
+/**
+ * The raw-response sentinel's own self-check, on a minimal inline page (no
+ * build, no app code — this judges the harness, not the product).
+ *
+ * `/api/raw500` is configured with `rawResponse`, `/api/plain` is not. Both
+ * are fetched, each in its own try/catch and into its own field, so one
+ * failing cannot report as the other's result.
+ */
+export const RAW_PROBE = `
+(async () => {
+  const out = { raw: {}, plain: {} };
+
+  try {
+    const res = await fetch("/api/raw500");
+    out.raw.status = res.status;
+    out.raw.contentType = res.headers.get("content-type");
+    out.raw.body = await res.text();
+    out.raw.found = true;
+  } catch (e) { out.raw.error = String((e && e.message) || e); }
+
+  try {
+    const res = await fetch("/api/plain");
+    out.plain.status = res.status;
+    out.plain.json = await res.json();
+    out.plain.found = true;
+  } catch (e) { out.plain.error = String((e && e.message) || e); }
+
+  const pre = document.createElement("pre");
+  pre.id = "rp-probe";
+  pre.textContent = encodeURIComponent(JSON.stringify(out));
+  document.body.appendChild(pre);
+  document.title = "PROBE_DONE";
+})();
+`;
+
+/**
+ * The #tokens probe: one boot, eight explicitly driven stages.
+ *
+ * Stages advance because the probe asks for them (`/__probe/stage?s=N`), never
+ * because the page happened to make its Nth request. Counting requests couples
+ * the scenario to the implementation: one extra poll and every stage is off by
+ * one, and the intent lives in a counter on the server where no reader of this
+ * file would find it.
+ *
+ * Each stage has its OWN try/catch and its own field (`out.s1` … `out.s8`), so
+ * a throw in one is reported as that stage's failure and cannot be mistaken
+ * for, or hide, another's. That is the condition for sharing one browser start
+ * between this many judgements, not an optimisation on top of it.
+ *
+ * Stage order is load-bearing:
+ *   - stage 8 (401) is LAST: api() clears the token, drops `me` and raises the
+ *     login gate, so the page is signed out afterwards.
+ *   - the stage before it must leave #tokens in a NON-error state (hence 6).
+ *     On 401 renderTokens returns early and does not rewrite #tokens at all —
+ *     if stage 7 had left a bar there, stage 8 would read that stale bar and
+ *     the judgement would be red for the wrong reason.
+ *   - stage 7 (create a token) comes before the logout, for the same reason.
+ */
+export const TOKENS_PROBE = `
+(async () => {
+  const out = {};
+  const until = async (pred, ms, what) => {
+    const t0 = Date.now();
+    for (;;) {
+      try { if (pred()) return; } catch (e) {}
+      if (Date.now() - t0 > ms) throw new Error("timeout waiting for " + what);
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  };
+
+  const snap = () => {
+    const root = document.querySelector("#tokens");
+    const bar = root.querySelector("#tokens-error");
+    const txt = root.querySelector("#tokens-error-text");
+    return {
+      bar: !!bar,
+      barText: txt ? txt.textContent : null,
+      barAria: bar ? bar.getAttribute("aria-live") : null,
+      retry: !!root.querySelector("#tokens-error-retry"),
+      // The ① install card's own marker: skillInstallCard renders three
+      // <pre data-copy=…> blocks and nothing else on this view does.
+      card: !!root.querySelector("[data-copy]"),
+      h3: Array.prototype.map.call(root.querySelectorAll("h3"), (e) => e.textContent),
+      empty: root.textContent.indexOf("的额外令牌,供脚本") >= 0,
+      table: !!root.querySelector("table"),
+      probeEls: root.querySelectorAll("[data-probe]").length,
+      // Scoped to #tokens, never document.body: the dump carries the page's
+      // own inline script source, so a whole-page search is always a hit.
+      html: root.innerHTML,
+      found: true,
+    };
+  };
+
+  const stage = async (n) => {
+    await fetch("/__probe/stage?s=" + n);
+    await renderTokens();
+    return snap();
+  };
+
+  try {
+    await until(() => me !== null, 8000, "boot (me)");
+    out.booted = true;
+  } catch (e) { out.boot = String((e && e.message) || e); }
+
+  for (const n of [1, 2, 3, 4, 5, 6]) {
+    try { out["s" + n] = await stage(n); }
+    catch (e) { out["s" + n] = { error: String((e && e.message) || e) }; }
+  }
+
+  // ---- stage 7: create a token, and the server answers 200 with a body
+  // that is not JSON. This is the one sink where api()'s parse failure is
+  // actually visible: #token-result is written with out.textContent =
+  // "\u2717 " + e.message, one of the 16 places in build.mjs that put an
+  // exception's own message on screen.
+  try {
+    await fetch("/__probe/stage?s=7");
+    const f = document.getElementById("token-form");
+    f.name.value = "probe-fake";
+    const outEl = document.getElementById("token-result");
+    outEl.textContent = "";
+    // dispatchEvent, NOT requestSubmit(): #token-form sits in a modal that is
+    // display:none, and requestSubmit runs HTML validation, which throws on a
+    // required field that cannot be focused.
+    f.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
+    await until(
+      () => document.getElementById("token-result").textContent !== "",
+      8000,
+      "#token-result",
+    );
+    out.s7 = { resultText: document.getElementById("token-result").textContent, found: true };
+  } catch (e) { out.s7 = { error: String((e && e.message) || e) }; }
+
+  // ---- stage 9: the retry button is PRESSED, not merely counted. Until
+  // fu_595a6a4d this probe only checked that #tokens-error-retry existed;
+  // deleting the line that binds its onclick left the whole forced suite
+  // green, so the button could have been decorative and nothing would have
+  // said so.
+  //
+  // The bar goes up on 9 (503), the stub is flipped to a healthy list on 10,
+  // and only the click can turn one into the other. Nothing polls #tokens —
+  // renderTokens runs on showView("account"), on a revoke and on a create,
+  // never on a timer — so unlike #schedules the DOM outcome here really is
+  // caused by the click and can be asserted directly.
+  //
+  // The wait is bounded and does NOT throw: with the onclick deleted (the
+  // negative control) this still has to produce a clean snapshot of "it
+  // stayed broken", not a stage that reports as an exception.
+  try {
+    await fetch("/__probe/stage?s=9");
+    await renderTokens();
+    const before = snap();
+    const btn = document.getElementById("tokens-error-retry");
+    out.s9 = { before: before, hadButton: !!btn };
+    await fetch("/__probe/stage?s=10");
+    if (btn) btn.click();
+    try { await until(() => !document.getElementById("tokens-error"), 2000, "the retry to land"); }
+    catch (e) { out.s9.timedOut = true; }
+    out.s9.after = snap();
+    out.s9.found = true;
+  } catch (e) { out.s9 = { error: String((e && e.message) || e) }; }
+
+  try { out.s8 = await stage(8); }
+  catch (e) { out.s8 = { error: String((e && e.message) || e) }; }
+
+  const pre = document.createElement("pre");
+  pre.id = "rp-probe";
+  pre.textContent = encodeURIComponent(JSON.stringify(out));
+  document.body.appendChild(pre);
+  document.title = "PROBE_DONE";
+})();
+`;
+
+/**
+ * The #schedules probe. Twelve stages behind ONE boot, each with its own
+ * try/catch writing its own field, because a stage that throws must not take
+ * the others' verdicts down with it.
+ *
+ * Stage ORDER is load-bearing and is not the same thing as the stage NUMBERS
+ * (those are just stub selectors, server-side and sticky):
+ *   - s8 (401) runs LAST: api() clears the token and raises the login gate on
+ *     a 401, which stops refresh() for good. Anything after it would be
+ *     judging a page that no longer polls.
+ *   - s6b (a healthy empty list) runs immediately before s7/s8 so the section
+ *     is in a NON-error state before the stages that cannot clean up after
+ *     themselves.
+ *   - the backoff reading (jobsFailStreak) is taken BEFORE s7, which is the
+ *     only stage that fails /api/jobs and therefore the only one that moves
+ *     it. Read it after and it says nothing.
+ *
+ * No backtick and no dollar-brace anywhere in here: this whole file is a
+ * template literal, and either one would end it early and report the syntax
+ * error somewhere else entirely.
+ */
+export const SCHEDULES_PROBE = `
+(async () => {
+  const out = { timeline: [] };
+  const until = async (pred, ms, what) => {
+    const t0 = Date.now();
+    for (;;) {
+      try { if (pred()) return; } catch (e) {}
+      if (Date.now() - t0 > ms) throw new Error("timeout waiting for " + what);
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  };
+
+  // What the section is showing, as one word. "empty" is the state this whole
+  // round exists to keep out of a failure.
+  const kindOf = (root) => {
+    if (!root) return "gone";
+    if (root.querySelector("#schedules-error")) return "bar";
+    if (root.querySelector("table")) return "table";
+    if (root.querySelector("[data-loading]")) return "loading";
+    if (root.textContent.indexOf("暂无定时扫描") >= 0) return "empty";
+    return "other";
+  };
+
+  // Installed before the first render lands: the page's inline script ends on
+  // init(), which is async and parks on await api("/api/auth/me"), so this
+  // script runs while #schedules still holds its static loading div. The
+  // section element itself is never replaced (only its innerHTML), so one
+  // observer on it sees every repaint.
+  const root0 = document.querySelector("#schedules");
+  out.timeline.push(kindOf(root0));
+  if (root0) {
+    new MutationObserver(() => {
+      const k = kindOf(document.querySelector("#schedules"));
+      if (out.timeline[out.timeline.length - 1] !== k) out.timeline.push(k);
+    }).observe(root0, { childList: true, subtree: true, characterData: true });
+  }
+
+  const snap = () => {
+    const root = document.querySelector("#schedules");
+    const bar = root.querySelector("#schedules-error");
+    const txt = root.querySelector("#schedules-error-text");
+    const btn = root.querySelector("#schedules-error-retry");
+    return {
+      bar: !!bar,
+      barText: txt ? txt.textContent : null,
+      barAria: bar ? bar.getAttribute("aria-live") : null,
+      retry: !!btn,
+      // Marks this probe wrote onto the live nodes. They are how "the bar was
+      // not rebuilt" is judged: the rendered bytes are identical either way,
+      // so a DOM snapshot comparison would be green for both.
+      retryMark: btn ? (btn.dataset.probeMark || null) : null,
+      barMark: bar ? (bar.dataset.probeMark || null) : null,
+      empty: root.textContent.indexOf("暂无定时扫描") >= 0,
+      table: !!root.querySelector("table"),
+      loading: !!root.querySelector("[data-loading]"),
+      probeEls: root.querySelectorAll("[data-probe]").length,
+      // OUTSIDE the section: the sub-head and its + button are not fed by
+      // /api/schedules and must come through a failure untouched.
+      headAlive: !!document.getElementById("open-schedule-modal"),
+      jobsBar: !!document.querySelector("#jobs-error"),
+      activeId: document.activeElement ? document.activeElement.id : null,
+      // The backoff belongs to loadJobs alone; a failing #schedules must not
+      // move it.
+      failStreak: jobsFailStreak,
+      skipUntil: jobsSkipUntil,
+      stageSeen: null,
+      // Scoped to #schedules, never document.body: the dump carries the
+      // page's own inline script source, so a whole-page search always hits.
+      html: root.innerHTML,
+      found: true,
+    };
+  };
+
+  const stage = async (n) => {
+    await fetch("/__probe/stage?s=" + n);
+    await loadSchedules();
+    const s = snap();
+    s.stageSeen = n;
+    return s;
+  };
+
+  try {
+    await until(() => me !== null, 8000, "boot (me)");
+    out.booted = true;
+  } catch (e) { out.boot = String((e && e.message) || e); }
+
+  // ---- s1: the main corpus. 503 is the only failure GET /api/schedules
+  // produces naturally (rest-api.ts:1714, "schedule store not available").
+  try { out.s1 = await stage(1); }
+  catch (e) { out.s1 = { error: String((e && e.message) || e) }; }
+
+  // ---- s2: the SAME failure twice more. Node identity plus a mark put on
+  // the node itself, because the bar's bytes do not change between a rewrite
+  // and a rebuild.
+  try {
+    const btn1 = document.getElementById("schedules-error-retry");
+    btn1.dataset.probeMark = "m1";
+    btn1.focus();
+    const focusedFirst = document.activeElement === btn1;
+    await stage(2);
+    const s2 = await stage(2);
+    const btn2 = document.getElementById("schedules-error-retry");
+    out.s2 = Object.assign({}, s2, {
+      sameNode: btn2 === btn1,
+      focusedFirst: focusedFirst,
+      found: true,
+    });
+  } catch (e) { out.s2 = { error: String((e && e.message) || e) }; }
+
+  // ---- s2b: focus is somewhere else when the next failure lands. The bar
+  // must not reach out and take it.
+  try {
+    const other = document.getElementById("open-schedule-modal");
+    other.focus();
+    const focusedOther = document.activeElement === other;
+    const s = await stage(2);
+    out.s2b = Object.assign({}, s, { focusedOther: focusedOther, found: true });
+  } catch (e) { out.s2b = { error: String((e && e.message) || e) }; }
+
+  // ---- s3: a 4xx carries the server's own wording. It has to reach the
+  // screen as TEXT.
+  try { out.s3 = await stage(3); }
+  catch (e) { out.s3 = { error: String((e && e.message) || e) }; }
+
+  // ---- s4: a 4xx with no detail at all, which is the shape httpErrorMessage
+  // falls back on.
+  try { out.s4 = await stage(4); }
+  catch (e) { out.s4 = { error: String((e && e.message) || e) }; }
+
+  // ---- s5: 200, body is not JSON (a proxy, a WAF, a captive portal).
+  try { out.s5 = await stage(5); }
+  catch (e) { out.s5 = { error: String((e && e.message) || e) }; }
+
+  // ---- s5b: the network itself fails. The stub server cannot produce this
+  // (its route functions return a response; they cannot drop a connection,
+  // and an unrouted path lands in state.unmatched, which every case asserts
+  // is empty), so window.fetch is replaced for this one stage, narrowed to
+  // /api/schedules, and restored in a finally.
+  try {
+    const real = window.fetch;
+    window.fetch = (u, o) => (String(u).indexOf("/api/schedules") >= 0
+      ? Promise.reject(new TypeError("Failed to fetch"))
+      : real(u, o));
+    try { await loadSchedules(); } finally { window.fetch = real; }
+    out.s5b = Object.assign({}, snap(), { found: true });
+  } catch (e) { out.s5b = { error: String((e && e.message) || e) }; }
+
+  // ---- s6: it comes back. The bar is replaced, not stacked under.
+  try { out.s6 = await stage(6); }
+  catch (e) { out.s6 = { error: String((e && e.message) || e) }; }
+
+  // ---- s6b: a healthy EMPTY list. The linchpin negative control: "暂无定时
+  // 扫描" is correct here and must still be said.
+  try { out.s6b = await stage(9); }
+  catch (e) { out.s6b = { error: String((e && e.message) || e) }; }
+
+  // ---- s7: both sections down at once. First time two bars share a page.
+  try {
+    await fetch("/__probe/stage?s=7");
+    await loadSchedules();
+    await loadJobs();
+    const s = snap();
+    const sb = document.getElementById("schedules-error");
+    const jb = document.getElementById("jobs-error");
+    const sr = document.getElementById("schedules-error-retry");
+    const jr = document.getElementById("jobs-error-retry");
+    if (sb) sb.dataset.probeMark = "s7bar";
+    out.s7 = Object.assign({}, s, {
+      bothBars: !!sb && !!jb,
+      // The documented hazard: two bars sharing ids would make
+      // getElementById hand back whichever rendered first, binding one
+      // section's retry button to the other's loader.
+      idUnique: document.querySelectorAll("#schedules-error-retry").length === 1
+        && document.querySelectorAll("#jobs-error-retry").length === 1,
+      schedRetryInSched: !!sr && document.querySelector("#schedules").contains(sr),
+      jobsRetryInJobs: !!jr && document.querySelector("#jobs").contains(jr),
+      crossed: !!sr && !!jr && sr === jr,
+      found: true,
+    });
+  } catch (e) { out.s7 = { error: String((e && e.message) || e) }; }
+
+  // ---- s8: 401, and it runs LAST. loadSchedules returns before touching
+  // #schedules, so what is read here is whatever s7 left — which is why the
+  // judgement is "this tick did not repaint it" (same node, same wording),
+  // not "there is no bar".
+  try { out.s8 = await stage(8); }
+  catch (e) { out.s8 = { error: String((e && e.message) || e) }; }
+
+  const pre = document.createElement("pre");
+  pre.id = "rp-probe";
+  pre.textContent = encodeURIComponent(JSON.stringify(out));
+  document.body.appendChild(pre);
+  document.title = "PROBE_DONE";
+})();
+`;
+
+/**
+ * The retry button, PRESSED.
+ *
+ * How the click is told apart from the page's own 5s poll: NOT by a short
+ * virtual-time budget. That was tried and does not hold — Chrome runs the
+ * page in real time once the virtual budget is spent and before --dump-dom
+ * fires, and an extra refresh() tick was observed inside a 4500 budget. A
+ * server-side request count is therefore a race, not a judgement.
+ *
+ * What does hold: api() calls fetch() synchronously, and loadSchedules calls
+ * api() synchronously, so the click's request is issued INSIDE click()
+ * itself. Counting on the page's own fetch and reading the counter either
+ * side of click() with no await in between leaves no suspension point for a
+ * timer to slip through. The delta is caused by the click or by nothing.
+ */
+export const SCHEDULES_RETRY_PROBE = `
+(async () => {
+  const out = {};
+  const until = async (pred, ms, what) => {
+    const t0 = Date.now();
+    for (;;) {
+      try { if (pred()) return; } catch (e) {}
+      if (Date.now() - t0 > ms) throw new Error("timeout waiting for " + what);
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  };
+
+  // Count the page's own requests for /api/schedules. Installed before
+  // anything is clicked; "/__probe/stage" does not contain that path, so the
+  // stage flip is not counted.
+  let schedFetches = 0;
+  const realFetch = window.fetch;
+  window.fetch = (u, o) => {
+    if (String(u).indexOf("/api/schedules") >= 0) schedFetches += 1;
+    return realFetch(u, o);
+  };
+
+  try {
+    await until(() => document.getElementById("schedules-error"), 4000, "the error bar");
+    const btn = document.getElementById("schedules-error-retry");
+    out.hadButton = !!btn;
+    out.before = {
+      bar: !!document.getElementById("schedules-error"),
+      table: !!document.querySelector("#schedules table"),
+    };
+    await fetch("/__probe/stage?s=6");
+    // The three lines below run as ONE synchronous block: no await, so no
+    // timer and no poll can run between the two readings.
+    const n0 = schedFetches;
+    if (btn) btn.click();
+    out.clickIssued = schedFetches - n0;
+    // Bounded, and it must NOT throw: with the onclick removed (the negative
+    // control) this has to report a clean "it stayed broken", not an
+    // exception that reads like the stage never ran.
+    try { await until(() => !document.getElementById("schedules-error"), 2000, "recovery"); }
+    catch (e) { out.timedOut = true; }
+    out.after = {
+      bar: !!document.getElementById("schedules-error"),
+      table: !!document.querySelector("#schedules table"),
+    };
+    out.found = true;
+  } catch (e) { out.error = String((e && e.message) || e); }
+
+  const pre = document.createElement("pre");
+  pre.id = "rp-probe";
+  pre.textContent = encodeURIComponent(JSON.stringify(out));
+  document.body.appendChild(pre);
+  document.title = "PROBE_DONE";
+})();
+`;
+
+/**
+ * The #rulesets probe: the 项目必选规则 section's failure state.
+ *
+ * Eight stages behind ONE boot, each with its own try/catch writing its own
+ * field, because a stage that throws must not take the others' verdicts down
+ * with it.
+ *
+ * Stage ORDER is load-bearing:
+ *   - s8 (401) runs LAST. api() clears the token and raises the login gate on
+ *     a 401, and renderRulesets returns without rewriting #rulesets at all —
+ *     so what the PREVIOUS stage left is what that case reads. The stage just
+ *     before it therefore has to leave the section in a NON-error state, and
+ *     the retry pair does: it ends on stage 7's healthy render.
+ *   - s6/s7 are the retry pair: the bar goes up on 503, the stub is flipped to
+ *     a healthy body, and only the click can turn one into the other. Nothing
+ *     polls #rulesets — renderRulesets runs on showView("rulesets"), on a
+ *     delete, a fork and a demote, never on a timer — so the DOM outcome
+ *     really is caused by the click.
+ *
+ * Stage numbers are set out loud with /__probe/stage?s=N, never by counting
+ * requests on the server side.
+ *
+ * Everything is scoped to #rulesets, never document.body: the dump carries the
+ * page's own inline script source, so a whole-page search always hits.
+ *
+ * No backtick and no dollar-brace anywhere in here: this whole file is a
+ * template literal, and either one would end it early and report the syntax
+ * error somewhere else entirely.
+ */
+export const RULESETS_PROBE = `
+(async () => {
+  const out = {};
+  const until = async (pred, ms, what) => {
+    const t0 = Date.now();
+    for (;;) {
+      try { if (pred()) return; } catch (e) {}
+      if (Date.now() - t0 > ms) throw new Error("timeout waiting for " + what);
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  };
+
+  // Count the calls the page makes to the endpoint under judgement, so the
+  // retry case can say "it really asked again" rather than inferring it from
+  // what happens to be on screen afterwards.
+  let prCalls = 0;
+  const realFetch = window.fetch.bind(window);
+  window.fetch = (input, init) => {
+    const u = typeof input === "string" ? input : (input && input.url) || "";
+    if (String(u).indexOf("/api/project-rules") >= 0) prCalls++;
+    return realFetch(input, init);
+  };
+
+  const snap = () => {
+    const root = document.querySelector("#rulesets");
+    const bar = root.querySelector("#project-rules-error");
+    const txt = root.querySelector("#project-rules-error-text");
+    return {
+      bar: !!bar,
+      barText: txt ? txt.textContent : null,
+      barAria: bar ? bar.getAttribute("aria-live") : null,
+      retry: !!root.querySelector("#project-rules-error-retry"),
+      // The positive falsehood this round exists to take out.
+      emptyLie: root.textContent.indexOf("还没有项目必选规则") >= 0,
+      h3: Array.prototype.map.call(root.querySelectorAll("h3"), (e) => e.textContent),
+      // The institution paragraph, which stays up in the failure state.
+      intro: root.textContent.indexOf("管理员从个人规则中") >= 0,
+      // The invented count, which does not.
+      tally: root.textContent.indexOf("个项目") >= 0,
+      demote: root.querySelectorAll("[data-demote-project]").length,
+      // The install card: its own request, its own fallback, and it has to go
+      // on rendering while project-rules is down.
+      card: root.querySelectorAll(".inst pre[data-copy]").length > 0,
+      mine: root.textContent.indexOf("FAKERS-MINE") >= 0,
+      pub: root.textContent.indexOf("FAKERS-PUB") >= 0,
+      pr: root.textContent.indexOf("PRFAKE-TITLE") >= 0,
+      probeEls: root.querySelectorAll("[data-probe]").length,
+      html: root.innerHTML,
+      found: true,
+    };
+  };
+
+  // A render that THROWS is recorded as a field, not raised: a mutated page
+  // can paint the DOM and then die on the next line (dropping the bar leaves
+  // the wording write with nothing to write into), and the negative control
+  // has to be able to read what was painted. Every healthy stage asserts
+  // renderThrew is absent, so this does not quietly accept a broken render.
+  const stage = async (n) => {
+    await fetch("/__probe/stage?s=" + n);
+    let threw;
+    try { await renderRulesets(); } catch (e) { threw = String((e && e.message) || e); }
+    const s = snap();
+    if (threw !== undefined) s.renderThrew = threw;
+    return s;
+  };
+
+  try {
+    await until(() => me !== null, 8000, "boot (me)");
+    out.booted = true;
+  } catch (e) { out.boot = String((e && e.message) || e); }
+
+  for (const n of [1, 2, 3, 4, 5]) {
+    try { out["s" + n] = await stage(n); }
+    catch (e) { out["s" + n] = { error: String((e && e.message) || e) }; }
+  }
+
+  // ---- the retry pair. The wait is bounded and does NOT throw: with the
+  // onclick binding deleted (the negative control) this still has to produce a
+  // clean snapshot of "it stayed broken", not a stage reported as an
+  // exception.
+  try {
+    const before = await stage(6);
+    const btn = document.getElementById("project-rules-error-retry");
+    out.s6 = { before: before, hadButton: !!btn };
+    await fetch("/__probe/stage?s=7");
+    const callsBefore = prCalls;
+    if (btn) btn.click();
+    try {
+      await until(() => !document.getElementById("project-rules-error"), 2000, "the retry to land");
+    } catch (e) { out.s6.timedOut = true; }
+    out.s6.after = snap();
+    out.s6.calls = prCalls - callsBefore;
+    out.s6.found = true;
+  } catch (e) { out.s6 = { error: String((e && e.message) || e) }; }
+
+  try { out.s8 = await stage(8); }
+  catch (e) { out.s8 = { error: String((e && e.message) || e) }; }
+
+  const pre = document.createElement("pre");
+  pre.id = "rp-probe";
+  pre.textContent = encodeURIComponent(JSON.stringify(out));
+  document.body.appendChild(pre);
+  document.title = "PROBE_DONE";
+})();
+`;
+
+/**
+ * The #users probe. Nine stages behind ONE boot, all of them driving the real
+ * `renderUsers` and reading #users back.
+ *
+ * Modelled on RULESETS_PROBE: #users is view-switch driven, not polled, so the
+ * same shape applies — the stub is flipped out loud with /__probe/stage?s=N,
+ * never by counting requests on the server side (r_a8a24674).
+ *
+ * Stage order, and why it is this order:
+ *   - s1..s5 are independent renders: healthy, genuinely empty, 500, 403 with
+ *     an injection payload, and a 2xx that is not JSON.
+ *   - s6/s7 are the retry pair: the bar goes up on 503, the stub is flipped to
+ *     a healthy body, and only the CLICK can turn one into the other. Nothing
+ *     polls #users — renderUsers runs on showView("users") and on the
+ *     re-render after a failed role change, never on a timer — so the DOM
+ *     outcome really is caused by the click.
+ *   - s8 is the known pile-up: a role PATCH fails, build.mjs alerts and
+ *     re-renders, and that re-render's GET fails too. Both the alert and the
+ *     bar are expected; this stage FIXES that as the current behaviour, it
+ *     does not improve it (the alert is bl_57e2793e-dbb, out of scope).
+ *   - s7 is then replayed to put the section back into a NON-error state
+ *     before s9. This matters: on a 401 renderUsers returns without rewriting
+ *     #users at all, so what s9 reads is whatever the stage before it left.
+ *     Going into s9 straight from s8's error bar would make "no bar under the
+ *     login gate" unreadable — the bar on screen would be s8's, not s9's.
+ *   - s9 (401) runs LAST, because api() clears the token and raises the login
+ *     gate, and every request after it goes out unauthenticated.
+ *
+ * The unhandledrejection listener is not decoration: build.mjs's role-change
+ * catch calls renderUsers() WITHOUT awaiting it, so on that one path a
+ * throwing render is a genuinely unhandled rejection that `stage()`'s own
+ * try/catch cannot see. Everywhere else a throwing render is recorded as
+ * `renderThrew` (t_150e331b).
+ *
+ * Everything is scoped to #users, never document.body: the dump carries the
+ * page's own inline script source. Where the whole body does have to be read
+ * (the canary check, which has to catch content painted into the WRONG
+ * container) the text is walked with script/style nodes skipped — the probe
+ * config itself travels through a script tag and carries the canaries.
+ *
+ * No backtick and no dollar-brace anywhere in here: this whole file is a
+ * template literal, and either one would end it early and report the syntax
+ * error somewhere else entirely.
+ */
+export const USERS_PROBE = `
+(async () => {
+  const out = {};
+  const cfg = window.__RP_PROBE_CFG__ || {};
+  const canaries = cfg.canaries || [];
+  const until = async (pred, ms, what) => {
+    const t0 = Date.now();
+    for (;;) {
+      try { if (pred()) return; } catch (e) {}
+      if (Date.now() - t0 > ms) throw new Error("timeout waiting for " + what);
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  };
+
+  // The role-change path alerts. Count it instead of letting the browser
+  // decide what to do with a modal in headless mode.
+  out.alerts = 0;
+  window.alert = () => { out.alerts++; };
+
+  // A render that is never awaited can reject with nobody listening. Collect
+  // those; every healthy case asserts the list is empty.
+  out.rejections = [];
+  window.addEventListener("unhandledrejection", (e) => {
+    out.rejections.push(String((e && e.reason && e.reason.message) || (e && e.reason) || e));
+  });
+
+  // Count the calls the page makes to the endpoint under judgement, so the
+  // retry case can say "it really asked again" and the viewer case can say
+  // "it never asked at all". The role PATCH shares the prefix and is excluded:
+  // it is a different request with a different meaning.
+  let userCalls = 0;
+  const realFetch = window.fetch.bind(window);
+  window.fetch = (input, init) => {
+    const u = String(typeof input === "string" ? input : (input && input.url) || "");
+    if (u.indexOf("/api/users") >= 0 && u.indexOf("/role") < 0) userCalls++;
+    return realFetch(input, init);
+  };
+
+  // Body text with script and style contents skipped. document.body.textContent
+  // would include the page's inline script AND the probe config, and the config
+  // is where the canaries come from — a plain substring search over the body
+  // would report a leak on every run.
+  const visibleText = () => {
+    let t = "";
+    const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    for (let n = w.nextNode(); n; n = w.nextNode()) {
+      const p = n.parentElement;
+      if (!p) continue;
+      if (p.tagName === "SCRIPT" || p.tagName === "STYLE" || p.id === "rp-probe") continue;
+      t += n.nodeValue;
+    }
+    return t;
+  };
+  const hasCanary = (text) => {
+    for (let i = 0; i < canaries.length; i++) {
+      if (String(text).indexOf(canaries[i]) >= 0) return true;
+    }
+    return false;
+  };
+
+  const snap = () => {
+    const root = document.querySelector("#users");
+    const bar = root.querySelector("#users-error");
+    const txt = root.querySelector("#users-error-text");
+    let note = null;
+    const ps = root.querySelectorAll("p");
+    for (let i = 0; i < ps.length; i++) {
+      if (ps[i].textContent.indexOf("角色由身份提供方") >= 0) { note = ps[i]; break; }
+    }
+    let noteFirst = null;
+    if (note && bar) {
+      noteFirst = !!(note.compareDocumentPosition(bar) & Node.DOCUMENT_POSITION_FOLLOWING);
+    }
+    return {
+      // "is there a TABLE element", not "are there zero rows": a header-only
+      // table is exactly the lie this round takes out, and it has zero rows.
+      table: !!root.querySelector("table"),
+      rows: root.querySelectorAll("tbody tr").length,
+      selects: root.querySelectorAll("[data-role-for]").length,
+      bar: !!bar,
+      barText: txt ? txt.textContent : null,
+      barAria: bar ? bar.getAttribute("aria-live") : null,
+      retry: !!root.querySelector("#users-error-retry"),
+      note: !!note,
+      noteFirst: noteFirst,
+      adminOnly: root.textContent.indexOf("仅管理员可见") >= 0,
+      userA: root.textContent.indexOf("USERFAKE-A") >= 0,
+      placeholderMail: root.textContent.indexOf("users.noreply.local") >= 0,
+      probeEls: root.querySelectorAll("[data-probe]").length,
+      canaryIn: hasCanary(root.textContent),
+      bodyCanary: hasCanary(visibleText()),
+      calls: userCalls,
+      html: root.innerHTML,
+      found: true,
+    };
+  };
+
+  // A render that THROWS is recorded as a field, not raised: a mutated page
+  // can paint the DOM and then die on the next line, and the negative control
+  // has to be able to read what was painted. Every healthy stage asserts
+  // renderThrew is absent, so this does not quietly accept a broken render.
+  const stage = async (n) => {
+    await fetch("/__probe/stage?s=" + n);
+    let threw;
+    try { await renderUsers(); } catch (e) { threw = String((e && e.message) || e); }
+    const s = snap();
+    if (threw !== undefined) s.renderThrew = threw;
+    return s;
+  };
+
+  try {
+    await until(() => me !== null, 8000, "boot (me)");
+    out.booted = true;
+  } catch (e) { out.boot = String((e && e.message) || e); }
+
+  for (const n of [1, 2, 3, 4, 5]) {
+    try { out["s" + n] = await stage(n); }
+    catch (e) { out["s" + n] = { error: String((e && e.message) || e) }; }
+  }
+
+  // ---- the retry pair. The wait is bounded and does NOT throw: with the
+  // onclick binding deleted (a negative control) this still has to produce a
+  // clean snapshot of "it stayed broken", not a stage reported as an exception.
+  try {
+    const before = await stage(6);
+    const btn = document.getElementById("users-error-retry");
+    out.s6 = { before: before, hadButton: !!btn };
+    await fetch("/__probe/stage?s=7");
+    const callsBefore = userCalls;
+    if (btn) btn.click();
+    try {
+      await until(() => !document.getElementById("users-error"), 2000, "the retry to land");
+    } catch (e) { out.s6.timedOut = true; }
+    out.s6.after = snap();
+    out.s6.calls = userCalls - callsBefore;
+    out.s6.found = true;
+  } catch (e) { out.s6 = { error: String((e && e.message) || e) }; }
+
+  // ---- the known pile-up: the role PATCH fails, build.mjs alerts and
+  // re-renders, and the re-render's GET fails too. Its renderUsers() is not
+  // awaited, so the bar is waited for rather than assumed.
+  try {
+    const sel = document.querySelector("#users [data-role-for]");
+    out.s8 = { hadSelect: !!sel, alertsBefore: out.alerts };
+    await fetch("/__probe/stage?s=8");
+    if (sel) {
+      sel.value = "member";
+      await sel.onchange();
+      try {
+        await until(() => document.getElementById("users-error"), 2000, "the pile-up bar");
+      } catch (e) { out.s8.timedOut = true; }
+    }
+    const after = snap();
+    for (const k in after) out.s8[k] = after[k];
+    out.s8.alertsAfter = out.alerts;
+    out.s8.found = true;
+  } catch (e) { out.s8 = { error: String((e && e.message) || e) }; }
+
+  // Put the section back into a NON-error state before the 401 stage: on 401
+  // renderUsers returns without rewriting #users, so s9 reads whatever is left
+  // here. Replaying the healthy stage is what makes "no bar" in s9 mean "s9
+  // painted none" rather than "s8's bar is still up".
+  try { out.s7again = await stage(7); }
+  catch (e) { out.s7again = { error: String((e && e.message) || e) }; }
+
+  try { out.s9 = await stage(9); }
+  catch (e) { out.s9 = { error: String((e && e.message) || e) }; }
+
+  const pre = document.createElement("pre");
+  pre.id = "rp-probe";
+  pre.textContent = encodeURIComponent(JSON.stringify(out));
+  document.body.appendChild(pre);
+  document.title = "PROBE_DONE";
+})();
+`;
+
+/**
+ * #usage, the /api/usage token tables. Drives renderUsage through the stage
+ * table in `test/usage-fixture.mjs` and reads #usage back after each one.
+ *
+ * Two things it deliberately does NOT copy from USERS_PROBE: there is no
+ * alert path on this section, and the per-endpoint request counting that
+ * answers "which of the four did it ask for" lives on the node side (the
+ * fixture's `seen` array) — from in here, a request the page never made and a
+ * request answered by a shorter route prefix look exactly alike.
+ */
+export const USAGE_PROBE = `
+(async () => {
+  const out = {};
+  const cfg = window.__RP_PROBE_CFG__ || {};
+  const canaries = cfg.canaries || [];
+  const until = async (pred, ms, what) => {
+    const t0 = Date.now();
+    for (;;) {
+      try { if (pred()) return; } catch (e) {}
+      if (Date.now() - t0 > ms) throw new Error("timeout waiting for " + what);
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  };
+
+  // A render that is never awaited can reject with nobody listening — the
+  // retry button's onclick calls renderUsage() without awaiting it. Collect
+  // those; every healthy case asserts the list is empty.
+  out.rejections = [];
+  window.addEventListener("unhandledrejection", (e) => {
+    out.rejections.push(String((e && e.reason && e.reason.message) || (e && e.reason) || e));
+  });
+
+  // Count calls to the ROOT usage endpoint only, so the retry case can say
+  // "the click really went back to the server". The "?" is what keeps the
+  // three sub-endpoints out of the count: the page always builds a query
+  // (q = "?range=" + usageRange), so the root request is always /api/usage?…
+  let usageCalls = 0;
+  const realFetch = window.fetch.bind(window);
+  window.fetch = (input, init) => {
+    const u = String(typeof input === "string" ? input : (input && input.url) || "");
+    if (u.indexOf("/api/usage?") >= 0) usageCalls++;
+    return realFetch(input, init);
+  };
+
+  // Body text with script and style contents skipped. document.body.textContent
+  // would include the page's inline script AND the probe config, and the config
+  // is where the canaries come from — a plain substring search over the body
+  // would report a leak on every run.
+  const visibleText = () => {
+    let t = "";
+    const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    for (let n = w.nextNode(); n; n = w.nextNode()) {
+      const p = n.parentElement;
+      if (!p) continue;
+      if (p.tagName === "SCRIPT" || p.tagName === "STYLE" || p.id === "rp-probe") continue;
+      t += n.nodeValue;
+    }
+    return t;
+  };
+  const hasCanary = (text) => {
+    for (let i = 0; i < canaries.length; i++) {
+      if (String(text).indexOf(canaries[i]) >= 0) return true;
+    }
+    return false;
+  };
+
+  const snap = () => {
+    const root = document.querySelector("#usage");
+    const bar = root.querySelector("#usage-tokens-error");
+    const txt = root.querySelector("#usage-tokens-error-text");
+    // The big heading is found by its TEXT, not by nth-child: how many
+    // headings precede it changes with the admin flag and with empty states.
+    let bigH3 = null;
+    const hs = root.querySelectorAll("h3");
+    for (let i = 0; i < hs.length; i++) {
+      if (hs[i].textContent.indexOf("服务端任务 Token 消耗") >= 0) { bigH3 = hs[i]; break; }
+    }
+    let bigH3First = null;
+    if (bigH3 && bar) {
+      bigH3First = !!(bigH3.compareDocumentPosition(bar) & Node.DOCUMENT_POSITION_FOLLOWING);
+    }
+    const t = root.textContent;
+    return {
+      bar: !!bar,
+      barText: txt ? txt.textContent : null,
+      barAria: bar ? bar.getAttribute("aria-live") : null,
+      retry: !!root.querySelector("#usage-tokens-error-retry"),
+      bigH3: !!bigH3,
+      bigH3First: bigH3First,
+      // The sentence this round exists to remove, counted rather than tested
+      // for presence: it is printed once per empty table, so a genuinely
+      // empty load must show exactly two.
+      zeroTokens: t.split("合计 0 tokens").length - 1,
+      noUsageData: t.indexOf("暂无用量数据") >= 0,
+      subSched: t.indexOf("定时扫描 (schedules)") >= 0,
+      subTask: t.indexOf("临时任务 (tasks)") >= 0,
+      // The other three sections. LIVE and EMPTY are read separately: both
+      // shapes print the heading, so "the heading is there" proves nothing.
+      skillLive: t.indexOf("USAGEFAKE-审") >= 0,
+      skillEmpty: t.indexOf("暂无 skill 评审记录") >= 0,
+      projLive: t.indexOf("USAGEFAKE-proj") >= 0,
+      projEmpty: t.indexOf("暂无项目数据") >= 0,
+      runsLive: t.indexOf("USAGEFAKE-运行人") >= 0,
+      runsEmpty: t.indexOf("暂无运行") >= 0,
+      // The two token tables, by a value only their rows carry: "is there a
+      // table" cannot work here, the other three sections have tables too.
+      schedTable: t.indexOf("USAGEFAKE-夜扫") >= 0,
+      taskTable: t.indexOf("USAGEFAKE-临时") >= 0,
+      probeEls: root.querySelectorAll("[data-probe]").length,
+      canaryIn: hasCanary(root.textContent),
+      canaryInHtml: hasCanary(root.innerHTML),
+      bodyCanary: hasCanary(visibleText()),
+      secretRaw: root.innerHTML.indexOf("ghp_SECRET") >= 0,
+      masked: root.textContent.indexOf("//***@") >= 0,
+      calls: usageCalls,
+      html: root.innerHTML,
+      found: true,
+    };
+  };
+
+  // A render that THROWS is recorded as a field, not raised: a mutated page
+  // can paint the DOM and then die on the next line, and the negative control
+  // has to be able to read what was painted. Every healthy stage asserts
+  // renderThrew is absent, so this does not quietly accept a broken render.
+  const stage = async (n) => {
+    await fetch("/__probe/stage?s=" + n);
+    let threw;
+    try { await renderUsage(); } catch (e) { threw = String((e && e.message) || e); }
+    const s = snap();
+    if (threw !== undefined) s.renderThrew = threw;
+    return s;
+  };
+
+  try {
+    await until(() => me !== null, 8000, "boot (me)");
+    out.booted = true;
+  } catch (e) { out.boot = String((e && e.message) || e); }
+
+  for (const n of [1, 2, 3, 4, 5]) {
+    try { out["s" + n] = await stage(n); }
+    catch (e) { out["s" + n] = { error: String((e && e.message) || e) }; }
+  }
+
+  // ---- the dropped connection. The stub server cannot produce one (its route
+  // functions always return a response), so window.fetch is replaced for this
+  // ONE stage and restored in a finally. Narrowed with the "?" ON PURPOSE:
+  // "/api/usage" alone would match /api/usage/skill as well and take the other
+  // three sections down with it, and then this stage could not show that they
+  // are unaffected. What is being staged is the TRANSPORT, not the page's own
+  // state — api() -> fetch -> catch -> jobsErrorText is walked in full.
+  try {
+    const real = window.fetch;
+    window.fetch = (u, o) => (String(u).indexOf("/api/usage?") >= 0
+      ? Promise.reject(new TypeError("Failed to fetch"))
+      : real(u, o));
+    let threw;
+    try { await renderUsage(); }
+    catch (e) { threw = String((e && e.message) || e); }
+    finally { window.fetch = real; }
+    out.s5b = snap();
+    if (threw !== undefined) out.s5b.renderThrew = threw;
+  } catch (e) { out.s5b = { error: String((e && e.message) || e) }; }
+
+  for (const n of [6, 7]) {
+    try { out["s" + n] = await stage(n); }
+    catch (e) { out["s" + n] = { error: String((e && e.message) || e) }; }
+  }
+
+  // ---- the retry pair. The wait is bounded and does NOT throw: with the
+  // onclick binding deleted (a negative control) this still has to produce a
+  // clean snapshot of "it stayed broken", not a stage reported as an exception.
+  try {
+    const before = await stage(8);
+    const btn = document.getElementById("usage-tokens-error-retry");
+    out.s8 = { before: before, hadButton: !!btn };
+    await fetch("/__probe/stage?s=9");
+    const callsBefore = usageCalls;
+    if (btn) btn.click();
+    try {
+      await until(() => !document.getElementById("usage-tokens-error"), 2000, "the retry to land");
+    } catch (e) { out.s8.timedOut = true; }
+    out.s8.after = snap();
+    out.s8.calls = usageCalls - callsBefore;
+    out.s8.found = true;
+  } catch (e) { out.s8 = { error: String((e && e.message) || e) }; }
+
+  // Put the section back into a NON-error state before the 401 stage: on 401
+  // renderUsage returns without rewriting #usage, so s10 reads whatever is
+  // left here. Replaying the healthy stage is what makes "no bar" in s10 mean
+  // "s10 painted none" rather than "s8's bar is still up".
+  try { out.s9again = await stage(9); }
+  catch (e) { out.s9again = { error: String((e && e.message) || e) }; }
+
+  try { out.s10 = await stage(10); }
+  catch (e) { out.s10 = { error: String((e && e.message) || e) }; }
+
+  const pre = document.createElement("pre");
+  pre.id = "rp-probe";
+  pre.textContent = encodeURIComponent(JSON.stringify(out));
+  document.body.appendChild(pre);
+  document.title = "PROBE_DONE";
+})();
+`;
+
+/**
+ * #usage again, but for the OTHER three loads: /api/usage/skill and the two
+ * admin-only breakdowns. Drives stages 11..16 of `test/usage-fixture.mjs` and
+ * reads all FOUR bars back after each one.
+ *
+ * Three things it does differently from USAGE_PROBE, each for a reason:
+ *
+ *  - the snapshot is parameterised by kind instead of hard-coding
+ *    #usage-tokens-*. With four bars on one page, "a bar exists" is no longer
+ *    the question; "which bar, under which heading, with which wording" is.
+ *  - requests are counted PER PATHNAME. USAGE_PROBE counts "/api/usage?" only,
+ *    and that cannot judge these retries at all: every retry re-runs the whole
+ *    renderUsage, so the root request goes out again whether the click reached
+ *    the right section or not. The count that discriminates is the one on the
+ *    sub endpoint the clicked bar belongs to.
+ *  - on the all-failed stage the bars do NOT disappear after a retry, so
+ *    "wait for the bar to go" cannot be the settling signal the way it is in
+ *    USAGE_PROBE's s8. The per-path counter is.
+ *
+ * Which requests were ISSUED is still judged on the node side (the fixture's
+ * `seen` array): from in here, a request that was never made and a request
+ * answered by a shorter route prefix look identical.
+ */
+export const USAGE_SECTIONS_PROBE = `
+(async () => {
+  const out = {};
+  const until = async (pred, ms, what) => {
+    const t0 = Date.now();
+    for (;;) {
+      try { if (pred()) return true; } catch (e) {}
+      if (Date.now() - t0 > ms) return false;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  };
+
+  out.rejections = [];
+  window.addEventListener("unhandledrejection", (e) => {
+    out.rejections.push(String((e && e.reason && e.reason.message) || (e && e.reason) || e));
+  });
+
+  // Per-pathname counts. The query string is cut off so that the root and the
+  // three sub endpoints land in four separate buckets.
+  const calls = {};
+  const realFetch = window.fetch.bind(window);
+  window.fetch = (input, init) => {
+    const u = String(typeof input === "string" ? input : (input && input.url) || "");
+    const path = u.split("?")[0];
+    if (path.indexOf("/api/usage") >= 0) calls[path] = (calls[path] || 0) + 1;
+    return realFetch(input, init);
+  };
+
+  const KINDS = ["usage-skill", "usage-projects", "usage-runs", "usage-tokens"];
+
+  // Which heading this bar sits under. Walked BACKWARDS from the bar rather
+  // than read off a fixed index: how many headings precede it changes with the
+  // admin flag and with which sections are in their empty state. A bar built
+  // into the wrong section shows up here and nowhere else.
+  const sectionOf = (el) => {
+    for (let n = el.previousElementSibling; n; n = n.previousElementSibling) {
+      if (n.tagName === "H3") return n.textContent;
+      const h = n.querySelector && n.querySelector("h3");
+      if (h) return h.textContent;
+    }
+    return null;
+  };
+
+  const snap = () => {
+    const root = document.querySelector("#usage");
+    const bars = {};
+    for (let i = 0; i < KINDS.length; i++) {
+      const k = KINDS[i];
+      const all = root.querySelectorAll("#" + k + "-error");
+      const txt = root.querySelector("#" + k + "-error-text");
+      bars[k] = {
+        n: all.length,
+        text: txt ? txt.textContent : null,
+        retry: !!root.querySelector("#" + k + "-error-retry"),
+        under: all.length ? sectionOf(all[0]) : null,
+      };
+    }
+    const t = root.textContent;
+    return {
+      bars: bars,
+      totalBars: root.querySelectorAll('[id$="-error"]').length,
+      // LIVE and EMPTY read separately for each section: both shapes print the
+      // heading, so a heading check would be green either way.
+      skillLive: t.indexOf("USAGEFAKE-\u5ba1") >= 0,
+      skillEmpty: t.indexOf("\u6682\u65e0 skill \u8bc4\u5ba1\u8bb0\u5f55") >= 0,
+      projLive: t.indexOf("USAGEFAKE-proj") >= 0,
+      projEmpty: t.indexOf("\u6682\u65e0\u9879\u76ee\u6570\u636e") >= 0,
+      runsLive: t.indexOf("USAGEFAKE-\u8fd0\u884c\u4eba") >= 0,
+      runsEmpty: t.indexOf("\u6682\u65e0\u8fd0\u884c") >= 0,
+      schedTable: t.indexOf("USAGEFAKE-\u591c\u626b") >= 0,
+      taskTable: t.indexOf("USAGEFAKE-\u4e34\u65f6") >= 0,
+      zeroTokens: t.split("\u5408\u8ba1 0 tokens").length - 1,
+      titleAll: t.indexOf("\u7528\u6237\u8bc4\u5ba1\u6548\u7387") >= 0,
+      titleSelf: t.indexOf("\u6211\u7684\u8bc4\u5ba1\u7528\u91cf") >= 0,
+      projHead: t.indexOf("\u9879\u76ee\u95ee\u9898\u6c47\u603b") >= 0,
+      runsHead: t.indexOf("\u8fd0\u884c\u660e\u7ec6") >= 0,
+      probeEls: root.querySelectorAll("[data-probe]").length,
+      calls: Object.assign({}, calls),
+      html: root.innerHTML,
+      found: true,
+    };
+  };
+
+  // A throwing render is recorded as a field, not raised: a mutated page can
+  // paint and then die on the next line, and the negative controls have to be
+  // able to read what was painted.
+  const stage = async (n) => {
+    await fetch("/__probe/stage?s=" + n);
+    let threw;
+    try { await renderUsage(); } catch (e) { threw = String((e && e.message) || e); }
+    const s = snap();
+    if (threw !== undefined) s.renderThrew = threw;
+    return s;
+  };
+
+  // One retry click. The button is re-fetched by id every time because the
+  // previous render replaced it, and the settling signal is a new request on
+  // THAT section's own endpoint. Bounded and non-throwing: with the binding
+  // deleted this still has to produce a clean "nothing moved" snapshot rather
+  // than an exception.
+  const clickRetry = async (kind, path) => {
+    const btn = document.getElementById(kind + "-error-retry");
+    const before = calls[path] || 0;
+    const o = { hadButton: !!btn, before: before };
+    if (btn) btn.click();
+    o.landed = await until(() => (calls[path] || 0) > before, 2000, kind);
+    if (!o.landed) o.timedOut = true;
+    o.delta = (calls[path] || 0) - before;
+    o.found = true;
+    return o;
+  };
+
+  // until() here RETURNS false on timeout rather than throwing, so the flag
+  // has to be the result — writing a bare true would make "the page never
+  // finished booting" unfalsifiable, and one run below is specifically about
+  // a page whose /api/auth/me failed.
+  try { out.booted = await until(() => me !== null, 8000, "boot (me)"); }
+  catch (e) { out.boot = String((e && e.message) || e); }
+
+  // Stage 1 first, and it is not decoration: every "exactly N bars" reading
+  // below is only meaningful against a run that started with none, and the
+  // non-admin run judges its whole negative control on this stage.
+  for (const n of [1, 11, 12, 13, 14]) {
+    try { out["s" + n] = await stage(n); }
+    catch (e) { out["s" + n] = { error: String((e && e.message) || e) }; }
+  }
+
+  // ---- the retry trio. Stage 15 has all four down; the first two clicks are
+  // judged by the request they send (the bars stay up, so their disappearance
+  // cannot be the signal). Then the stub turns healthy and the third click has
+  // to clear the whole section.
+  try {
+    out.s15 = await stage(15);
+    // After a click, wait for the render's LAST request to go out before
+    // touching the page again: renderUsage issues four in sequence and the
+    // innerHTML write comes after all of them, so clicking the next bar
+    // mid-flight would be reading a button that is about to be replaced.
+    const settle = async () => {
+      const n = calls["/api/usage/skill/runs"] || 0;
+      await until(() => (calls["/api/usage/skill/runs"] || 0) > n, 2000, "the render to finish");
+      await new Promise((r) => setTimeout(r, 60));
+    };
+    out.retrySkill = await clickRetry("usage-skill", "/api/usage/skill");
+    await settle();
+    out.retryProjects = await clickRetry("usage-projects", "/api/usage/skill/projects");
+    await settle();
+    await fetch("/__probe/stage?s=16");
+    out.retryRuns = await clickRetry("usage-runs", "/api/usage/skill/runs");
+    await until(() => !document.getElementById("usage-runs-error"), 2000, "the bars to clear");
+    out.retryRuns.after = snap();
+    out.retries = { found: true };
+  } catch (e) { out.retries = { error: String((e && e.message) || e) }; }
+
+  const pre = document.createElement("pre");
+  pre.id = "rp-probe";
+  pre.textContent = encodeURIComponent(JSON.stringify(out));
+  document.body.appendChild(pre);
+  document.title = "PROBE_DONE";
+})();
+`;
+
+/**
+ * One 401, on ONE of the three sub endpoints, per run.
+ *
+ * It cannot be folded into USAGE_SECTIONS_PROBE: api() clears the token and
+ * nulls `me` on a 401, so isAdmin() answers false from then on and no stage
+ * after it could issue the admin requests at all. Putting the token and `me`
+ * back from in here is not an option either \u2014 that is the test reaching
+ * around the code under judgement to arrange the state it then judges
+ * (r_7b2f33ca). So: three cheap runs, one failing stage each, selected by
+ * `failStage` in the probe config.
+ *
+ * Stage 1 is read first and asserted healthy, so that "no bar" on the failing
+ * stage means "this stage painted none" rather than "a previous bar is still
+ * up" \u2014 on a 401 renderUsage returns without rewriting #usage at all.
+ */
+export const USAGE_401_PROBE = `
+(async () => {
+  const out = {};
+  const cfg = window.__RP_PROBE_CFG__ || {};
+  const until = async (pred, ms) => {
+    const t0 = Date.now();
+    for (;;) {
+      try { if (pred()) return true; } catch (e) {}
+      if (Date.now() - t0 > ms) return false;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  };
+
+  out.rejections = [];
+  window.addEventListener("unhandledrejection", (e) => {
+    out.rejections.push(String((e && e.reason && e.reason.message) || (e && e.reason) || e));
+  });
+
+  const snap = () => {
+    const root = document.querySelector("#usage");
+    const t = root.textContent;
+    return {
+      totalBars: root.querySelectorAll('[id$="-error"]').length,
+      skillLive: t.indexOf("USAGEFAKE-\u5ba1") >= 0,
+      projLive: t.indexOf("USAGEFAKE-proj") >= 0,
+      runsLive: t.indexOf("USAGEFAKE-\u8fd0\u884c\u4eba") >= 0,
+      schedTable: t.indexOf("USAGEFAKE-\u591c\u626b") >= 0,
+      skillEmpty: t.indexOf("\u6682\u65e0 skill \u8bc4\u5ba1\u8bb0\u5f55") >= 0,
+      projEmpty: t.indexOf("\u6682\u65e0\u9879\u76ee\u6570\u636e") >= 0,
+      runsEmpty: t.indexOf("\u6682\u65e0\u8fd0\u884c") >= 0,
+      zeroTokens: t.split("\u5408\u8ba1 0 tokens").length - 1,
+      found: true,
+    };
+  };
+
+  const stage = async (n) => {
+    await fetch("/__probe/stage?s=" + n);
+    let threw;
+    try { await renderUsage(); } catch (e) { threw = String((e && e.message) || e); }
+    const s = snap();
+    if (threw !== undefined) s.renderThrew = threw;
+    return s;
+  };
+
+  try { out.booted = await until(() => me !== null, 8000); }
+  catch (e) { out.boot = String((e && e.message) || e); }
+
+  try { out.healthy = await stage(1); }
+  catch (e) { out.healthy = { error: String((e && e.message) || e) }; }
+
+  try { out.failed = await stage(cfg.failStage); }
+  catch (e) { out.failed = { error: String((e && e.message) || e) }; }
+
+  out.failStage = cfg.failStage;
+
+  const pre = document.createElement("pre");
+  pre.id = "rp-probe";
+  pre.textContent = encodeURIComponent(JSON.stringify(out));
+  document.body.appendChild(pre);
+  document.title = "PROBE_DONE";
+})();
+`;

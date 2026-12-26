@@ -651,7 +651,19 @@ const html = `<!doctype html>
           console.error("api failed", path, res.status, detail); // raw text: console only
           throw new Error(httpErrorMessage(res.status, detail, path));
         }
-        return res.status === 204 ? null : res.json();
+        if (res.status === 204) return null;
+        // A 2xx whose body is not JSON: a reverse proxy, a WAF, a captive
+        // portal. V8 puts the first ten characters of that body into the
+        // SyntaxError's message, and 16 places in this file put e.message
+        // straight on screen (9 alert, 7 out.textContent) — so the parse
+        // failure, not just the HTTP failure, is a channel the response body
+        // can travel out on. A fixed string carrying no fragment of it, the
+        // same discipline httpErrorMessage's 5xx branch follows. No status is
+        // interpolated either: this text reaches all 16 sinks verbatim.
+        // The await has to be INSIDE the try, or the rejection escapes it:
+        // returning the promise would hand the caller an un-caught rejection.
+        try { return await res.json(); }
+        catch { throw new Error("响应格式异常:服务返回的内容不是合法 JSON"); }
       }
       async function load(path, fallback) {
         try { return await api(path); } catch { return fallback; }
@@ -776,12 +788,12 @@ const html = `<!doctype html>
       // HTML. A later successful render replaces the whole block.
       function showJobsError(err) {
         if (!document.getElementById("jobs-error")) {
-          document.querySelector("#jobs").innerHTML = jobsErrorBarHtml();
+          document.querySelector("#jobs").innerHTML = jobsErrorBarHtml("jobs");
           document.getElementById("jobs-error-retry").onclick = () => {
             jobsFailStreak = 0; jobsSkipUntil = 0; loadJobs();
           };
         }
-        document.getElementById("jobs-error-text").textContent = jobsErrorText(err);
+        document.getElementById("jobs-error-text").textContent = jobsErrorText(err, "jobs");
       }
 
       async function showJob(id) {
@@ -972,8 +984,7 @@ const html = `<!doctype html>
       function installBlocks(cmdFor) {
         return '<div class="inst-grid">' + SKILL_HOSTS.map((h) => {
           const cmd = cmdFor(h.id);
-          // data-copy carries the REAL command; the block shows the short form.
-          return \`<div class="inst"><label>\${esc(h.label)}<span class="inst-dir">\${esc(h.dir)}</span></label><pre data-copy="\${esc(cmd)}" title="\${esc(cmd)}">\${esc(elideSecret(cmd))}</pre></div>\`;
+          return installBlockHtml(h.label, h.dir, cmd);
         }).join("") + "</div>";
       }
       // The same three commands as compact copy-only buttons (for table cells).
@@ -1011,16 +1022,51 @@ const html = `<!doctype html>
           addCopyButtons(document.querySelector("#tokens"));
           return;
         }
-        const tokens = await load("/api/tokens", []);
-        const rows = tokens.map((t) =>
-          \`<tr><td class="clip" title="\${esc(t.name)}">\${esc(t.name)}</td><td><code>\${esc(t.prefix)}…</code></td><td class="muted">\${esc(t.lastUsedAt || "从未使用")}</td><td class="actions"><span class="btn-row"><button class="secondary" data-revoke="\${esc(t.id)}">吊销</button></span></td></tr>\`
-        ).join("");
+        // Not load(path, []): load() hands the fallback back on ANY failure, and
+        // an empty array renders the "you can make one if you like" paragraph
+        // below — a page that cannot tell "you have none" from "this did not
+        // load". The modal on this very view then invites the reader to mint a
+        // credential they already hold, or to conclude theirs was revoked.
+        // null rather than [] also makes a 200 that really returned [] structurally
+        // impossible to confuse with a failure — the same reasoning as
+        // getSkillTokenOnce: failure has to be DISTINGUISHABLE, not merely uncached.
+        let tokens = null, err = null;
+        try { tokens = await api("/api/tokens"); }
+        catch (e) {
+          // api() has already cleared the token and raised the login gate: the
+          // section is behind an overlay, and a retry button under it would only
+          // earn another 401. Same precedent as loadJobs.
+          if (e && e.message === "unauthorized") return;
+          err = e;
+        }
+        // The bar replaces the TABLE / EMPTY STATE and nothing else. The install
+        // card above comes from a different request and has its own fallback; it
+        // still works, and blanking it too would be the #rulesets admin-403 bug
+        // in a new place. The error bar's scope is the section its failed data
+        // source feeds, not the innerHTML container it happens to share.
+        let section;
+        if (err) {
+          section = jobsErrorBarHtml("tokens");
+        } else {
+          const rows = tokens.map((t) =>
+            \`<tr><td class="clip" title="\${esc(t.name)}">\${esc(t.name)}</td><td><code>\${esc(t.prefix)}…</code></td><td class="muted">\${esc(t.lastUsedAt || "从未使用")}</td><td class="actions"><span class="btn-row"><button class="secondary" data-revoke="\${esc(t.id)}">吊销</button></span></td></tr>\`
+          ).join("");
+          section = tokens.length
+            ? \`<table><thead><tr><th>名称</th><th>前缀</th><th>上次使用</th><th class="actions">操作</th></tr></thead><tbody>\${rows}</tbody></table>\`
+            : \`<p class="muted">这些是<b>可吊销</b>的额外令牌,供脚本 / CI / MCP 调用 API。skill 安装用上面那条即可,不必在此创建。</p>\`;
+        }
         document.querySelector("#tokens").innerHTML =
           card
           + \`<h3>② 个人访问令牌(可选,用于 API / MCP)</h3>\`
-          + (tokens.length
-              ? \`<table><thead><tr><th>名称</th><th>前缀</th><th>上次使用</th><th class="actions">操作</th></tr></thead><tbody>\${rows}</tbody></table>\`
-              : \`<p class="muted">这些是<b>可吊销</b>的额外令牌,供脚本 / CI / MCP 调用 API。skill 安装用上面那条即可,不必在此创建。</p>\`);
+          + section;
+        if (err) {
+          // textContent, never innerHTML: jobsErrorText's 4xx branch carries the
+          // server's own wording and is not html-escaped.
+          document.getElementById("tokens-error-text").textContent = jobsErrorText(err, "tokens");
+          // Re-run the whole render, and set no timer: #tokens is not polled, and
+          // jobsSkipUntil / jobsFailStreak are the jobs list's state, not this one's.
+          document.getElementById("tokens-error-retry").onclick = () => { renderTokens(); };
+        }
         document.querySelectorAll('#tokens [data-revoke]').forEach((b) => {
           b.onclick = async () => {
             if (!confirm("确定吊销该令牌?使用它的调用将立即失效。")) return;
@@ -1309,13 +1355,37 @@ const html = `<!doctype html>
       // Everyone is held to these, so everyone reads them the same way — one
       // call, every project. Deriving the list from your own rulesets would hide
       // them from exactly the person who has grown none yet.
+      // api(), not load(path, fallback): this one THROWS, because its caller
+      // has to tell a failed load apart from a project with no mandatory
+      // rules. Kept as a function of its own even at one line — the note above
+      // is about it, and inlining it would cut git log -L exactly where the
+      // meaning changed.
       async function loadProjectRules() {
-        return (await load("/api/project-rules", { rulesets: [] })).rulesets || [];
+        return (await api("/api/project-rules")).rulesets || [];
       }
-      function projectRulesSection(rulesets) {
+      // rulesets and err: exactly one of them is meaningful. Success passes an
+      // array and null; failure passes null and an Error. Leaving the list null
+      // on failure is what makes the empty state structurally unreachable down
+      // the failure path, rather than something an assertion has to catch.
+      function projectRulesSection(rulesets, err) {
+        // The count comes off in the failure state: with no data in hand any
+        // number here is invented. The heading and the paragraph stay — every
+        // sentence in them is about the institution itself (who promotes, whom
+        // it binds, what share of the budget it takes, that the original author
+        // is kept), and all of it is still true, and still worth reading, when
+        // the list did not load. Case (1) of r_81b26342.
+        // A ternary, not a compute-then-branch: on the failure path rulesets is
+        // null and .length must not be read at all.
+        const tally = err ? "" : \` <span class="muted">\${rulesets.length} 个项目</span>\`;
         const intro =
-          \`<h3 style="margin-top:26px">项目必选规则 <span class="muted">\${rulesets.length} 个项目</span></h3>
+          \`<h3 style="margin-top:26px">项目必选规则\${tally}</h3>
            <p class="muted">管理员从个人规则中<b>提升</b>上来的规则,对该项目的<b>每个人</b>生效 —— 不需要谁去安装或借用,评审时自动加载,并占用每次预算里约 <b>1/3</b> 的保底名额。每条规则保留<b>原作者</b>,提升后不再受原作者编辑或停用的影响。</p>\`;
+        // The bar replaces the BODY of this section — the cards, or the empty
+        // state. Not the container: everything else under #rulesets comes from
+        // other requests and still works. Order is fixed, explanation above and
+        // bar below. Ahead of the empty-state branch, which must never be the
+        // thing a failure renders.
+        if (err) return intro + jobsErrorBarHtml("project-rules");
         if (!rulesets.length) {
           return intro + \`<p class="muted">还没有项目必选规则。\${isAdmin()
             ? "在下方「全部用户规则集」里点某个规则集的「提升规则」,把好用的个人规则变成全项目必选。"
@@ -1412,7 +1482,21 @@ const html = `<!doctype html>
         // Everyone's rulesets, private included — admin-only on the server (403
         // otherwise), so only ask when the caller actually is one.
         const all = isAdmin() ? await load("/api/rulesets?scope=all", []) : [];
-        const projectRulesets = await loadProjectRules();
+        // Not load(path, {rulesets:[]}): load() hands its fallback back on ANY
+        // failure, and an empty array renders 还没有项目必选规则 — a positive
+        // claim that nobody on this project is bound by a mandatory rule. That
+        // is the one sentence this section must never say while it does not
+        // know. Keeping the error and leaving the list null makes "it failed"
+        // and "it is genuinely empty" two different shapes.
+        let projectRulesets = null, projectRulesErr = null;
+        try { projectRulesets = await loadProjectRules(); }
+        catch (e) {
+          // api() has already cleared the token and raised the login gate: a
+          // banner under that overlay would only mislead, and its retry button
+          // could earn nothing but another 401. Same precedent as renderTokens.
+          if (e && e.message === "unauthorized") return;
+          projectRulesErr = e;
+        }
         // What to tell colleagues to type. The display name is what people know
         // each other by; the handle is a fallback for accounts the IdP gave no
         // name. The server resolves either, so both work.
@@ -1493,7 +1577,7 @@ const html = `<!doctype html>
 
         document.querySelector("#rulesets").innerHTML =
           orchestrator
-          + projectRulesSection(projectRulesets)
+          + projectRulesSection(projectRulesets, projectRulesErr)
           + \`<p class="muted" style="margin-top:26px">规则<strong>按项目</strong>独立管理。每个规则集含「通用规则(始终生效)」+「按需规则(命中改动文件的选择器时才加载)」。skill 自动沉淀的规则<strong>默认采纳生效</strong>,可在「编辑」里随时<strong>停用</strong>某条(停用的既不应用、也不对外公开)。</p>
              <h3>我的规则集</h3>\`
           + (mine.length
@@ -1513,6 +1597,16 @@ const html = `<!doctype html>
                  <input id="rs-admin-filter" style="max-width:320px;margin-bottom:10px" placeholder="按用户 / 规则集 / 项目筛选" />
                  <div id="rs-admin-list"></div>\`
               : "");
+
+        if (projectRulesErr) {
+          // textContent, never innerHTML: jobsErrorText's 4xx branch carries
+          // the server's own wording and is not html-escaped.
+          document.getElementById("project-rules-error-text").textContent =
+            jobsErrorText(projectRulesErr, "project-rules");
+          // Re-run the whole render and set no timer: #rulesets is not polled,
+          // so there is no backoff to reset and the button carries no data.
+          document.getElementById("project-rules-error-retry").onclick = () => { renderRulesets(); };
+        }
 
         // Community entries are indexed too: everyone can open their read-only
         // detail, and an admin's 编辑 button reuses the same editor.
@@ -1575,6 +1669,32 @@ const html = `<!doctype html>
           renderUsage();
         };
       });
+      // #usage 的四条 bar 共用这一处绑定。写文案 + 绑重试这两件事,四节逐字相同,
+      // 唯一不同的是 kind —— 抄四遍就要手写八个 DOM id 字符串,而 id 由谁决定正是
+      // errorBarKind 那张闭表存在的理由:调用点只给一个字面量 key,前缀从表里取。
+      //
+      // err 为 null 就什么都不做:非 admin 时 projects / runs 根本没发请求,
+      // 它们的 err 恒为 null,对应的小节也没有渲染任何 bar。
+      //
+      // getElementById 判空不是因为「非 admin 时那两个 id 不存在」—— 有上面那行
+      // return,这条路走不到。判空挡的是另一件事:万一哪天某节设了 err 却忘了渲染
+      // 自己的 bar,这里会在 innerHTML 之后抛,把 wrapTables 和它后面的「规则贡献」
+      // 绑定一起带走 —— 一条 bar 缺失会变成半个 #usage 失灵。
+      //
+      // textContent,永远不是 innerHTML:jobsErrorText 的 4xx 分支带的是服务端
+      // 自己的措辞,没有转义过。
+      //
+      // 重试一律重跑整个 renderUsage:四个请求是串行的一串,单独重发其中一个没有
+      // 意义。写死在这里而不是当参数传进来,是为了让「renderUsage 一共有几个调用
+      // 点」这件事不被四个一模一样的回调冲淡(build.test.mjs 里数它的那条用例)。
+      function bindUsageBar(kind, err) {
+        if (!err) return;
+        const p = errorBarKind(kind).prefix;
+        const txt = document.getElementById(p + "-error-text");
+        const btn = document.getElementById(p + "-error-retry");
+        if (txt) txt.textContent = jobsErrorText(err, kind);
+        if (btn) btn.onclick = () => { renderUsage(); };
+      }
       async function renderUsage() {
         document.querySelectorAll('#usage-buckets [data-range]').forEach((b) =>
           b.classList.toggle("active-bucket", b.getAttribute("data-range") === usageRange));
@@ -1584,11 +1704,66 @@ const html = `<!doctype html>
         // "what did this cost / who is reviewing", and split across two pages
         // they duplicated the per-user table. The project/run breakdowns stay
         // admin-only (the server enforces it too).
-        const data = await load("/api/usage" + q, { rows: [] });
-        const skill = await load("/api/usage/skill" + q, { rows: [], scope: "self" });
-        const byProject = admin ? await load("/api/usage/skill/projects" + q, { rows: [] }) : { rows: [] };
-        const runsRes = admin ? await load("/api/usage/skill/runs" + q + "&limit=100", { runs: [] }) : { runs: [] };
-        const rows = data.rows || [];
+        // /api/usage is the ONE load on this page whose fallback was a
+        // SPECIFIC NUMBER: {rows:[]} fed section(), which printed 合计 0
+        // tokens over two tables. An empty list says "nothing here"; a 0 is a
+        // claim somebody can screenshot and take to a cost review. So this
+        // one reads through api() and keeps the error, the same shape
+        // loadProjectRules and renderUsers use.
+        // The other three loads below now read through api() too, for the
+        // reason above one step removed: their fallbacks were not a number but
+        // they were still a POSITIVE sentence -- 期内暂无 skill 评审记录 /
+        // 暂无项目数据 / 暂无运行 -- printed on a failure nobody was told
+        // about. One bar per DATA SOURCE, so each keeps its own err.
+        let usageData = null, usageErr = null;
+        try { usageData = await api("/api/usage" + q); }
+        catch (e) {
+          // api() has already cleared the token and raised the login gate.
+          // Returning here also means the three requests below are never
+          // issued — deliberate: painting 期内暂无 skill 评审记录 / 暂无项目数据 /
+          // 暂无运行 under a login overlay is three more empty states that
+          // are not true. Same precedent as renderTokens / renderUsers.
+          if (e && e.message === "unauthorized") return;
+          usageErr = e;
+        }
+        // 三个子请求的失败各自是一个数据源的失败,各画各的 bar。
+        // 串行 await,不合成 Promise.all:四节的顺序就是读者从上往下读的顺序,
+        // 而且合并之后一条失败的堆栈分不清是哪一条。
+        // null,不是 {rows:[]}:失败与「真的是空的」必须在类型层面分得开,否则
+        // 空结果被当成加载失败(或反过来)只能靠断言去兜。
+        // 非 admin 时 byProject / runsRes 也是 null,但那是因为压根没发请求 ——
+        // 「非 admin」看 admin 这个本地变量,「加载失败」看 xxxErr,两副面孔,
+        // 不再共用一个 {rows:[]} 当证据。
+        let skill = null, skillErr = null;
+        try { skill = await api("/api/usage/skill" + q); }
+        catch (e) {
+          // 401 时 api() 已经清了 token、升起了登录罩,后面两个请求不再发出 ——
+          // 与上面 /api/usage 的 return 同一个理由。
+          if (e && e.message === "unauthorized") return;
+          skillErr = e;
+        }
+        let byProject = null, projectsErr = null;
+        if (admin) {
+          try { byProject = await api("/api/usage/skill/projects" + q); }
+          catch (e) {
+            if (e && e.message === "unauthorized") return;
+            projectsErr = e;
+          }
+        }
+        let runsRes = null, runsErr = null;
+        if (admin) {
+          try { runsRes = await api("/api/usage/skill/runs" + q + "&limit=100"); }
+          catch (e) {
+            if (e && e.message === "unauthorized") return;
+            runsErr = e;
+          }
+        }
+        // usageErr && usageData === null: the ternary is what keeps this line
+        // from reading a property off null. Not a cosmetic guard — without it
+        // the whole render throws on the failure path and #usage keeps
+        // whatever was on it before, which is worse than the 0 this round is
+        // removing. (Same shape as projectRulesSection's tally.)
+        const rows = usageErr ? [] : (usageData.rows || []);
         const fmt = (n) => Number(n || 0).toLocaleString();
         const period = USAGE_RANGES[usageRange];
         // Prefer the identity provider's display name: a provisioned handle is
@@ -1597,6 +1772,20 @@ const html = `<!doctype html>
 
         // 1) Per-user review effort + efficiency. Admins see everyone.
         const skillSection = () => {
+          if (skillErr) {
+            // 标题在这里只能从本地 admin 推:带 scope 的那个响应正是失败的那个。
+            // 服务端契约(rest-api.ts 的 /api/usage/skill handler:scope = admin
+            // ? "all" : "self",由 packages/server/test/usage-api.test.ts 的两条
+            // scope 断言锁住;那份服务端测试本轮未单独运行)保证两者同义。
+            // 旧写法把这件事交给 fallback 里的 scope:"self" 决定 —— 管理员
+            // 请求失败时看到的是「我的评审用量」,一个 fallback 值反过来定义了
+            // 页面在说谁的数。
+            // 成功态那一行一个字节都没动:它读 skill.scope,仍以服务端为准。
+            // 这里的 h3 随 admin 变,而这条 bar 的 subject 是闭表里的常量
+            // 「评审用量」—— 两者不一致是故意的。闭表是常量表,不为了跟标题
+            // 对齐而变成动态表。
+            return \`<h3>\${admin ? "用户评审效率" : "我的评审用量"}</h3>\` + jobsErrorBarHtml("usage-skill");
+          }
           const list = skill.rows || [];
           const title = skill.scope === "all" ? "用户评审效率" : "我的评审用量";
           if (!list.length) {
@@ -1636,6 +1825,11 @@ const html = `<!doctype html>
         // 2) Per-project problem summary (admin) — what a project keeps getting wrong.
         const projectSection = () => {
           if (!admin) return "";
+          // 标题留着,bar 在下面(r_81b26342 的顺序:说明/标题在上,错误条在下)。
+          // 「项目问题汇总」是这一节的名字,不是对数据的断言,失败时照样成立;
+          // 被换掉的是「<period>内暂无项目数据。」—— 那是一句能被截图当证据的
+          // 肯定句。失败态不套 <details>:折叠起来的错误条等于没有。
+          if (projectsErr) return \`<h3>项目问题汇总</h3>\` + jobsErrorBarHtml("usage-projects");
           const projects = byProject.rows || [];
           if (!projects.length) {
             return \`<h3>项目问题汇总</h3><p class="muted">\${period}内暂无项目数据。</p>\`;
@@ -1667,6 +1861,7 @@ const html = `<!doctype html>
         // 3) Raw runs (admin), each expandable into its findings.
         const runsSection = () => {
           if (!admin) return "";
+          if (runsErr) return \`<h3>运行明细</h3>\` + jobsErrorBarHtml("usage-runs");
           const runs = runsRes.runs || [];
           if (!runs.length) return \`<h3>运行明细</h3><p class="muted">\${period}内暂无运行。</p>\`;
           // Collapsed by default: this can be a hundred cards, and left expanded
@@ -1708,16 +1903,32 @@ const html = `<!doctype html>
           return \`<h3>\${title} <span class="muted">合计 \${fmt(total)} tokens</span></h3>
             <table><thead><tr><th>周期</th><th>任务</th><th>输入</th><th>输出</th><th>合计</th><th>次数</th><th>类型</th></tr></thead><tbody>\${trs}</tbody></table>\`;
         };
+        // ONE bar, not two: both tables are fed by the SAME request, and the
+        // closed table splits by data source, not by container. The two sub
+        // headings 定时扫描 (schedules) / 临时任务 (tasks) go WITH the tables —
+        // they are data labels, and the 合计 0 tokens that this round exists
+        // to remove was printed inside them. The big heading above them stays:
+        // its period comes from the range whitelist, not from the response
+        // that failed, so it is still true and it gives the bar its context
+        // (r_81b26342 case 3).
+        const tokenTables = usageErr
+          ? jobsErrorBarHtml("usage-tokens")
+          : section("定时扫描 (schedules)", "schedule") + section("临时任务 (tasks)", "task");
         document.querySelector("#usage").innerHTML =
           \`<p class="muted">统计范围:<b>\${esc(period)}</b>(所有区块都按这个范围过滤)。Token 消耗的行按日/周/月汇总,粒度随范围自动选择;"估算"为按文本长度近似(引擎未上报真实用量时)。</p>\`
           // Order matters: the two summary tables first, then the drill-downs.
           // Token usage sat last behind ~87 expandable cards and read as missing.
           + skillSection()
           + \`<h3 style="margin-top:26px">服务端任务 Token 消耗 <span class="muted">\${esc(period)}</span></h3>\`
-          + section("定时扫描 (schedules)", "schedule")
-          + section("临时任务 (tasks)", "task")
+          + tokenTables
           + projectSection()
           + runsSection();
+        // 四条 bar 的文案与重试,全部经同一个绑定口;谁失败了谁才有 bar。
+        // 顺序与它们在 DOM 里的顺序无关 —— 每一条按自己的 id 找自己的元素。
+        bindUsageBar("usage-skill", skillErr);
+        bindUsageBar("usage-projects", projectsErr);
+        bindUsageBar("usage-runs", runsErr);
+        bindUsageBar("usage-tokens", usageErr);
         wrapTables(document.querySelector("#usage"));
         // 规则贡献 → that person's rulesets. The hash change switches the view;
         // this only leaves the name behind for renderRulesets to filter by.
@@ -1870,7 +2081,26 @@ curl \${o}/api/jobs      -H "Authorization: Bearer rpat_…"</pre>
 
       async function renderUsers() {
         if (!isAdmin()) { document.querySelector("#users").innerHTML = '<p class="muted">仅管理员可见。</p>'; return; }
-        const users = await load("/api/users", []);
+        // The user list used to come through load() with an empty-array
+        // fallback, and load() hands its fallback back on ANY failure — so a
+        // 500, a 403 or a 2xx that is not JSON all painted a table with nothing
+        // but a header, and, when roles are IdP-managed, a note above it saying
+        // the roles come from authentik. On the one section that answers "who
+        // is on this deployment", those two read together as "the IdP synced
+        // nobody" — to the one reader who would then go digging through
+        // authentik groups for users that were never missing.
+        // null rather than [] on purpose: a 200 that really returned [] has to
+        // stay structurally distinguishable from a failure (same reasoning as
+        // renderTokens).
+        let users = null, err = null;
+        try { users = await api("/api/users"); }
+        catch (e) {
+          // api() has already cleared the token and raised the login gate: the
+          // section is behind an overlay, and a retry button under it would only
+          // earn another 401. Same precedent as renderTokens.
+          if (e && e.message === "unauthorized") return;
+          err = e;
+        }
         const roleOpts = (sel) => ["viewer", "member", "admin"]
           .map((r) => \`<option value="\${r}"\${r === sel ? " selected" : ""}>\${ROLE_LABEL[r]}</option>\`).join("");
         // When roles are IdP-managed, show them read-only; otherwise an editable select.
@@ -1879,14 +2109,31 @@ curl \${o}/api/jobs      -H "Authorization: Bearer rpat_…"</pre>
           : \`<td><select data-role-for="\${esc(u.id)}">\${roleOpts(u.role)}</select></td>\`;
         // Hide the synthetic placeholder email for accounts the IdP gave no email.
         const emailOf = (u) => (u.email && !u.email.endsWith("@users.noreply.local") ? u.email : "—");
-        const rows = users.map((u) =>
-          \`<tr><td class="clip" title="\${esc(u.name || "—")}">\${esc(u.name || "—")}</td><td class="clip muted" title="\${esc(emailOf(u))}">\${esc(emailOf(u))}</td>\${roleCell(u)}<td class="muted">\${esc(u.createdAt)}</td></tr>\`
-        ).join("");
+        // The bar replaces the TABLE and nothing else. The note below comes from
+        // /api/auth/me — a different request, one that succeeded — and its second
+        // sentence ("请在 authentik 中调整用户所属的组") is still something the
+        // reader can act on with the table missing, so it stays, and stays ABOVE
+        // the bar (r_81b26342 case 3).
+        let section;
+        if (err) {
+          section = jobsErrorBarHtml("users");
+        } else {
+          const rows = users.map((u) =>
+            \`<tr><td class="clip" title="\${esc(u.name || "—")}">\${esc(u.name || "—")}</td><td class="clip muted" title="\${esc(emailOf(u))}">\${esc(emailOf(u))}</td>\${roleCell(u)}<td class="muted">\${esc(u.createdAt)}</td></tr>\`
+          ).join("");
+          section = \`<table><thead><tr><th>名称</th><th>邮箱</th><th>角色</th><th>创建时间</th></tr></thead><tbody>\${rows}</tbody></table>\`;
+        }
         const note = rolesManagedExt
           ? '<p class="muted">角色由身份提供方(authentik)按用户组统一管理,此处只读。请在 authentik 中调整用户所属的组。</p>'
           : "";
-        document.querySelector("#users").innerHTML =
-          note + \`<table><thead><tr><th>名称</th><th>邮箱</th><th>角色</th><th>创建时间</th></tr></thead><tbody>\${rows}</tbody></table>\`;
+        document.querySelector("#users").innerHTML = note + section;
+        if (err) {
+          // textContent, never innerHTML: jobsErrorText's 4xx branch carries the
+          // server's own wording and is not html-escaped.
+          document.getElementById("users-error-text").textContent = jobsErrorText(err, "users");
+          // Re-run the whole render, and set no timer: #users is not polled.
+          document.getElementById("users-error-retry").onclick = () => { renderUsers(); };
+        }
         wrapTables(document.querySelector("#users"));
         document.querySelectorAll('#users [data-role-for]').forEach((sel) => {
           sel.onchange = async () => {
@@ -1900,10 +2147,50 @@ curl \${o}/api/jobs      -H "Authorization: Bearer rpat_…"</pre>
         });
       }
 
+      // #schedules is the same shape as #jobs: one section fed by exactly one
+      // request, repainted by the same 5s refresh(). So it gets the same bar
+      // and the same no-rebuild rule — see showJobsError above for why that
+      // rule is load-bearing rather than cosmetic (a rebuilt bar swaps the
+      // retry button out from under a finger every 5 seconds).
+      //
+      // It does NOT get a backoff, and that is scoped out on purpose rather
+      // than forgotten: the request rhythm stays byte-identical to what it is
+      // today. jobsBackoffMs(1) is 0 anyway, so even over in loadJobs one
+      // failure already means "try again on the next 5s tick".
+      function showSchedulesError(err) {
+        if (!document.getElementById("schedules-error")) {
+          document.querySelector("#schedules").innerHTML = jobsErrorBarHtml("schedules");
+          document.getElementById("schedules-error-retry").onclick = () => { loadSchedules(); };
+        }
+        document.getElementById("schedules-error-text").textContent = jobsErrorText(err, "schedules");
+      }
+
+      // Not load("/api/schedules", []): that swallowed every failure into the
+      // fallback, and renderSchedules turns [] into "暂无定时扫描。点上方 +
+      // 新建定时扫描" — telling a reader with ten live scans that they have
+      // none, every 5 seconds, and inviting them to make another.
+      async function loadSchedules() {
+        let schedules;
+        try {
+          schedules = await api("/api/schedules");
+        } catch (e) {
+          // api() already cleared the token and raised the login gate on a
+          // 401, so the section sits behind an overlay; a banner under it
+          // would only mislead. Same guard, same reason, as loadJobs and
+          // renderTokens.
+          if (e && e.message === "unauthorized") return;
+          console.error(e);                        // already redacted; see api()
+          showSchedulesError(e);
+          return;
+        }
+        renderSchedules(schedules);
+      }
+
       // The jobs list deliberately does not go through load(): when it fails the
       // user has to see that it failed, not demo rows standing in for real ones.
       // The backoff is scoped to this one call — the 5s setInterval below and
-      // the other loaders are untouched.
+      // the other loaders are untouched (loadSchedules just above deliberately
+      // has none this round: same request rhythm as before).
       let jobsSkipUntil = 0;
       let jobsFailStreak = 0;
       async function loadJobs() {
@@ -1933,7 +2220,7 @@ curl \${o}/api/jobs      -H "Authorization: Bearer rpat_…"</pre>
 
       async function refresh() {
         if (!me) return;
-        renderSchedules(await load("/api/schedules", []));
+        await loadSchedules();
         await loadJobs();
         // Keep an open task detail's progress/logs fresh while polling.
         const [v, sub] = (location.hash.slice(1) || "").split("/");
