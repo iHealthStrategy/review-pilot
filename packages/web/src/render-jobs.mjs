@@ -193,9 +193,18 @@ function scanBranchErrorHtml(error) {
  *   prefix    -> the DOM ids (#<prefix>-error / -error-text / -error-retry).
  *                Two bars on one page sharing ids means getElementById binds
  *                the retry button to whichever rendered first, i.e. to the
- *                other section (build.mjs:790-795, showJobsError's if block).
+ *                other section (showJobsError's
+ *                `if (!document.getElementById("jobs-error"))` block).
  *   subject   -> whose load failed. Free text at the call site is how the
  *                account page ends up saying "任务列表加载失败:服务暂时不可用".
+ *                It does NOT have to match the section's own heading, and for
+ *                `usage-skill` it deliberately does not: on the failure path
+ *                that h3 follows the caller's admin flag (用户评审效率 /
+ *                我的评审用量) while the subject stays the constant 评审用量.
+ *                The subject answers "whose LOAD failed", a name that does not
+ *                move with permissions; the heading answers "whose numbers are
+ *                you looking at". Turning this closed table into a dynamic one
+ *                to align the two would hand back the thing it guards.
  *   autoRetry -> a FACT about the caller, not a matter of taste. `loadJobs`
  *                runs on a 5s setInterval with a backoff, so "稍后自动重试" is
  *                true there. `renderTokens` is called from showView("account"),
@@ -213,11 +222,15 @@ function scanBranchErrorHtml(error) {
  *                `project-rules` is false for the reason `tokens` is.
  *                `renderUsers` is the same case again, and this one was
  *                counted rather than assumed: THREE call sites, all of them
- *                a person doing something — a view switch (build.mjs:764),
- *                this bar's own retry button (build.mjs:2060) and the
- *                re-render after a failed role change (build.mjs:2070).
- *                `refresh()` never touches it and there is no interval behind
- *                it, so `users` is false for the reason `tokens` is.
+ *                a person doing something — showView's `users` branch, this
+ *                bar's own retry button (the onclick written right under
+ *                renderUsers' innerHTML) and the re-render after a failed role
+ *                change. `refresh()` never touches it and there is no interval
+ *                behind it, so `users` is false for the reason `tokens` is.
+ *                (Those three used to carry build.mjs line numbers. They were
+ *                already wrong by the time anyone read them (fu_8b71c59b) and
+ *                every round that touches that file moves them again, so they
+ *                are named by statement instead.)
  *                `usage-tokens` is the same case once more, and it was
  *                counted too: THREE call sites of `renderUsage`, every one of
  *                them a person doing something — a view switch, a click on a
@@ -225,6 +238,17 @@ function scanBranchErrorHtml(error) {
  *                touch it (its body is loadSchedules / loadJobs / showJob and
  *                nothing else) and there is no interval behind #usage, so
  *                "稍后自动重试" would be a promise nothing keeps.
+ *                `usage-skill`, `usage-projects` and `usage-runs` share that
+ *                caller, so they share that ONE count rather than repeating
+ *                the argument three times: every call site of `renderUsage` is
+ *                a person doing something (a view switch, a range button,
+ *                these bars' own retries), `refresh()` does not touch it and
+ *                #usage has no interval. Four rows, one reason — not four.
+ *                The four retries all go through `bindUsageBar` in build.mjs,
+ *                where "a retry re-runs the whole renderUsage" is written
+ *                ONCE; that is why `renderUsage` still has exactly three call
+ *                sites and the case counting them did not have its threshold
+ *                diluted by four identical callbacks.
  *                (Written down rather than left implicit: a bare `false` here
  *                reads as taste, and the next round would have no way to tell
  *                whether anybody had checked.)
@@ -248,13 +272,15 @@ function scanBranchErrorHtml(error) {
  * The other three loads are all `/api/rulesets` and are bl_9e610ae3; they need
  * a section split of their own, and they do not reopen this decision.)
  *
- * #usage is the same shape and gets its first row now: `usage-tokens` covers
- * the two server-task token tables, both fed by /api/usage, and nothing else
- * — 我的评审用量, 项目问题汇总 and 运行明细 keep rendering from their own three
- * requests while this one is down. Those three are the next round; the names
- * are reserved here so nobody reopens the granularity question to pick them:
- * usage-skill (/api/usage/skill), usage-projects (/api/usage/skill/projects),
- * usage-runs (/api/usage/skill/runs).
+ * #usage is the same shape and is now complete: four loads, four rows, and
+ * the four sections cannot cover for each other. `usage-tokens` covers the two
+ * server-task token tables (/api/usage); `usage-skill` covers 我的评审用量 /
+ * 用户评审效率 (/api/usage/skill); `usage-projects` covers 项目问题汇总
+ * (/api/usage/skill/projects); `usage-runs` covers 运行明细
+ * (/api/usage/skill/runs). Any one of them down leaves the other three
+ * rendering their own data — ONE BAR PER DATA SOURCE, four times over, and
+ * that decision is not reopened here. (#rulesets' remaining three loads are
+ * still bl_9e610ae3 and still need a section split of their own.)
  */
 function errorBarKind(kind) {
   if (typeof kind !== "string" || !/^[a-z][a-z-]*$/.test(kind)) {
@@ -267,7 +293,15 @@ function errorBarKind(kind) {
     users: { subject: "用户列表", autoRetry: false },
     schedules: { subject: "定时扫描列表", autoRetry: true },
     "usage-tokens": { subject: "服务端任务 Token 消耗", autoRetry: false },
+    "usage-skill": { subject: "评审用量", autoRetry: false },
+    "usage-projects": { subject: "项目问题汇总", autoRetry: false },
+    "usage-runs": { subject: "运行明细", autoRetry: false },
   };
+  // Built fresh on every call, deliberately. Nine literal properties are not
+  // what this function costs, and hoisting it to module scope buys one shared
+  // object every caller can rewrite -- the opposite of what a CLOSED table is
+  // for. (A hoisted copy would have to be Object.freeze'd to stay closed, and
+  // that is work in exchange for nothing. Do not "optimise" this.)
   if (!Object.prototype.hasOwnProperty.call(table, kind)) {
     throw new Error("unknown error bar kind: " + kind);
   }

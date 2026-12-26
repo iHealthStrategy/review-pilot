@@ -269,14 +269,27 @@ test("negative control: rule one catches a name build.mjs calls directly", async
 });
 
 test("negative control: rule two catches a name only another inlined body calls", async () => {
-  // errorBarKind appears nowhere in build.mjs — jobsErrorBarHtml and
-  // jobsErrorText call it. Rule one cannot see it; this is the slip the
-  // second rule exists for.
+  // escHtml appears nowhere in build.mjs — the page has its own local `esc`,
+  // and escHtml is reached only from inside jobsTableHtml and the other
+  // registered bodies. Rule one cannot see it; this is the slip the second
+  // rule exists for.
+  //
+  // This control used to use errorBarKind, and moved in the round that gave
+  // #usage its remaining three error bars: bindUsageBar calls errorBarKind
+  // straight from build.mjs now, so rule ONE would mark it referenced and this
+  // case would have been quietly testing nothing. The subject of a rule-two
+  // control has to be a name build.mjs never writes down — assert that here
+  // rather than trusting it, because the premise is what decides whether this
+  // case has any discriminating power at all.
   const buildSrc = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
-  assert.equal(buildSrc.split("errorBarKind").length - 1, 0, "premise: build.mjs never names it");
+  assert.equal(buildSrc.split("escHtml").length - 1, 0, "premise: build.mjs never names it");
+  // Addressable because it is the FIRST entry: INLINE_RENDER_FNS and the
+  // `export {}` block below it hold the same names in the same order, so the
+  // opening line is what makes this one unique (the two anchors at the end of
+  // the array do the same job for the last two entries).
   assert.deepEqual(
-    await scanMutatedTree("scan_r2", "  errorBarKind,\n];", "];"),
-    ["errorBarKind"],
+    await scanMutatedTree("scan_r2", "INLINE_RENDER_FNS = [\n  escHtml,\n", "INLINE_RENDER_FNS = [\n"),
+    ["escHtml"],
   );
 });
 
@@ -291,6 +304,42 @@ test("no second, unredacted rendering path survives in dist", async () => {
     /job\.logs\s*\|\|\s*\[\]\)\.map\(esc\)/,
     "the log pane must go through jobLogsHtml",
   );
+});
+
+test("renderUsage reads all four of its endpoints through api(), none through load()", async () => {
+  // bl_0753eed5-b4e. Three of the four used to be `load(path, fallback)`, and
+  // load() hands the fallback back on ANY failure — so a 500 printed
+  // 期内暂无 skill 评审记录 / 暂无项目数据 / 暂无运行, three positive
+  // sentences about a request nobody was told had failed. (The fourth,
+  // /api/usage, was fixed the round before.)
+  //
+  // These are source assertions and they are weak by construction, exactly as
+  // the renderTokens ones below are: they catch a line being deleted, not a
+  // line wired somewhere that no longer runs. The judgement with teeth is in
+  // test/dom-usage.test.mjs, which drives this function in a browser and reads
+  // #usage back.
+  const src = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
+  const i = src.indexOf("async function renderUsage() {");
+  assert.ok(i >= 0, "renderUsage still exists");
+  const body = src.slice(i, src.indexOf("async function renderIntegrations(", i));
+  assert.ok(body.length > 0, "renderUsage's body was sliced");
+  assert.doesNotMatch(body, /load\("\/api\/usage/, "no swallowing fallback is left");
+  // Failure and "genuinely empty" must stay distinguishable in the TYPE, which
+  // is what null rather than {rows:[]} buys (r_99309f6f). A fallback object
+  // sneaking back in would read identically to a successful empty response.
+  assert.match(body, /let usageData = null, usageErr = null;/);
+  assert.match(body, /let skill = null, skillErr = null;/);
+  assert.match(body, /let byProject = null, projectsErr = null;/);
+  assert.match(body, /let runsRes = null, runsErr = null;/);
+  assert.equal(
+    body.split('await api("/api/usage').length - 1,
+    4,
+    "four endpoints, four api() calls",
+  );
+  // The two admin-only loads stay behind the admin check rather than behind a
+  // fallback value: "not an admin" and "it failed" are two different faces,
+  // and conflating them is what the {rows:[]} placeholder used to do.
+  assert.equal(body.split("if (admin) {").length - 1, 2, "projects and runs stay admin-gated");
 });
 
 test("renderTokens keeps the install card up when the token list fails", async () => {
@@ -549,21 +598,69 @@ test("every error-bar call site passes a literal kind", async () => {
   // No line numbers on purpose: the ones that used to be here were wrong by
   // the time anyone read them (fu_8b71c59b), and every round that adds a
   // section moves them again. Function names survive the shift.
+  //
+  // #usage contributes FOUR now, and their order inside it is the order the
+  // sections are DEFINED in, not the order they are concatenated in:
+  // skillSection, projectSection and runsSection each build their own bar in
+  // their own early return, and all three definitions sit above the
+  // tokenTables ternary.
   assert.deepEqual(
     [...src.matchAll(/jobsErrorBarHtml\(([^)]*)\)/g)].map((m) => m[1]),
-    ['"jobs"', '"tokens"', '"project-rules"', '"usage-tokens"', '"users"', '"schedules"'],
+    [
+      '"jobs"',
+      '"tokens"',
+      '"project-rules"',
+      '"usage-skill"',
+      '"usage-projects"',
+      '"usage-runs"',
+      '"usage-tokens"',
+      '"users"',
+      '"schedules"',
+    ],
   );
+  // Still SIX, and the fourth is no longer a literal kind: #usage's four bars
+  // write their wording through one helper, so this roster sees `err, kind`
+  // once instead of four literals. That is a real loss of cover here, and the
+  // next assertion in this file is what buys it back.
   assert.deepEqual(
     [...src.matchAll(/jobsErrorText\(([^)]*)\)/g)].map((m) => m[1]),
     [
       'err, "jobs"',
       'err, "tokens"',
       'projectRulesErr, "project-rules"',
-      'usageErr, "usage-tokens"',
+      'err, kind',
       'err, "users"',
       'err, "schedules"',
     ],
   );
+
+  // The cover the roster above gave up, taken back one level out: each of the
+  // four usage kinds is bound EXACTLY once, to ITS OWN err variable. A missing
+  // line, a duplicated line, or a kind wired to the neighbouring section's
+  // error object all turn this red — and a crossed variable is invisible to
+  // every other assertion in this file, because both sides still typecheck and
+  // still render a bar.
+  assert.deepEqual(
+    [...src.matchAll(/bindUsageBar\("([a-z-]+)", (\w+)\)/g)].map((m) => m[1] + " <- " + m[2]),
+    [
+      "usage-skill <- skillErr",
+      "usage-projects <- projectsErr",
+      "usage-runs <- runsErr",
+      "usage-tokens <- usageErr",
+    ],
+  );
+  // And the helper itself. It is the ONE write point for all four bars now, so
+  // the two properties that used to be visible four times over have to be
+  // pinned once, here: the wording goes in as text, and the ids come from the
+  // closed table rather than being spelled out at the call site.
+  const bb = src.slice(
+    src.indexOf("function bindUsageBar("),
+    src.indexOf("async function renderUsage()"),
+  );
+  assert.ok(bb.length > 0 && bb.length < 2000, "bindUsageBar sits just above renderUsage");
+  assert.equal(bb.split("jobsErrorText(err, kind)").length - 1, 1, "one wording write");
+  assert.match(bb, /errorBarKind\(kind\)\.prefix/, "ids are derived, not spelled out");
+  assert.doesNotMatch(bb, /innerHTML/, "textContent only: the 4xx branch is unescaped");
 });
 
 test("renderUsage has exactly three call sites, all of them a person", async () => {
@@ -576,10 +673,17 @@ test("renderUsage has exactly three call sites, all of them a person", async () 
   const all = [...src.matchAll(/renderUsage\(\)/g)].length;
   const defs = [...src.matchAll(/function renderUsage\(\)/g)].length;
   assert.equal(defs, 1, "exactly one definition");
-  // showView("usage"), the #usage-buckets range button, and the error bar's
-  // own retry. refresh() is loadSchedules / loadJobs / showJob and nothing
-  // else; a fourth site of ANY kind must be looked at by a person, so this
-  // counts them rather than naming the ones it will allow.
+  // showView("usage"), the #usage-buckets range button, and the ONE retry
+  // binding the four error bars share (bindUsageBar). refresh() is
+  // loadSchedules / loadJobs / showJob and nothing else; a fourth site of ANY
+  // kind must be looked at by a person, so this counts them rather than naming
+  // the ones it will allow.
+  //
+  // #usage went from one bar to four this round and this number did NOT move,
+  // which is the point of writing the retry target inside the helper instead
+  // of passing it in: four callbacks of `() => renderUsage()` would have taken
+  // this to 6 and the next new call site would have gone unread until the
+  // seventh. The threshold still fires on the very next one.
   assert.equal(all - defs, 3, "three call sites");
 });
 
@@ -590,12 +694,15 @@ test("the 401 literal api() throws and its readers compare stays byte-identical"
   const thrown = 'throw new Error("unauthorized")';
   const compared = 'e.message === "unauthorized"';
   assert.equal(src.split(thrown).length - 1, 1, `exactly one ${thrown}`);
-  // Six readers now: loadJobs, renderTokens, renderRulesets, renderUsage,
-  // renderUsers and loadSchedules. All six return before painting a bar, for
-  // the same reason — the login overlay is already covering the view, so an
-  // HTTP banner under it would only be misleading, and its retry button could
-  // earn nothing but another 401.
-  assert.equal(src.split(compared).length - 1, 6, `exactly six ${compared}`);
+  // Nine readers now: loadJobs, renderTokens, renderRulesets, renderUsers,
+  // loadSchedules, and FOUR inside renderUsage — one per endpoint it reads
+  // (/api/usage and the three /api/usage/skill* loads). All nine return before
+  // painting a bar, for the same reason — the login overlay is already
+  // covering the view, so an HTTP banner under it would only be misleading,
+  // and its retry button could earn nothing but another 401. In renderUsage
+  // the return also stops the requests that come AFTER the one that 401'd:
+  // three more empty states under a login gate would be three more lies.
+  assert.equal(src.split(compared).length - 1, 9, `exactly nine ${compared}`);
   // And api()'s new message channel must not have swallowed the 401 path: the
   // throw has to come before the !ok branch that calls httpErrorMessage.
   assert.ok(

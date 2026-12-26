@@ -383,6 +383,52 @@ test("jobsErrorText: #users names its own subject and promises no auto-retry", (
   }
 });
 
+test("jobsErrorText: all four #usage kinds name their own subject, none promises auto-retry", () => {
+  // One case for four kinds, because they share ONE reason rather than four:
+  // every bar on #usage is fed by renderUsage, whose three call sites are all
+  // a person doing something (a view switch, a range button, these bars' own
+  // retries). refresh() does not touch it and #usage has no interval behind
+  // it, so "稍后自动重试" would be a promise nothing keeps on any of them.
+  //
+  // This is the cheap half of the guard: it pins autoRetry:false for all four
+  // in the unit suite, at zero browser cost. The expensive half — that the
+  // right bar lands under the right heading — is in test/dom-usage.test.mjs.
+  const SUBJECTS = {
+    "usage-tokens": "服务端任务 Token 消耗加载失败:",
+    "usage-skill": "评审用量加载失败:",
+    "usage-projects": "项目问题汇总加载失败:",
+    "usage-runs": "运行明细加载失败:",
+  };
+  const seen = [];
+  for (const kind of Object.keys(SUBJECTS)) {
+    const SUBJ = SUBJECTS[kind];
+    const fivexx = jobsErrorText(new Error("HTTP 500: x"), kind);
+    const offline = jobsErrorText(new Error("Failed to fetch"), kind);
+    for (const t of [fivexx, offline]) {
+      assert.ok(t.startsWith(SUBJ), `${kind}: ${t}`);
+      assert.doesNotMatch(t, /自动重试/, `${kind}: no auto-retry is promised here`);
+      assert.match(t, /点「重试」重新加载$/, `${kind}: it points at the button instead`);
+    }
+    assert.notEqual(fivexx, offline, `${kind}: the two causes still read differently`);
+    // 4xx keeps the server's own wording, with no tail on either kind.
+    const four = jobsErrorText(new Error("HTTP 403: forbidden for /api/usage"), kind);
+    assert.equal(four, SUBJ + "HTTP 403: forbidden for /api/usage");
+    // Nothing in any branch may make a positive claim about this section's
+    // data — those sentences ("暂无项目数据" and its two siblings) are the
+    // exact thing the round that added these rows took off the failure path.
+    for (const t of [fivexx, offline, four]) {
+      for (const lie of ["合计 0 tokens", "暂无项目数据", "暂无运行", "暂无 skill 评审记录"]) {
+        assert.ok(t.indexOf(lie) < 0, `${kind}: ${t} must not claim ${lie}`);
+      }
+    }
+    seen.push(SUBJ);
+  }
+  // And the four subjects really are four, not one constant reused: a copied
+  // table row that kept its neighbour's subject would otherwise pass every
+  // assertion above.
+  assert.equal(new Set(seen).size, 4, "four distinct subjects");
+});
+
 // V12: the guard. A kind that is not in the table must throw, not fall back —
 // a fallback is how a mistyped call site silently emits another section's ids.
 test("errorBarKind: anything outside the closed table throws, and emits no HTML", () => {
@@ -418,12 +464,23 @@ test("errorBarKind: anything outside the closed table throws, and emits no HTML"
       assert.doesNotMatch(String(e.message), /<div id=/, `${String(k)} leaked a built bar`);
     }
   }
-  // ...while the five real sections are accepted. (This list used to stop at
+  // ...while the nine real sections are accepted. (This list used to stop at
   // two: #schedules had been added to the table without being added here.)
   // Adding a row to errorBarKind's table without adding it here leaves this
   // case green while covering nothing — which is the exact mistake the note
-  // above records, so #users was put in the same round the row was.
-  for (const k of ["jobs", "tokens", "project-rules", "users", "schedules"]) {
+  // above records, so #users was put in the same round the row was, and the
+  // four #usage kinds in theirs.
+  for (const k of [
+    "jobs",
+    "tokens",
+    "project-rules",
+    "users",
+    "schedules",
+    "usage-tokens",
+    "usage-skill",
+    "usage-projects",
+    "usage-runs",
+  ]) {
     assert.equal(errorBarKind(k).prefix, k);
     assert.ok(errorBarKind(k).subject.length > 0);
   }

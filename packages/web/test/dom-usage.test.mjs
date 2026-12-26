@@ -23,8 +23,8 @@ import test, { after } from "node:test";
 import { strict as assert } from "node:assert";
 import { readFile } from "node:fs/promises";
 
-import { buildTree, domGate, makeTree, mutate, runProbe } from "./dom-harness.mjs";
-import { USAGE_PROBE } from "./dom-probes.mjs";
+import { buildTree, domGate, makeTree, mutate, rawResponse, runProbe } from "./dom-harness.mjs";
+import { USAGE_401_PROBE, USAGE_PROBE, USAGE_SECTIONS_PROBE } from "./dom-probes.mjs";
 import {
   C4XX,
   CANARY_MAIL,
@@ -92,6 +92,99 @@ async function runScenario(chrome, tag, mutation, extraRoutes) {
 
 let usageRun = null;
 const getRun = (chrome) => (usageRun ??= runScenario(chrome, "usage", null));
+
+// ---------------------------------------------------------------------------
+// bl_0753eed5-b4e: the OTHER three loads. Same stub, same stage channel, two
+// more probes — USAGE_PROBE's snapshot is hard-wired to #usage-tokens-* and
+// cannot answer "which of four bars, under which heading".
+
+async function runSections(chrome, tag, mutation, extraRoutes, routeOpts) {
+  const tree = await makeTree(tag);
+  trees.push(tree);
+  if (mutation) await mutate(mutation.file(tree), mutation.needle, mutation.replacement);
+  const html = await readFile(await buildTree(tree), "utf8");
+  const seen = [];
+  const r = await runProbe({
+    chrome,
+    html,
+    probe: USAGE_SECTIONS_PROBE,
+    cfg: USAGE_CFG,
+    // extraRoutes may only add routes the fixture does not own. Replacing one
+    // of the four usage routes would drop it from `seen` and out of SUB_FAIL's
+    // reach; usageRoutes takes options for that instead.
+    routes: { ...usageRoutes(seen, routeOpts), ...(extraRoutes || {}) },
+    hash: "#rp_session=TOKA",
+    // Five stages plus three retry re-renders behind one boot. Measured: the
+    // run still finishes at 16000, and the headroom is for the controls, where
+    // a deleted binding spends two bounded 2s waits timing out instead.
+    budget: 24000,
+  });
+  return { ...r, seen };
+}
+
+let sectionsRun = null;
+const getSections = (chrome) => (sectionsRun ??= runSections(chrome, "usage_sections", null));
+
+/**
+ * The non-admin run. /api/auth/me is OVERRIDDEN rather than the page's own
+ * isAdmin() being reached around: `me` is set once, at boot, and the probe is
+ * not allowed to assign it (r_7b2f33ca). /api/usage/skill is overridden too,
+ * so the success shape matches what the server would really answer a non-admin
+ * — the failure judgement does not depend on it, but leaving an admin-shaped
+ * scope in a non-admin run would mislead the next reader.
+ */
+let nonAdminRun = null;
+const getNonAdmin = (chrome) =>
+  (nonAdminRun ??= runSections(
+    chrome,
+    "usage_nonadmin",
+    null,
+    {
+      "/api/auth/me": () => ({
+        user: { id: "u_probe", handle: "probe-member", name: "Probe Member", role: "member" },
+        rolesManagedExternally: false,
+      }),
+    },
+    { skillScope: "self" },
+  ));
+
+async function run401(chrome, tag, failStage) {
+  const tree = await makeTree(tag);
+  trees.push(tree);
+  const html = await readFile(await buildTree(tree), "utf8");
+  const seen = [];
+  const r = await runProbe({
+    chrome,
+    html,
+    probe: USAGE_401_PROBE,
+    cfg: { ...USAGE_CFG, failStage },
+    routes: usageRoutes(seen),
+    hash: "#rp_session=TOKA",
+    // Two renders behind one boot. Measured: it still finishes at 6000.
+    budget: 10000,
+  });
+  return { ...r, seen };
+}
+
+/** done + no stub holes + this key did not throw, for the two new probes. */
+function keyOf(r, key) {
+  assert.equal(r.done, true, `probe did not finish (title=${r.title}, error=${r.error})`);
+  assert.deepEqual(r.unmatched, [], "the page asked for a route the stub server does not serve");
+  assert.equal(r.result.booted, true, "the page never finished booting");
+  const s = r.result[key];
+  assert.ok(s, `${key} did not report at all`);
+  assert.equal(s.error, undefined, `${key} threw in the browser: ${s.error}`);
+  assert.equal(s.found, true, `${key} did not report`);
+  assert.equal(s.renderThrew, undefined, `${key}: renderUsage threw: ${s.renderThrew}`);
+  return s;
+}
+
+// The wording each of the three new bars must carry, whole. Same rule as the
+// constants at the top of this file: asserted entire, not by `includes`, so a
+// tail appended to one of them is caught.
+const BAR_SKILL_5XX = "评审用量加载失败:服务暂时不可用,点「重试」重新加载";
+const BAR_PROJ_5XX = "项目问题汇总加载失败:服务暂时不可用,点「重试」重新加载";
+const BAR_RUNS_5XX = "运行明细加载失败:服务暂时不可用,点「重试」重新加载";
 
 /** Paths the page asked for while a given stage was selected. */
 const pathsAt = (r, stage) =>
@@ -379,6 +472,328 @@ test("nothing in the healthy run rejects without a handler", async (t) => {
   assert.deepEqual(r.result.rejections, []);
 });
 
+
+// ===========================================================================
+// bl_0753eed5-b4e — the three remaining loads. Up to this round /api/usage was
+// the only one of the four read through api(); the other three were
+// `load(path, fallback)`, and load() hands its fallback back on ANY failure.
+// So a 500 on /api/usage/skill printed 期内暂无 skill 评审记录, a 500 on
+// /api/usage/skill/projects printed <period>内暂无项目数据, and a 500 on
+// /api/usage/skill/runs printed <period>内暂无运行 — three positive sentences
+// about requests nobody was told had failed, on the page a cost review
+// screenshots. One bar per DATA SOURCE (r_81b26342), so each gets its own.
+// ===========================================================================
+
+test("premise: with everything healthy the four sections render and no bar is painted", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await getSections(gate.chrome);
+  const s = keyOf(r, "s1");
+
+  // Every "exactly one bar" and "exactly four bars" reading below is relative
+  // to this: a run that started with bars already up could not tell a bar it
+  // painted from one it inherited.
+  assert.equal(s.totalBars, 0, "a healthy render paints nothing");
+  assert.equal(s.skillLive, true);
+  assert.equal(s.projLive, true);
+  assert.equal(s.runsLive, true);
+  assert.equal(s.schedTable, true);
+  assert.equal(s.taskTable, true);
+  assert.equal(s.zeroTokens, 0);
+  assert.deepEqual([...pathsAt(r, 1)].sort(), [...FOUR].sort(), "all four endpoints asked");
+  // The admin heading, from the server's own scope. The failure-path heading
+  // asserted further down has to agree with this one.
+  assert.equal(s.titleAll, true, "an admin sees 用户评审效率 on the success path");
+  assert.equal(s.titleSelf, false);
+});
+
+// --- A1: one section down at a time. ----------------------------------------
+// The shape of the whole round: a bar covers the section its own failed
+// request feeds, and nothing else on the page moves.
+
+for (const c of [
+  {
+    stage: 11, kind: "usage-skill", label: "/api/usage/skill",
+    text: BAR_SKILL_5XX, under: "评审", live: "skillLive", empty: "skillEmpty",
+    othersLive: ["projLive", "runsLive", "schedTable", "taskTable"],
+  },
+  {
+    stage: 12, kind: "usage-projects", label: "/api/usage/skill/projects",
+    text: BAR_PROJ_5XX, under: "项目问题汇总", live: "projLive", empty: "projEmpty",
+    othersLive: ["skillLive", "runsLive", "schedTable", "taskTable"],
+  },
+  {
+    stage: 13, kind: "usage-runs", label: "/api/usage/skill/runs",
+    text: BAR_RUNS_5XX, under: "运行明细", live: "runsLive", empty: "runsEmpty",
+    othersLive: ["skillLive", "projLive", "schedTable", "taskTable"],
+  },
+]) {
+  test(`a 500 on ${c.label} paints its own bar and leaves the other three alone`, async (t) => {
+    const gate = domGate(t);
+    if (!gate) return;
+    const r = await getSections(gate.chrome);
+    const s = keyOf(r, "s" + c.stage);
+
+    const bar = s.bars[c.kind];
+    assert.equal(bar.n, 1, `exactly one ${c.kind} bar`);
+    assert.equal(bar.text, c.text, "the wording, whole");
+    assert.equal(bar.retry, true, "and it offers a retry");
+    // WHICH heading it landed under. A bar built into the wrong section still
+    // has the right id and the right wording; this is the only reading that
+    // can tell them apart.
+    assert.ok(
+      String(bar.under).indexOf(c.under) >= 0,
+      `the bar sits under ${c.under}, got ${bar.under}`,
+    );
+
+    // The lie that used to be printed here instead.
+    assert.equal(s[c.empty], false, "the fallback's positive sentence is gone");
+    assert.equal(s[c.live], false, "and no stale data is passed off as current");
+
+    // Exactly one bar on the page — the other three sections did not acquire
+    // one, which is the other half of "one bar per data source".
+    assert.equal(s.totalBars, 1, "nothing else painted a bar");
+    for (const k of Object.keys(s.bars)) {
+      if (k !== c.kind) assert.equal(s.bars[k].n, 0, `${k} has no bar`);
+    }
+    for (const f of c.othersLive) assert.equal(s[f], true, `${f} still renders its own data`);
+    assert.equal(s.zeroTokens, 0, "and the token tables still carry real totals");
+
+    // All four requests really were issued on this stage, so "the others are
+    // unaffected" is about four live responses, not about three skipped ones.
+    assert.deepEqual([...pathsAt(r, c.stage)].sort(), [...FOUR].sort());
+  });
+}
+
+test("all four down at once: four bars, four different wordings, ids not crossed", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const s = keyOf(await getSections(gate.chrome), "s14");
+
+  assert.equal(s.totalBars, 4, "four bars and not one more");
+  const texts = [];
+  for (const k of ["usage-skill", "usage-projects", "usage-runs", "usage-tokens"]) {
+    // n > 1 would mean two elements answer to the same id, which is how
+    // getElementById binds one section's retry button to another's bar.
+    assert.equal(s.bars[k].n, 1, `${k}: exactly one element with this id`);
+    assert.equal(s.bars[k].retry, true, `${k}: has its retry`);
+    assert.ok(s.bars[k].text && s.bars[k].text.length > 0, `${k}: has wording`);
+    texts.push(s.bars[k].text);
+  }
+  assert.equal(new Set(texts).size, 4, "four distinct wordings, so no bar wrote into another");
+  assert.equal(s.bars["usage-skill"].text, BAR_SKILL_5XX);
+  assert.equal(s.bars["usage-projects"].text, BAR_PROJ_5XX);
+  assert.equal(s.bars["usage-runs"].text, BAR_RUNS_5XX);
+  assert.equal(s.bars["usage-tokens"].text, BAR_5XX);
+
+  // Each under its own heading.
+  assert.ok(String(s.bars["usage-projects"].under).indexOf("项目问题汇总") >= 0);
+  assert.ok(String(s.bars["usage-runs"].under).indexOf("运行明细") >= 0);
+  assert.ok(String(s.bars["usage-tokens"].under).indexOf("服务端任务 Token 消耗") >= 0);
+
+  // Not one positive claim survives anywhere on the page.
+  assert.equal(s.zeroTokens, 0, "no table claims a total of zero");
+  assert.equal(s.skillEmpty, false);
+  assert.equal(s.projEmpty, false);
+  assert.equal(s.runsEmpty, false);
+  for (const k of Object.keys(s.bars)) {
+    for (const lie of LIES) {
+      assert.ok(String(s.bars[k].text).indexOf(lie) < 0, `${k} claims ${lie}`);
+    }
+  }
+});
+
+test("an admin whose skill load failed still sees 用户评审效率, not 我的评审用量", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const s = keyOf(await getSections(gate.chrome), "s11");
+
+  // The old fallback was `{ rows: [], scope: "self" }`, so the heading on the
+  // failure path came from a made-up value: an admin whose request failed was
+  // told the numbers below were their own. Now the heading comes from the
+  // local admin flag, read before any await — and the server sets scope from
+  // exactly that same fact (rest-api.ts's /api/usage/skill handler).
+  assert.equal(s.titleAll, true);
+  assert.equal(s.titleSelf, false, "the fallback's scope no longer decides whose page this is");
+});
+
+test("non-admin: the two admin-only sections are absent, and nothing says they failed", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await getNonAdmin(gate.chrome);
+  const s = keyOf(r, "s1");
+
+  // The negative control for the whole round: "not an admin" and "it failed"
+  // have to stay two different faces. The old code used the same {rows:[]}
+  // value for both.
+  assert.deepEqual(
+    [...pathsAt(r, 1)].sort(),
+    ["/api/usage", "/api/usage/skill"],
+    "the two admin-only endpoints are never even asked",
+  );
+  assert.equal(s.totalBars, 0, "and nothing painted a failure");
+  assert.equal(s.projHead, false, "项目问题汇总 is absent entirely, heading included");
+  assert.equal(s.runsHead, false, "运行明细 too");
+  assert.equal(s.skillLive, true, "while the section a non-admin may see renders");
+  assert.equal(s.schedTable, true);
+});
+
+test("non-admin: a failed skill load says 我的评审用量, and still no admin requests", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await getNonAdmin(gate.chrome);
+  const s = keyOf(r, "s11");
+
+  assert.equal(s.bars["usage-skill"].n, 1, "the one section they can see says it failed");
+  assert.equal(s.bars["usage-skill"].text, BAR_SKILL_5XX);
+  assert.equal(s.titleSelf, true, "and it is still their own page");
+  assert.equal(s.titleAll, false);
+  assert.equal(s.skillEmpty, false, "no 期内暂无 skill 评审记录 on a failure");
+  // Still no bars for the sections that were never requested.
+  assert.equal(s.bars["usage-projects"].n, 0);
+  assert.equal(s.bars["usage-runs"].n, 0);
+  assert.deepEqual([...pathsAt(r, 11)].sort(), ["/api/usage", "/api/usage/skill"]);
+});
+
+// --- A5b/c/d: a 401 on each sub endpoint. -----------------------------------
+
+for (const c of [
+  { stage: 17, tag: "ug401_skill", label: "/api/usage/skill", after: ["/api/usage", "/api/usage/skill"] },
+  {
+    stage: 18, tag: "ug401_proj", label: "/api/usage/skill/projects",
+    after: ["/api/usage", "/api/usage/skill", "/api/usage/skill/projects"],
+  },
+  { stage: 19, tag: "ug401_runs", label: "/api/usage/skill/runs", after: FOUR },
+]) {
+  test(`a 401 on ${c.label} stops the chain there and paints no banner`, async (t) => {
+    const gate = domGate(t);
+    if (!gate) return;
+    // Its own run: api() clears the token and nulls `me` on a 401, so isAdmin()
+    // answers false from then on and no later stage in the same run could
+    // issue the admin requests at all. Putting the session back from the probe
+    // is not allowed (r_7b2f33ca), so this is three runs rather than three
+    // stages.
+    const r = await run401(gate.chrome, c.tag, c.stage);
+
+    const healthy = keyOf(r, "healthy");
+    assert.equal(healthy.totalBars, 0, "premise: the section was healthy going in");
+    assert.equal(healthy.skillLive, true);
+
+    const s = keyOf(r, "failed");
+    // The login overlay is already covering the view; an HTTP banner under it
+    // would only mislead, and its retry could earn nothing but another 401.
+    assert.equal(s.totalBars, 0, "no bar under the login gate");
+    // Everything after the 401 is skipped — painting three more empty states
+    // behind a login overlay would be three more sentences that are not true.
+    assert.deepEqual(pathsAt(r, c.stage), c.after, "the requests after the 401 never went out");
+    // And #usage is simply left as it was.
+    assert.equal(s.skillLive, true, "the previous stage's content is left alone");
+    assert.equal(s.skillEmpty, false);
+    assert.equal(s.projEmpty, false);
+    assert.equal(s.runsEmpty, false);
+    assert.deepEqual(r.result.rejections, []);
+  });
+}
+
+// --- A6: the retries. -------------------------------------------------------
+
+test("each bar's retry re-asks its own endpoint, and a healthy one clears the page", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await getSections(gate.chrome);
+  assert.equal(r.done, true, `probe did not finish (title=${r.title}, error=${r.error})`);
+  const before = keyOf(r, "s15");
+  assert.equal(before.totalBars, 4, "premise: all four started from the failure state");
+
+  for (const [key, kind] of [
+    ["retrySkill", "usage-skill"],
+    ["retryProjects", "usage-projects"],
+    ["retryRuns", "usage-runs"],
+  ]) {
+    const o = r.result[key];
+    assert.ok(o, `${key} did not report`);
+    assert.equal(o.hadButton, true, `${kind}: premise: there was a button to press`);
+    assert.equal(o.timedOut, undefined, `${kind}: the retry never reached its endpoint`);
+    assert.ok(o.delta >= 1, `${kind}: the click really went back to the server`);
+  }
+
+  // The last click happens with the stub healthy again, so it has to clear the
+  // whole section — all four bars, because one retry re-runs the whole render.
+  const after = r.result.retryRuns.after;
+  assert.ok(after, "the post-retry snapshot was taken");
+  assert.equal(after.totalBars, 0, "the bars are gone");
+  assert.equal(after.skillLive, true, "and all four sections have their data back");
+  assert.equal(after.projLive, true);
+  assert.equal(after.runsLive, true);
+  assert.equal(after.schedTable, true);
+  assert.equal(after.zeroTokens, 0);
+  // Nothing polls #usage, so the clicks are the only thing that can have
+  // turned one state into the other.
+  assert.deepEqual(r.result.rejections, []);
+});
+
+
+/**
+ * L1 — a STATUS-LOCKING case, with no discriminating power for this round.
+ *
+ * `init()` catches ANY failure of /api/auth/me with `catch { me = null; }` and
+ * does not clear the token, and the hashchange listener is registered
+ * unconditionally — `showAuth()` only puts a class on the gate, it does not
+ * stop showView. So "a valid token + /api/auth/me failing with something that
+ * is not a 401 + a navigation to #usage" is a reachable state, and in it
+ * `isAdmin()` answers false because `me` is null. An administrator then reads
+ * 我的评审用量 over a failed skill load.
+ *
+ * READ THIS BEFORE CITING THE CASE — its two halves have different strengths,
+ * measured by running this exact probe against the a803731 build:
+ *
+ *   the heading half (titleSelf / titleAll) is IDENTICAL on the baseline:
+ *   titleSelf=true, titleAll=false there too, because the old fallback's
+ *   `scope: "self"` produced the same heading in this same state. It has NO
+ *   discriminating power for this round and must not be cited as evidence that
+ *   the heading plan works — that is what "an admin whose skill load failed
+ *   still sees 用户评审效率" plus its control do. What it pins is that the
+ *   round did not quietly move the state in either direction, and it is where
+ *   the pool item about fixing it starts.
+ *
+ *   the bar half (bars / skillEmpty) DOES discriminate: the baseline answers
+ *   0 bars and skillEmpty=true here, because load() swallowed the 500. So a
+ *   failure is now reported even on a page with no session loaded.
+ *
+ * The heading is deliberately recorded rather than endorsed: it is wrong, it
+ * is just not this round's to fix.
+ */
+let meDownRun = null;
+const getMeDown = (chrome) =>
+  (meDownRun ??= runSections(chrome, "usage_medown", null, {
+    "/api/auth/me": () => rawResponse(500, "application/json", JSON.stringify({ error: "down" })),
+  }));
+
+test("status quo: with me unloaded, an admin's failed skill load is headed 我的评审用量", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await getMeDown(gate.chrome);
+  assert.equal(r.done, true, `probe did not finish (title=${r.title}, error=${r.error})`);
+  assert.deepEqual(r.unmatched, []);
+  // The condition under test, stated rather than assumed: `me` never loaded.
+  // Every other run in this file asserts the opposite.
+  assert.equal(r.result.booted, false, "premise: /api/auth/me really did fail");
+
+  const s = r.result.s11;
+  assert.equal(s.error, undefined, `s11 threw: ${s.error}`);
+  assert.equal(s.renderThrew, undefined, "a missing session does not break the render");
+  // The part that IS this round's: the failure is still reported, as a bar,
+  // instead of the old 期内暂无 skill 评审记录.
+  assert.equal(s.bars["usage-skill"].n, 1, "the failure is still reported");
+  assert.equal(s.skillEmpty, false, "and not as an empty state");
+  // The part that is NOT: the heading. Recorded, not endorsed.
+  assert.equal(s.titleSelf, true, "status quo: isAdmin() is false while me is null");
+  assert.equal(s.titleAll, false);
+  // And the two admin-only sections are absent for the same reason (L2).
+  assert.equal(s.projHead, false);
+  assert.equal(s.runsHead, false);
+});
+
 // ---------------------------------------------------------------------------
 // Negative controls. One mutation each, so a red one names exactly which
 // property went missing. They are run per r_d21ad237: each was measured red,
@@ -437,11 +852,16 @@ test("negative control: a failure that renders the tables anyway brings 合计 0
   assert.equal(s.zeroTokens, 2, "both tables claim a total of zero again — exactly the lie");
   assert.equal(s.noUsageData, true);
   assert.equal(s.bar, false);
-  // A consequence worth naming: with no bar built, the wording write below the
-  // innerHTML has nothing to write into and renderUsage dies there. That is
-  // the mutated page's behaviour, not a hole in the probe — the snapshot above
-  // was taken after the paint and is what the case judges.
-  assert.ok(s.renderThrew, "the render died after painting the lie");
+  // A consequence worth naming, and it CHANGED this round. With no bar built
+  // there is nothing for the wording write to write into. That write used to
+  // be a bare getElementById(...).textContent and renderUsage died on it; it
+  // now goes through bindUsageBar, which checks the element before writing —
+  // so the render runs to the end and wrapTables and the 规则贡献 bindings
+  // after it still happen. The lie above is still the lie; what this line
+  // records is that one missing bar no longer takes half of #usage down with
+  // it. (That guard has no other witness: on the production path every err
+  // that reaches bindUsageBar has had its bar rendered.)
+  assert.equal(s.renderThrew, undefined, "a missing bar no longer kills the rest of the render");
 });
 
 /**
@@ -480,11 +900,16 @@ test("negative control: a bar that floats above its own heading is caught", asyn
  */
 const M3b = {
   file: (tree) => tree.buildMjs,
-  needle: "          + runsSection();\n        if (usageErr) {\n",
+  // Anchored on the end of the assembly expression and the first of the four
+  // binding calls. The old anchor was `+ runsSection();` followed by
+  // `if (usageErr) {`, and that block is gone: the four bars share one
+  // binding helper now (r_ad8f9627 — move the test's anchor, not the shape of
+  // the code it is judging).
+  needle: '          + runsSection();\n        // 四条 bar 的文案与重试',
   replacement:
     "          + runsSection();\n" +
     '        if (usageErr) document.querySelector("#usage").innerHTML = tokenTables;\n' +
-    "        if (usageErr) {\n",
+    '        // 四条 bar 的文案与重试',
 };
 
 test("negative control: a bar that replaces the whole container is caught", async (t) => {
@@ -511,8 +936,11 @@ test("negative control: a bar that replaces the whole container is caught", asyn
  */
 const M4 = {
   file: (tree) => tree.buildMjs,
-  needle: '          document.getElementById("usage-tokens-error-text").textContent =\n',
-  replacement: '          document.getElementById("usage-tokens-error-text").innerHTML =\n',
+  // The write moved into bindUsageBar this round, so the anchor moved with it.
+  // It also got STRONGER by moving: one mutated line now covers all four
+  // #usage bars at once, which is the same reason the helper exists.
+  needle: "        if (txt) txt.textContent = jobsErrorText(err, kind);\n",
+  replacement: "        if (txt) txt.innerHTML = jobsErrorText(err, kind);\n",
 };
 
 test("negative control: writing the bar's wording as innerHTML executes the 403 body", async (t) => {
@@ -604,4 +1032,181 @@ test("negative control: reading rows off a null response takes the whole render 
   assert.equal(s.bar, false, "so no bar is ever painted");
   // Stale content from the stage before, with no sign anything failed.
   assert.equal(s.zeroTokens, 2);
+});
+
+// ---------------------------------------------------------------------------
+// Negative controls for the three new bars. Resident, one mutation each, and
+// each one measured red before being written down (r_d21ad237).
+
+/**
+ * N1: the skill catch goes back to the old swallowing fallback.
+ *
+ * This is literally the line the round removes, put back: `load()` handed
+ * `{ rows: [], scope: "self" }` back on any failure, so a 500 printed
+ * 期内暂无 skill 评审记录 AND told an admin the numbers were their own.
+ *
+ * Not "delete the early return in skillSection" — on the failure path `skill`
+ * is null now, so deleting the guard throws instead of rendering the empty
+ * state, which demonstrates a different bug than the one this round is about.
+ */
+const N1 = {
+  file: (tree) => tree.buildMjs,
+  needle: "          skillErr = e;\n",
+  replacement: '          skill = { rows: [], scope: "self" };\n',
+};
+
+test("negative control: the old skill fallback brings back 期内暂无 skill 评审记录", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await runSections(gate.chrome, "ug_n1", N1);
+
+  assert.equal(r.done, true, `the control's own run must finish too (title=${r.title}, error=${r.error})`);
+  const s = r.result.s11;
+  assert.equal(s.error, undefined, `s11 threw: ${s.error}`);
+  assert.equal(s.skillEmpty, true, "the positive sentence is back on a failed request");
+  assert.equal(s.bars["usage-skill"].n, 0, "and nothing says the request failed");
+  // The second half of the same fallback: scope "self" decided the heading, so
+  // an admin was told the empty numbers below were their own.
+  assert.equal(s.titleSelf, true, "the fallback's scope decides whose page this is again");
+  assert.equal(s.titleAll, false);
+});
+
+/**
+ * N2: the runs bar is built inside projectSection instead of runsSection.
+ *
+ * Which container a bar lands in is a runtime fact no source assertion can
+ * reach: the ids are right, the wording is right, and `jobsErrorBarHtml` is
+ * still called once per kind — the roster in build.test.mjs stays green. Only
+ * a render can say the bar is sitting under the wrong heading.
+ */
+const N2 = {
+  file: (tree) => tree.buildMjs,
+  needle: 'if (projectsErr) return \\`<h3>项目问题汇总</h3>\\` + jobsErrorBarHtml("usage-projects");',
+  replacement: 'if (projectsErr) return \\`<h3>项目问题汇总</h3>\\` + jobsErrorBarHtml("usage-runs");',
+};
+
+test("negative control: a bar built into the neighbouring section is caught", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await runSections(gate.chrome, "ug_n2", N2);
+
+  assert.equal(r.done, true, `the control's own run must finish too (title=${r.title}, error=${r.error})`);
+  // Projects alone down: its section now flies the runs bar.
+  const s12 = r.result.s12;
+  assert.equal(s12.error, undefined, `s12 threw: ${s12.error}`);
+  assert.equal(s12.bars["usage-projects"].n, 0, "the section that failed has no bar of its own");
+  assert.equal(s12.bars["usage-runs"].n, 1, "and the runs bar turned up where it does not belong");
+  assert.ok(
+    String(s12.bars["usage-runs"].under).indexOf("项目问题汇总") >= 0,
+    "under the wrong heading",
+  );
+  // All four down: now TWO elements answer to #usage-runs-error, which is how
+  // one section's retry button ends up wired to another section's bar.
+  const s14 = r.result.s14;
+  assert.equal(s14.error, undefined, `s14 threw: ${s14.error}`);
+  assert.equal(s14.bars["usage-runs"].n, 2, "two elements share one id");
+  assert.equal(s14.bars["usage-projects"].n, 0);
+});
+
+/**
+ * N3: the 401 guard is removed from the projects catch.
+ *
+ * Each of the three catches needs its own control: a guard present in two of
+ * them and missing in the third is a state no other case can see.
+ */
+const N3 = {
+  file: (tree) => tree.buildMjs,
+  needle:
+    '            if (e && e.message === "unauthorized") return;\n' +
+    "            projectsErr = e;\n",
+  replacement: "            projectsErr = e;\n",
+};
+
+test("negative control: without the projects 401 guard the chain runs on under the login gate", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const tree = await makeTree("ug_n3");
+  trees.push(tree);
+  await mutate(tree.buildMjs, N3.needle, N3.replacement);
+  const html = await readFile(await buildTree(tree), "utf8");
+  const seen = [];
+  const r = await runProbe({
+    chrome: gate.chrome,
+    html,
+    probe: USAGE_401_PROBE,
+    cfg: { ...USAGE_CFG, failStage: 18 },
+    routes: usageRoutes(seen),
+    hash: "#rp_session=TOKA",
+    budget: 10000,
+  });
+  r.seen = seen;
+
+  assert.equal(r.done, true, `the control's own run must finish too (title=${r.title}, error=${r.error})`);
+  const s = r.result.failed;
+  assert.equal(s.error, undefined, `the 401 stage threw: ${s.error}`);
+  // The request after the 401 goes out anyway...
+  assert.deepEqual(
+    [...pathsAt(r, 18)].sort(),
+    [...FOUR].sort(),
+    "the runs request is issued behind the login overlay",
+  );
+  // ...and an HTTP banner is painted under the login gate.
+  assert.equal(s.totalBars, 1, "a banner lands under the overlay");
+});
+
+/**
+ * N4: the failure heading is pinned back to 我的评审用量.
+ *
+ * The only case that can tell heading plan (a) from what the old fallback did:
+ * every other reading on the failure path is identical either way.
+ */
+const N4 = {
+  file: (tree) => tree.buildMjs,
+  needle: 'admin ? "用户评审效率" : "我的评审用量"',
+  replacement: '"我的评审用量"',
+};
+
+test("negative control: a failure heading that ignores admin is caught", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await runSections(gate.chrome, "ug_n4", N4);
+
+  assert.equal(r.done, true, `the control's own run must finish too (title=${r.title}, error=${r.error})`);
+  const s = r.result.s11;
+  assert.equal(s.error, undefined, `s11 threw: ${s.error}`);
+  assert.equal(s.bars["usage-skill"].n, 1, "premise: the bar is still painted");
+  assert.equal(s.titleAll, false, "the admin heading is gone");
+  assert.equal(s.titleSelf, true, "and an admin is told these are their own numbers");
+});
+
+/**
+ * N5: one of the four binding calls is deleted.
+ *
+ * The bar is still built, so it is still there and still has a retry button —
+ * it just says nothing and does nothing. build.test.mjs's roster of
+ * bindUsageBar calls catches the deletion in source; this is what it looks
+ * like on the page, and it is also the only thing that proves the roster is
+ * guarding something real.
+ */
+const N5 = {
+  file: (tree) => tree.buildMjs,
+  needle: '        bindUsageBar("usage-runs", runsErr);\n',
+  replacement: "",
+};
+
+test("negative control: a bar whose binding is missing is blank and dead", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await runSections(gate.chrome, "ug_n5", N5);
+
+  assert.equal(r.done, true, `the control's own run must finish too (title=${r.title}, error=${r.error})`);
+  const s = r.result.s13;
+  assert.equal(s.error, undefined, `s13 threw: ${s.error}`);
+  assert.equal(s.bars["usage-runs"].n, 1, "the bar is built either way");
+  assert.equal(s.bars["usage-runs"].text, "", "but it carries no wording at all");
+  // And the button does nothing: the retry click never reaches the endpoint.
+  const o = r.result.retryRuns;
+  assert.equal(o.hadButton, true, "there is still a button to press");
+  assert.equal(o.timedOut, true, "and pressing it sends nothing");
+  assert.equal(o.delta, 0);
 });

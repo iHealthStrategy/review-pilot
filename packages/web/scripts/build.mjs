@@ -1669,6 +1669,32 @@ const html = `<!doctype html>
           renderUsage();
         };
       });
+      // #usage 的四条 bar 共用这一处绑定。写文案 + 绑重试这两件事,四节逐字相同,
+      // 唯一不同的是 kind —— 抄四遍就要手写八个 DOM id 字符串,而 id 由谁决定正是
+      // errorBarKind 那张闭表存在的理由:调用点只给一个字面量 key,前缀从表里取。
+      //
+      // err 为 null 就什么都不做:非 admin 时 projects / runs 根本没发请求,
+      // 它们的 err 恒为 null,对应的小节也没有渲染任何 bar。
+      //
+      // getElementById 判空不是因为「非 admin 时那两个 id 不存在」—— 有上面那行
+      // return,这条路走不到。判空挡的是另一件事:万一哪天某节设了 err 却忘了渲染
+      // 自己的 bar,这里会在 innerHTML 之后抛,把 wrapTables 和它后面的「规则贡献」
+      // 绑定一起带走 —— 一条 bar 缺失会变成半个 #usage 失灵。
+      //
+      // textContent,永远不是 innerHTML:jobsErrorText 的 4xx 分支带的是服务端
+      // 自己的措辞,没有转义过。
+      //
+      // 重试一律重跑整个 renderUsage:四个请求是串行的一串,单独重发其中一个没有
+      // 意义。写死在这里而不是当参数传进来,是为了让「renderUsage 一共有几个调用
+      // 点」这件事不被四个一模一样的回调冲淡(build.test.mjs 里数它的那条用例)。
+      function bindUsageBar(kind, err) {
+        if (!err) return;
+        const p = errorBarKind(kind).prefix;
+        const txt = document.getElementById(p + "-error-text");
+        const btn = document.getElementById(p + "-error-retry");
+        if (txt) txt.textContent = jobsErrorText(err, kind);
+        if (btn) btn.onclick = () => { renderUsage(); };
+      }
       async function renderUsage() {
         document.querySelectorAll('#usage-buckets [data-range]').forEach((b) =>
           b.classList.toggle("active-bucket", b.getAttribute("data-range") === usageRange));
@@ -1684,9 +1710,11 @@ const html = `<!doctype html>
         // claim somebody can screenshot and take to a cost review. So this
         // one reads through api() and keeps the error, the same shape
         // loadProjectRules and renderUsers use.
-        // The other three loads below are untouched this round (their own
-        // pool item): they fall back to empty states that say "暂无", not to
-        // a number.
+        // The other three loads below now read through api() too, for the
+        // reason above one step removed: their fallbacks were not a number but
+        // they were still a POSITIVE sentence -- 期内暂无 skill 评审记录 /
+        // 暂无项目数据 / 暂无运行 -- printed on a failure nobody was told
+        // about. One bar per DATA SOURCE, so each keeps its own err.
         let usageData = null, usageErr = null;
         try { usageData = await api("/api/usage" + q); }
         catch (e) {
@@ -1698,9 +1726,38 @@ const html = `<!doctype html>
           if (e && e.message === "unauthorized") return;
           usageErr = e;
         }
-        const skill = await load("/api/usage/skill" + q, { rows: [], scope: "self" });
-        const byProject = admin ? await load("/api/usage/skill/projects" + q, { rows: [] }) : { rows: [] };
-        const runsRes = admin ? await load("/api/usage/skill/runs" + q + "&limit=100", { runs: [] }) : { runs: [] };
+        // 三个子请求的失败各自是一个数据源的失败,各画各的 bar。
+        // 串行 await,不合成 Promise.all:四节的顺序就是读者从上往下读的顺序,
+        // 而且合并之后一条失败的堆栈分不清是哪一条。
+        // null,不是 {rows:[]}:失败与「真的是空的」必须在类型层面分得开,否则
+        // 空结果被当成加载失败(或反过来)只能靠断言去兜。
+        // 非 admin 时 byProject / runsRes 也是 null,但那是因为压根没发请求 ——
+        // 「非 admin」看 admin 这个本地变量,「加载失败」看 xxxErr,两副面孔,
+        // 不再共用一个 {rows:[]} 当证据。
+        let skill = null, skillErr = null;
+        try { skill = await api("/api/usage/skill" + q); }
+        catch (e) {
+          // 401 时 api() 已经清了 token、升起了登录罩,后面两个请求不再发出 ——
+          // 与上面 /api/usage 的 return 同一个理由。
+          if (e && e.message === "unauthorized") return;
+          skillErr = e;
+        }
+        let byProject = null, projectsErr = null;
+        if (admin) {
+          try { byProject = await api("/api/usage/skill/projects" + q); }
+          catch (e) {
+            if (e && e.message === "unauthorized") return;
+            projectsErr = e;
+          }
+        }
+        let runsRes = null, runsErr = null;
+        if (admin) {
+          try { runsRes = await api("/api/usage/skill/runs" + q + "&limit=100"); }
+          catch (e) {
+            if (e && e.message === "unauthorized") return;
+            runsErr = e;
+          }
+        }
         // usageErr && usageData === null: the ternary is what keeps this line
         // from reading a property off null. Not a cosmetic guard — without it
         // the whole render throws on the failure path and #usage keeps
@@ -1715,6 +1772,20 @@ const html = `<!doctype html>
 
         // 1) Per-user review effort + efficiency. Admins see everyone.
         const skillSection = () => {
+          if (skillErr) {
+            // 标题在这里只能从本地 admin 推:带 scope 的那个响应正是失败的那个。
+            // 服务端契约(rest-api.ts 的 /api/usage/skill handler:scope = admin
+            // ? "all" : "self",由 packages/server/test/usage-api.test.ts 的两条
+            // scope 断言锁住;那份服务端测试本轮未单独运行)保证两者同义。
+            // 旧写法把这件事交给 fallback 里的 scope:"self" 决定 —— 管理员
+            // 请求失败时看到的是「我的评审用量」,一个 fallback 值反过来定义了
+            // 页面在说谁的数。
+            // 成功态那一行一个字节都没动:它读 skill.scope,仍以服务端为准。
+            // 这里的 h3 随 admin 变,而这条 bar 的 subject 是闭表里的常量
+            // 「评审用量」—— 两者不一致是故意的。闭表是常量表,不为了跟标题
+            // 对齐而变成动态表。
+            return \`<h3>\${admin ? "用户评审效率" : "我的评审用量"}</h3>\` + jobsErrorBarHtml("usage-skill");
+          }
           const list = skill.rows || [];
           const title = skill.scope === "all" ? "用户评审效率" : "我的评审用量";
           if (!list.length) {
@@ -1754,6 +1825,11 @@ const html = `<!doctype html>
         // 2) Per-project problem summary (admin) — what a project keeps getting wrong.
         const projectSection = () => {
           if (!admin) return "";
+          // 标题留着,bar 在下面(r_81b26342 的顺序:说明/标题在上,错误条在下)。
+          // 「项目问题汇总」是这一节的名字,不是对数据的断言,失败时照样成立;
+          // 被换掉的是「<period>内暂无项目数据。」—— 那是一句能被截图当证据的
+          // 肯定句。失败态不套 <details>:折叠起来的错误条等于没有。
+          if (projectsErr) return \`<h3>项目问题汇总</h3>\` + jobsErrorBarHtml("usage-projects");
           const projects = byProject.rows || [];
           if (!projects.length) {
             return \`<h3>项目问题汇总</h3><p class="muted">\${period}内暂无项目数据。</p>\`;
@@ -1785,6 +1861,7 @@ const html = `<!doctype html>
         // 3) Raw runs (admin), each expandable into its findings.
         const runsSection = () => {
           if (!admin) return "";
+          if (runsErr) return \`<h3>运行明细</h3>\` + jobsErrorBarHtml("usage-runs");
           const runs = runsRes.runs || [];
           if (!runs.length) return \`<h3>运行明细</h3><p class="muted">\${period}内暂无运行。</p>\`;
           // Collapsed by default: this can be a hundred cards, and left expanded
@@ -1846,14 +1923,12 @@ const html = `<!doctype html>
           + tokenTables
           + projectSection()
           + runsSection();
-        if (usageErr) {
-          // textContent, never innerHTML: jobsErrorText's 4xx branch carries
-          // the server's own wording and is NOT html-escaped.
-          document.getElementById("usage-tokens-error-text").textContent =
-            jobsErrorText(usageErr, "usage-tokens");
-          // Re-run the whole render, and set no timer: #usage is not polled.
-          document.getElementById("usage-tokens-error-retry").onclick = () => { renderUsage(); };
-        }
+        // 四条 bar 的文案与重试,全部经同一个绑定口;谁失败了谁才有 bar。
+        // 顺序与它们在 DOM 里的顺序无关 —— 每一条按自己的 id 找自己的元素。
+        bindUsageBar("usage-skill", skillErr);
+        bindUsageBar("usage-projects", projectsErr);
+        bindUsageBar("usage-runs", runsErr);
+        bindUsageBar("usage-tokens", usageErr);
         wrapTables(document.querySelector("#usage"));
         // 规则贡献 → that person's rulesets. The hash change switches the view;
         // this only leaves the name behind for renderRulesets to filter by.
