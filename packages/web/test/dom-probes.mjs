@@ -715,6 +715,179 @@ export const RULESETS_PROBE = `
 `;
 
 /**
+ * The #rulesets SECTION probe. bl_9e610ae3-478.
+ *
+ * A second probe rather than an extension of RULESETS_PROBE, for the reason
+ * USAGE_SECTIONS_PROBE was a second probe too: that snapshot's every field is
+ * hard-wired to `project-rules-*` and cannot answer "which of three bars, under
+ * which heading", and widening it would move the ground under the eleven cases
+ * that already read its run.
+ *
+ * Two things in here are not stylistic and must not be simplified away.
+ *
+ * (1) `sectionOf` SLICES the section before it looks for anything. #rulesets'
+ *     top-level children are a flat run of h3 / p / table / div, and a section
+ *     is its h3 plus every sibling up to the next top-level h3. A whole-page
+ *     substring search cannot work here: ?scope=all answers with FAKERS-MINE
+ *     and FAKERS-PUB in it, so renderAdminRulesets paints both names a second
+ *     time, and "FAKERS-MINE is not on the page while 我的规则集 is down" is
+ *     false for an admin whether the code is right or wrong (t_9fcf608c).
+ * (2) `allTally` is a REGEX on that one heading's own text, not a search for
+ *     「个规则集」. Those three characters also occur in 每个规则集含「通用规则
+ *     (始终生效)」…, a fixed paragraph that is present in every state, so the
+ *     naive check is true always and green always.
+ *
+ * Stage numbers are set out loud with /__probe/stage?s=N, never by counting
+ * requests on the server side (r_a8a24674).
+ *
+ * No backtick and no dollar-brace anywhere in here: this whole file is a
+ * template literal, and either one would end it early and report the syntax
+ * error somewhere else entirely (t_79bb71ba).
+ */
+export const RULESETS_SECTIONS_PROBE = `
+(async () => {
+  const out = {};
+  const until = async (pred, ms) => {
+    const t0 = Date.now();
+    for (;;) {
+      try { if (pred()) return true; } catch (e) {}
+      if (Date.now() - t0 > ms) return false;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  };
+
+  out.rejections = [];
+  window.addEventListener("unhandledrejection", (e) => {
+    out.rejections.push(String((e && e.reason && e.reason.message) || (e && e.reason) || e));
+  });
+
+  // One section = its h3, plus every top-level sibling up to the next h3.
+  const sectionOf = (head) => {
+    const root = document.querySelector("#rulesets");
+    const kids = Array.prototype.slice.call(root.children);
+    let i = -1;
+    for (let k = 0; k < kids.length; k++) {
+      const el = kids[k];
+      if (el.tagName === "H3" && el.textContent.indexOf(head) === 0) { i = k; break; }
+    }
+    if (i < 0) return { head: false, bars: [], text: "", headText: null, tables: 0, probeEls: 0 };
+    const els = [kids[i]];
+    for (let k = i + 1; k < kids.length && kids[k].tagName !== "H3"; k++) els.push(kids[k]);
+    let text = "";
+    const bars = [];
+    let tables = 0;
+    let probeEls = 0;
+    els.forEach(function (e) {
+      text += e.textContent;
+      if (e.id && e.id.indexOf("-error") === e.id.length - 6) bars.push(e.id);
+      Array.prototype.forEach.call(e.querySelectorAll("[id$='-error']"), function (b) {
+        bars.push(b.id);
+      });
+      if (e.tagName === "TABLE" || e.querySelector("table")) tables++;
+      probeEls += e.querySelectorAll("[data-probe]").length;
+    });
+    const txtEl = bars.length ? document.getElementById(bars[0] + "-text") : null;
+    return {
+      head: true,
+      headText: kids[i].textContent,
+      text: text,
+      bars: bars,
+      barText: txtEl ? txtEl.textContent : null,
+      retry: bars.length ? !!document.getElementById(bars[0] + "-retry") : false,
+      tables: tables,
+      probeEls: probeEls
+    };
+  };
+
+  const snap = () => {
+    const root = document.querySelector("#rulesets");
+    const m = sectionOf("我的规则集");
+    const p = sectionOf("社区规则集");
+    const a = sectionOf("全部用户规则集");
+    const adminList = document.getElementById("rs-admin-list");
+    return {
+      found: true,
+      mine: m, pub: p, all: a,
+      // The three positive sentences a failure must never print. Each is
+      // looked for inside ITS OWN slice, never across the whole section.
+      mineLie: m.head ? m.text.indexOf("还没有规则集") >= 0 : false,
+      pubLie: p.head ? p.text.indexOf("社区暂无公开规则集") >= 0 : false,
+      // \\d, not \d: this whole file is a template literal and an unknown
+      // escape in one collapses to the bare letter, which would quietly turn
+      // the pattern into /· d+ 个规则集/ and read false in every state.
+      allTally: a.head ? /· \\d+ 个规则集/.test(a.headText) : false,
+      // Whether the admin section has REAL data: not by name (both names also
+      // appear in 我的 / 社区), but by whether renderAdminRulesets wrote
+      // anything into the list at all.
+      adminFilter: !!document.getElementById("rs-admin-filter"),
+      adminList: !!adminList,
+      adminListFilled: !!adminList && adminList.children.length > 0,
+      // Every bar under #rulesets, to catch a section painting one too many.
+      totalBars: root.querySelectorAll("[id$='-error']").length,
+      barIds: Array.prototype.map.call(
+        root.querySelectorAll("[id$='-error']"), function (e) { return e.id; }),
+      // The neighbours this round does not touch.
+      card: root.querySelectorAll(".inst pre[data-copy]").length > 0,
+      prBar: !!document.getElementById("project-rules-error"),
+      prData: root.textContent.indexOf("PRFAKE-TITLE") >= 0,
+      probeEls: root.querySelectorAll("[data-probe]").length,
+      html: root.innerHTML
+    };
+  };
+
+  // A throwing render is recorded as a field, not raised: a mutated page can
+  // paint and then die on the next line, and the negative controls have to be
+  // able to read what was painted.
+  const stage = async (n) => {
+    await fetch("/__probe/stage?s=" + n);
+    let threw;
+    try { await renderRulesets(); } catch (e) { threw = String((e && e.message) || e); }
+    const s = snap();
+    if (threw !== undefined) s.renderThrew = threw;
+    return s;
+  };
+
+  try { out.booted = await until(() => me !== null, 8000); }
+  catch (e) { out.boot = String((e && e.message) || e); }
+
+  // Stage 1 first, and it is not decoration: every "exactly N bars" reading
+  // below is only meaningful against a run that started with none.
+  for (const n of [1, 11, 12, 13, 14, 15, 16, 19, 20]) {
+    try { out["s" + n] = await stage(n); }
+    catch (e) { out["s" + n] = { error: String((e && e.message) || e) }; }
+  }
+
+  // ---- the retry trio. Each round starts over from stage 17 (all three bars
+  // up), flips the stub healthy, and presses ONE button. Three rounds rather
+  // than three clicks in one: a click re-runs the WHOLE renderRulesets and
+  // clears all three bars, so a single round can only ever prove that one
+  // button is wired.
+  for (const kind of ["rulesets-mine", "rulesets-public", "rulesets-all"]) {
+    const o = { found: true };
+    try {
+      o.before = await stage(17);
+      const btn = document.getElementById(kind + "-error-retry");
+      o.hadButton = !!btn;
+      await fetch("/__probe/stage?s=18");
+      if (btn) btn.click();
+      // Bounded and NON-throwing: with the binding deleted this still has to
+      // produce a clean "nothing moved" snapshot rather than an exception.
+      const ok = await until(() => !document.getElementById(kind + "-error"), 2000);
+      if (!ok) o.timedOut = true;
+      o.after = snap();
+    } catch (e) { o.error = String((e && e.message) || e); }
+    out["retry_" + kind] = o;
+  }
+
+  const pre = document.createElement("pre");
+  pre.id = "rp-probe";
+  pre.textContent = encodeURIComponent(JSON.stringify(out));
+  document.body.appendChild(pre);
+  document.title = "PROBE_DONE";
+})();
+`;
+
+/**
  * The #users probe. Nine stages behind ONE boot, all of them driving the real
  * `renderUsers` and reading #users back.
  *

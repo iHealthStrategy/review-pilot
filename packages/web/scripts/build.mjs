@@ -1469,6 +1469,10 @@ const html = `<!doctype html>
 
       async function renderRulesets() {
         const o = location.origin;
+        // 一次读定,之后全函数共用:下面有四个 await,而 api() 在 401 时会把 me
+        // 清成 null —— 判据读两次就可能在同一次渲染里得到两个答案。renderUsage
+        // 顶部同形。
+        const admin = isAdmin();
         const skill = await getSkillToken(); // token baked into the install commands
         // The whole of section ① swaps out on failure, heading included: leaving
         // "命令已内置你的 token" standing above "取不到令牌" contradicts itself.
@@ -1477,11 +1481,25 @@ const html = `<!doctype html>
              <p class="muted">装一个本地 skill,之后就能让任意用户的公开规则集来 review 你的改动 —— 规则<strong>按项目</strong>管理、按改动文件<strong>本地按需</strong>加载,代码不外传。<b>按你使用的 Agent 选一条</b>,已内置你的 token,复制即用、装好即可自动沉淀规则:</p>
              \${installBlocks((h) => skillInstallCmd(skill, h, o))}\`
           : '<h3>① 安装编排型 skill</h3>' + skillUnavailableHtml();
-        const mine = await load("/api/rulesets", []);
+        // 失败不是空:本节留住自己的 err,数组仍是 []。为什么这里是 [] 而下面
+        // projectRulesets 是 null,见 byId 那一段的注释。
+        let mine = [], mineErr = null;
+        try { mine = await api("/api/rulesets"); }
+        catch (e) {
+          // api() 已经清了 token、升起了登录罩。在罩子下面画一条 HTTP 错误条
+          // 只会误导,它的「重试」也只能再换回一个 401。与 renderTokens /
+          // renderUsage 同一个理由。
+          //
+          // 这个 return 还顺带掐掉了后面三个请求(社区、全部用户、项目必选),
+          // 这是故意的:登录罩已经盖住整个视图,在罩子下面再画三条空态就是三句
+          // 谎话。串行 await、第一个 401 即短路,与 renderUsage 同形。
+          if (e && e.message === "unauthorized") return;
+          mineErr = e;
+        }
         const pub = await load("/api/rulesets?scope=public", []);
         // Everyone's rulesets, private included — admin-only on the server (403
         // otherwise), so only ask when the caller actually is one.
-        const all = isAdmin() ? await load("/api/rulesets?scope=all", []) : [];
+        const all = admin ? await load("/api/rulesets?scope=all", []) : [];
         // Not load(path, {rulesets:[]}): load() hands its fallback back on ANY
         // failure, and an empty array renders 还没有项目必选规则 — a positive
         // claim that nobody on this project is bound by a mandatory rule. That
@@ -1558,7 +1576,7 @@ const html = `<!doctype html>
           </div>
           <footer class="rs-foot">
             <button class="secondary" data-view-rs="\${esc(r.id)}">详情</button>
-            \${isAdmin() ? \`<button class="secondary" data-edit-rs="\${esc(r.id)}">编辑</button>\` : ""}
+            \${admin ? \`<button class="secondary" data-edit-rs="\${esc(r.id)}">编辑</button>\` : ""}
             <button class="secondary" data-fork-rs="\${esc(r.id)}">Fork</button>
           </footer>
         </article>\`;
@@ -1575,14 +1593,25 @@ const html = `<!doctype html>
              <p class="muted">用上面「已内置 token」的安装命令装好后即自动开启:每次 review 会把发现的关键点<strong>自动采纳</strong>为当前项目规则集的规则、立即生效;若某条不合适,可在下方规则集「编辑」里把它<strong>停用</strong>。</p>
            </div>\`;
 
+        // 这个前导换行加 13 个空格是「输出」的一部分,不是本文件的缩进:它原来
+        // 就在 </p> 与这条 <h3> 之间。写成转义而不是真换行,是为了让以后给这个
+        // 函数重新缩进时不会悄悄改掉页面 —— test/baseline-rulesets.mjs 是唯一
+        // 能发现那种改动的东西,而它不常驻。
+        const MINE_HEAD = "\\n             <h3>我的规则集</h3>";
+        const mineSection = () => {
+          // err-first:排在任何读 .length 的代码之前。[] 形态下「忘了写这一行」
+          // 在源码层和类型层都看不见,只有运行时用例和 build.test.mjs 的位置
+          // 断言能抓 —— 这是取 [] 换来的那份代价,两边都买了。
+          if (mineErr) return MINE_HEAD + jobsErrorBarHtml("rulesets-mine");
+          return MINE_HEAD + (mine.length
+            ? \`<table><thead><tr><th>名称</th><th>项目</th><th>可见性</th><th>规则</th><th>单独安装命令(点按钮复制)</th><th class="actions">操作</th></tr></thead><tbody>\${mineRows}</tbody></table>\`
+            : \`<p class="muted">还没有规则集,点上方「+ 新建规则集」创建。</p>\`);
+        };
         document.querySelector("#rulesets").innerHTML =
           orchestrator
           + projectRulesSection(projectRulesets, projectRulesErr)
-          + \`<p class="muted" style="margin-top:26px">规则<strong>按项目</strong>独立管理。每个规则集含「通用规则(始终生效)」+「按需规则(命中改动文件的选择器时才加载)」。skill 自动沉淀的规则<strong>默认采纳生效</strong>,可在「编辑」里随时<strong>停用</strong>某条(停用的既不应用、也不对外公开)。</p>
-             <h3>我的规则集</h3>\`
-          + (mine.length
-              ? \`<table><thead><tr><th>名称</th><th>项目</th><th>可见性</th><th>规则</th><th>单独安装命令(点按钮复制)</th><th class="actions">操作</th></tr></thead><tbody>\${mineRows}</tbody></table>\`
-              : \`<p class="muted">还没有规则集,点上方「+ 新建规则集」创建。</p>\`)
+          + \`<p class="muted" style="margin-top:26px">规则<strong>按项目</strong>独立管理。每个规则集含「通用规则(始终生效)」+「按需规则(命中改动文件的选择器时才加载)」。skill 自动沉淀的规则<strong>默认采纳生效</strong>,可在「编辑」里随时<strong>停用</strong>某条(停用的既不应用、也不对外公开)。</p>\`
+          + mineSection()
           + \`<h3>社区规则集</h3>\`
           + (pub.length
               ? \`<div class="rs-grid">\${pubCards}</div>\`
@@ -1591,7 +1620,7 @@ const html = `<!doctype html>
           // included. The community grid above only ever shows public ones, so
           // without this a private ruleset — which auto-grow creates by default —
           // was invisible to anyone but its owner.
-          + (isAdmin()
+          + (admin
               ? \`<h3 style="margin-top:26px">全部用户规则集 <span class="muted">仅管理员 · \${all.length} 个规则集</span></h3>
                  <p class="muted">每个人名下的规则集(含<b>私有</b>),按用户分组。<b>生效</b>=评审真正会加载的条数,<b>命中</b>=其中真的抓到过问题的条数(与「用量统计」里的「规则贡献」同一口径)。「查看规则」看全文;「编辑」以管理员身份修改,保存后对该规则集的所有使用者立即生效。</p>
                  <input id="rs-admin-filter" style="max-width:320px;margin-bottom:10px" placeholder="按用户 / 规则集 / 项目筛选" />
@@ -1607,7 +1636,34 @@ const html = `<!doctype html>
           // so there is no backoff to reset and the button carries no data.
           document.getElementById("project-rules-error-retry").onclick = () => { renderRulesets(); };
         }
+        // 四段写法一样,仍然各写各的,不抽成一个 bindRulesetsBar(kind, err):
+        // build.test.mjs 的 jobsErrorText 调用参数清单是靠调用点的字面量买覆盖
+        // 的,收口之后四项会塌成一句 err, kind,「每个 kind 绑的是它自己那个
+        // err」就没人守了 —— #usage 为此另花了一条 bindUsageBar 清单断言把它买
+        // 回来。这里四项内联,那份覆盖不用再买第二次。
+        if (mineErr) {
+          // textContent,永远不是 innerHTML:jobsErrorText 的 4xx 分支带的是
+          // 服务端自己的措辞,没有转义过。
+          document.getElementById("rulesets-mine-error-text").textContent =
+            jobsErrorText(mineErr, "rulesets-mine");
+          // 重跑整个 renderRulesets,不设定时器:#rulesets 不被轮询,没有退避可
+          // 复位;四个请求是串行的一串,单独重发其中一个没有意义。
+          document.getElementById("rulesets-mine-error-retry").onclick = () => { renderRulesets(); };
+        }
 
+        // 本节失败时是 [],上面的 projectRulesets 失败时是 null —— 同一个函数里
+        // 两种失败表示法,是有意的,别去「统一」。
+        //
+        // projectRulesets 是 null,因为它作为参数交给 projectRulesSection,一个
+        // null 在那里会当场炸,而那正是唯一可能读错它的地方。
+        // mine 是 [],因为它有两个共享的下游:下面这行展开,和再下面那个
+        // if (all.length)。[] 在这两处恰好就是对的值 —— 展开出零个,长度为 0,
+        // 管理员列表不会拿我们没有的数据去建。换成 null,这两行就得各加一道
+        // 判空,而那两道判空今天一道都不需要。
+        // 让这件事安全的不是 [] 本身,是 section 函数在读 .length 之前先返回
+        // 错误条 —— 空数组到不了任何一个会把它误读成「真的一个都没有」的读者
+        // 手里。build.test.mjs 有一条位置断言钉住这个顺序。
+        //
         // Community entries are indexed too: everyone can open their read-only
         // detail, and an admin's 编辑 button reuses the same editor.
         const byId = {};

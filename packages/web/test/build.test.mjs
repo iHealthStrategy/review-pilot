@@ -610,6 +610,7 @@ test("every error-bar call site passes a literal kind", async () => {
       '"jobs"',
       '"tokens"',
       '"project-rules"',
+      '"rulesets-mine"',
       '"usage-skill"',
       '"usage-projects"',
       '"usage-runs"',
@@ -628,6 +629,7 @@ test("every error-bar call site passes a literal kind", async () => {
       'err, "jobs"',
       'err, "tokens"',
       'projectRulesErr, "project-rules"',
+      'mineErr, "rulesets-mine"',
       'err, kind',
       'err, "users"',
       'err, "schedules"',
@@ -694,15 +696,17 @@ test("the 401 literal api() throws and its readers compare stays byte-identical"
   const thrown = 'throw new Error("unauthorized")';
   const compared = 'e.message === "unauthorized"';
   assert.equal(src.split(thrown).length - 1, 1, `exactly one ${thrown}`);
-  // Nine readers now: loadJobs, renderTokens, renderRulesets, renderUsers,
-  // loadSchedules, and FOUR inside renderUsage — one per endpoint it reads
-  // (/api/usage and the three /api/usage/skill* loads). All nine return before
-  // painting a bar, for the same reason — the login overlay is already
-  // covering the view, so an HTTP banner under it would only be misleading,
-  // and its retry button could earn nothing but another 401. In renderUsage
-  // the return also stops the requests that come AFTER the one that 401'd:
-  // three more empty states under a login gate would be three more lies.
-  assert.equal(src.split(compared).length - 1, 9, `exactly nine ${compared}`);
+  // Ten readers now: loadJobs, renderTokens, renderUsers, loadSchedules, TWO
+  // inside renderRulesets — /api/project-rules and /api/rulesets, one per
+  // endpoint it reads through api() so far — and FOUR inside renderUsage, one
+  // per endpoint it reads (/api/usage and the three /api/usage/skill* loads).
+  // All ten return before painting a bar, for the same reason — the login
+  // overlay is already covering the view, so an HTTP banner under it would
+  // only be misleading, and its retry button could earn nothing but another
+  // 401. In renderRulesets and renderUsage the return also stops the requests
+  // that come AFTER the one that 401'd: more empty states under a login gate
+  // would be more lies.
+  assert.equal(src.split(compared).length - 1, 10, `exactly ten ${compared}`);
   // And api()'s new message channel must not have swallowed the 401 path: the
   // throw has to come before the !ok branch that calls httpErrorMessage.
   assert.ok(

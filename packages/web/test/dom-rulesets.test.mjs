@@ -16,7 +16,7 @@ import { strict as assert } from "node:assert";
 import { readFile } from "node:fs/promises";
 
 import { buildTree, domGate, makeTree, mutate, runProbe } from "./dom-harness.mjs";
-import { RULESETS_PROBE } from "./dom-probes.mjs";
+import { RULESETS_PROBE, RULESETS_SECTIONS_PROBE } from "./dom-probes.mjs";
 import { C4XX, NOT_JSON, RULESETS_CFG, rulesetRoutes } from "./rulesets-fixture.mjs";
 
 // The wording is asserted whole, not by `includes`: the subject comes from the
@@ -251,4 +251,185 @@ test("negative control: writing the bar's wording as innerHTML executes the 4xx 
   const s = r.result.s4;
   assert.equal(s.error, undefined, `s4 threw: ${s.error}`);
   assert.ok(s.probeEls >= 1, "the server's wording really does become an element");
+});
+
+// ---------------------------------------------------------------------------
+// bl_9e610ae3-478: the OTHER three loads. Same stub, same stage channel, a
+// second probe — RULESETS_PROBE's snapshot is hard-wired to #project-rules-*
+// and cannot answer "which of three bars, under which heading".
+//
+// All three used to be `load(path, [])`, and load() hands its fallback back on
+// ANY failure. So a 500 printed 还没有规则集,点上方「+ 新建规则集」创建。 /
+// 社区暂无公开规则集。 / 0 个规则集 — three positive sentences about requests
+// nobody was told had failed, on the page whose whole subject is which rules
+// exist and who they bind.
+
+/** The wording each new bar must carry, WHOLE — same rule as the four above. */
+const BAR_MINE_5XX = "我的规则集加载失败:服务暂时不可用,点「重试」重新加载";
+
+async function runSections(chrome, tag, mutation, extraRoutes) {
+  const tree = await makeTree(tag);
+  trees.push(tree);
+  if (mutation) await mutate(mutation.file(tree), mutation.needle, mutation.replacement);
+  const html = await readFile(await buildTree(tree), "utf8");
+  // The request log the probe cannot keep: from inside the page, a request
+  // that was never issued and a request answered by a shorter route prefix
+  // look identical. All three scopes share ONE pathname, so the log has to
+  // carry the scope too.
+  const seen = [];
+  const r = await runProbe({
+    chrome,
+    html,
+    probe: RULESETS_SECTIONS_PROBE,
+    cfg: RULESETS_CFG,
+    // extraRoutes may only add routes the fixture does not own. Replacing
+    // /api/rulesets would drop it from `seen` and out of RS_FAIL's reach, and
+    // both failures look exactly like the thing under judgement.
+    routes: { ...rulesetRoutes(seen), ...(extraRoutes || {}) },
+    hash: "#rp_session=TOKA",
+    // Nine stages plus three retry rounds (two renders each) behind one boot,
+    // plus the page's own polling. The default 8000 is sized for one render.
+    budget: 32000,
+  });
+  return { ...r, seen };
+}
+
+let sectionsRun = null;
+const getSections = (chrome) => (sectionsRun ??= runSections(chrome, "rs_sections", null));
+
+/** Paths the page asked for while a given stage was selected. */
+const pathsAt = (r, stage) =>
+  r.seen.filter((e) => e.startsWith(stage + " ")).map((e) => e.slice(String(stage).length + 1));
+
+/** done + no stub holes + this key did not throw, for the new probe. */
+function keyOf(r, key) {
+  assert.equal(r.done, true, `probe did not finish (title=${r.title}, error=${r.error})`);
+  assert.deepEqual(r.unmatched, [], "the page asked for a route the stub server does not serve");
+  assert.equal(r.result.booted, true, "the page never finished booting");
+  const s = r.result[key];
+  assert.ok(s, `${key} did not report at all`);
+  assert.equal(s.error, undefined, `${key} threw in the browser: ${s.error}`);
+  assert.equal(s.found, true, `${key} did not report`);
+  assert.equal(s.renderThrew, undefined, `${key}: renderRulesets threw: ${s.renderThrew}`);
+  return s;
+}
+
+/**
+ * The premise every other case rests on: all three sections are REACHED and
+ * carry real data, and all four endpoints really are being asked separately.
+ *
+ * That last part is not decoration. The harness matches routes by the LONGEST
+ * registered key, so a stub that only registered /api would answer everything
+ * without leaving anything in `unmatched`, and every "the other sections are
+ * unaffected" judgement below would be measuring nothing.
+ */
+test("premise: all three ruleset scopes render for an admin, and each is asked once", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await getSections(gate.chrome);
+  const s = keyOf(r, "s1");
+
+  assert.deepEqual(
+    pathsAt(r, 1).sort(),
+    [
+      "/api/project-rules",
+      "/api/rulesets",
+      "/api/rulesets?scope=all",
+      "/api/rulesets?scope=public",
+    ],
+    `a healthy admin render issues four requests, got ${JSON.stringify(pathsAt(r, 1))}`,
+  );
+  assert.ok(s.mine.tables >= 1, "我的规则集 really renders its table");
+  assert.ok(s.pub.text.includes("FAKERS-PUB"), "社区规则集 really renders its card");
+  assert.equal(s.allTally, true, "the count is there when there is data to count");
+  assert.equal(s.adminListFilled, true, "renderAdminRulesets really filled the list");
+  assert.equal(s.totalBars, 0, "a healthy render paints no bar at all");
+  assert.equal(s.card, true, "and the install card renders");
+});
+
+test("a 500 on 我的规则集 paints the bar instead of claiming there are none", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const s = keyOf(await getSections(gate.chrome), "s11");
+
+  assert.deepEqual(s.mine.bars, ["rulesets-mine-error"], "exactly its own bar, in its own slice");
+  assert.equal(s.mine.barText, BAR_MINE_5XX);
+  assert.equal(s.mine.retry, true);
+  // The whole point of the round.
+  assert.equal(s.mineLie, false, "a failed load must never say 还没有规则集");
+  assert.equal(s.mine.tables, 0, "and must not render a table over data it does not have");
+});
+
+test("that bar covers 我的规则集 and nothing else under #rulesets", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const s = keyOf(await getSections(gate.chrome), "s11");
+
+  // r_81b26342: one bar per DATA SOURCE, not per container. These come from
+  // their own requests and go on working.
+  assert.equal(s.totalBars, 1, `one failure, one bar: ${JSON.stringify(s.barIds)}`);
+  assert.deepEqual(s.pub.bars, [], "社区规则集 has no bar of its own");
+  assert.ok(s.pub.text.includes("FAKERS-PUB"), "and still renders its data");
+  assert.equal(s.adminListFilled, true, "全部用户规则集 still renders its list");
+  assert.equal(s.prBar, false, "项目必选规则 did not fail");
+  assert.equal(s.prData, true, "and still renders its rule");
+  assert.equal(s.card, true, "the install card is from /api/auth/skill-token");
+});
+
+// ---------------------------------------------------------------------------
+// Negative controls for the three new sections. One mutation each, so a red
+// one names exactly which property went missing.
+
+/**
+ * Mutation M-A1: the catch is reached and the error is DROPPED — exactly the
+ * behaviour this round removes, since `mine` is still the [] it was
+ * initialised to and every reader downstream sees "there are none".
+ *
+ * It has to be caught by a RUNTIME case, not by a source assertion: with the
+ * array left at [] rather than null, a missing `mineErr = e` is invisible to
+ * the source and to the types alike.
+ */
+const M_A1 = {
+  file: (tree) => tree.buildMjs,
+  needle: '          if (e && e.message === "unauthorized") return;\n          mineErr = e;',
+  replacement: '          if (e && e.message === "unauthorized") return;',
+};
+
+test("negative control: dropping 我的规则集's error brings the empty-state lie back", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await runSections(gate.chrome, "rs_ma1", M_A1);
+
+  assert.equal(r.done, true, `the control's own run must finish too (title=${r.title}, error=${r.error})`);
+  const s = r.result.s11;
+  assert.equal(s.error, undefined, `s11 threw: ${s.error}`);
+  assert.equal(s.mineLie, true, "the lie really does come back without the err");
+  assert.deepEqual(s.mine.bars, [], "and no bar is painted");
+  assert.equal(s.totalBars, 0);
+  // No renderThrew here, and that is the point: this failure is SILENT. The
+  // page renders cleanly and tells the reader something untrue.
+  assert.equal(s.renderThrew, undefined, "the mutated page does not even fail loudly");
+});
+
+/**
+ * Mutation M-A5-mine: the bar's wording is written as innerHTML.
+ *
+ * The same control exists for #project-rules and for #tokens, but each guards
+ * THAT line. This is a new write point and nothing elsewhere can answer for it.
+ */
+const M_A5_MINE = {
+  file: (tree) => tree.buildMjs,
+  needle: '          document.getElementById("rulesets-mine-error-text").textContent =',
+  replacement: '          document.getElementById("rulesets-mine-error-text").innerHTML =',
+};
+
+test("negative control: 我的规则集's wording as innerHTML executes the 4xx body", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await runSections(gate.chrome, "rs_ma5mine", M_A5_MINE);
+
+  assert.equal(r.done, true, `the control's own run must finish too (title=${r.title}, error=${r.error})`);
+  const s = r.result.s15;
+  assert.equal(s.error, undefined, `s15 threw: ${s.error}`);
+  assert.ok(s.mine.probeEls >= 1, "the server's wording really does become an element");
 });
