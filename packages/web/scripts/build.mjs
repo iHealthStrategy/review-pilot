@@ -1496,7 +1496,12 @@ const html = `<!doctype html>
           if (e && e.message === "unauthorized") return;
           mineErr = e;
         }
-        const pub = await load("/api/rulesets?scope=public", []);
+        let pub = [], pubErr = null;
+        try { pub = await api("/api/rulesets?scope=public"); }
+        catch (e) {
+          if (e && e.message === "unauthorized") return;
+          pubErr = e;
+        }
         // Everyone's rulesets, private included — admin-only on the server (403
         // otherwise), so only ask when the caller actually is one.
         const all = admin ? await load("/api/rulesets?scope=all", []) : [];
@@ -1607,15 +1612,20 @@ const html = `<!doctype html>
             ? \`<table><thead><tr><th>名称</th><th>项目</th><th>可见性</th><th>规则</th><th>单独安装命令(点按钮复制)</th><th class="actions">操作</th></tr></thead><tbody>\${mineRows}</tbody></table>\`
             : \`<p class="muted">还没有规则集,点上方「+ 新建规则集」创建。</p>\`);
         };
+        // 这条 h3 前后在原来的拼接里都没有空白,所以它不需要 MINE_HEAD 那样的
+        // 转义前缀。
+        const pubSection = () => {
+          if (pubErr) return \`<h3>社区规则集</h3>\` + jobsErrorBarHtml("rulesets-public");
+          return \`<h3>社区规则集</h3>\` + (pub.length
+            ? \`<div class="rs-grid">\${pubCards}</div>\`
+            : \`<p class="muted">社区暂无公开规则集。</p>\`);
+        };
         document.querySelector("#rulesets").innerHTML =
           orchestrator
           + projectRulesSection(projectRulesets, projectRulesErr)
           + \`<p class="muted" style="margin-top:26px">规则<strong>按项目</strong>独立管理。每个规则集含「通用规则(始终生效)」+「按需规则(命中改动文件的选择器时才加载)」。skill 自动沉淀的规则<strong>默认采纳生效</strong>,可在「编辑」里随时<strong>停用</strong>某条(停用的既不应用、也不对外公开)。</p>\`
           + mineSection()
-          + \`<h3>社区规则集</h3>\`
-          + (pub.length
-              ? \`<div class="rs-grid">\${pubCards}</div>\`
-              : \`<p class="muted">社区暂无公开规则集。</p>\`)
+          + pubSection()
           // Admins get the full picture: every person's rulesets, private ones
           // included. The community grid above only ever shows public ones, so
           // without this a private ruleset — which auto-grow creates by default —
@@ -1650,19 +1660,28 @@ const html = `<!doctype html>
           // 复位;四个请求是串行的一串,单独重发其中一个没有意义。
           document.getElementById("rulesets-mine-error-retry").onclick = () => { renderRulesets(); };
         }
+        if (pubErr) {
+          document.getElementById("rulesets-public-error-text").textContent =
+            jobsErrorText(pubErr, "rulesets-public");
+          document.getElementById("rulesets-public-error-retry").onclick = () => { renderRulesets(); };
+        }
 
-        // 本节失败时是 [],上面的 projectRulesets 失败时是 null —— 同一个函数里
+        // 这两节失败时是 [],上面的 projectRulesets 失败时是 null —— 同一个函数里
         // 两种失败表示法,是有意的,别去「统一」。
         //
         // projectRulesets 是 null,因为它作为参数交给 projectRulesSection,一个
         // null 在那里会当场炸,而那正是唯一可能读错它的地方。
-        // mine 是 [],因为它有两个共享的下游:下面这行展开,和再下面那个
+        // mine / pub 是 [],因为它们有两个共享的下游:下面这行展开,和再下面那个
         // if (all.length)。[] 在这两处恰好就是对的值 —— 展开出零个,长度为 0,
         // 管理员列表不会拿我们没有的数据去建。换成 null,这两行就得各加一道
         // 判空,而那两道判空今天一道都不需要。
-        // 让这件事安全的不是 [] 本身,是 section 函数在读 .length 之前先返回
-        // 错误条 —— 空数组到不了任何一个会把它误读成「真的一个都没有」的读者
-        // 手里。build.test.mjs 有一条位置断言钉住这个顺序。
+        // 让这件事安全的不是 [] 本身,是每个 section 函数都在读 .length 之前先
+        // 返回错误条 —— 空数组到不了任何一个会把它误读成「真的一个都没有」的
+        // 读者手里。build.test.mjs 有一条位置断言钉住这个顺序。
+        //
+        // 另:mine 失败而 pub 成功时,一个人自己的公开规则集只会以社区视角进到
+        // byId 里,点「编辑」拿到的是社区那份对象。失败态下可接受的降级,不另
+        // 设用例。
         //
         // Community entries are indexed too: everyone can open their read-only
         // detail, and an admin's 编辑 button reuses the same editor.

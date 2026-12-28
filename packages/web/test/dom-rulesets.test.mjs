@@ -266,6 +266,7 @@ test("negative control: writing the bar's wording as innerHTML executes the 4xx 
 
 /** The wording each new bar must carry, WHOLE — same rule as the four above. */
 const BAR_MINE_5XX = "我的规则集加载失败:服务暂时不可用,点「重试」重新加载";
+const BAR_PUB_5XX = "社区规则集加载失败:服务暂时不可用,点「重试」重新加载";
 
 async function runSections(chrome, tag, mutation, extraRoutes) {
   const tree = await makeTree(tag);
@@ -432,4 +433,63 @@ test("negative control: 我的规则集's wording as innerHTML executes the 4xx 
   const s = r.result.s15;
   assert.equal(s.error, undefined, `s15 threw: ${s.error}`);
   assert.ok(s.mine.probeEls >= 1, "the server's wording really does become an element");
+});
+
+test("a 500 on 社区规则集 paints the bar instead of claiming the community is empty", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const s = keyOf(await getSections(gate.chrome), "s12");
+
+  assert.deepEqual(s.pub.bars, ["rulesets-public-error"], "exactly its own bar, in its own slice");
+  assert.equal(s.pub.barText, BAR_PUB_5XX);
+  assert.equal(s.pub.retry, true);
+  assert.equal(s.pubLie, false, "a failed load must never say 社区暂无公开规则集");
+  // And it covers that section only.
+  assert.equal(s.totalBars, 1, `one failure, one bar: ${JSON.stringify(s.barIds)}`);
+  assert.ok(s.mine.tables >= 1, "我的规则集 still renders its table");
+  assert.equal(s.adminListFilled, true, "全部用户规则集 still renders its list");
+  assert.equal(s.prBar, false, "项目必选规则 did not fail");
+  assert.equal(s.card, true, "the install card is from /api/auth/skill-token");
+});
+
+/** Mutation M-A2a: 社区规则集's catch drops the error. Same shape as M-A1. */
+const M_A2A = {
+  file: (tree) => tree.buildMjs,
+  needle: '          if (e && e.message === "unauthorized") return;\n          pubErr = e;',
+  replacement: '          if (e && e.message === "unauthorized") return;',
+};
+
+test("negative control: dropping 社区规则集's error brings the empty-state lie back", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await runSections(gate.chrome, "rs_ma2a", M_A2A);
+
+  assert.equal(r.done, true, `the control's own run must finish too (title=${r.title}, error=${r.error})`);
+  const s = r.result.s12;
+  assert.equal(s.error, undefined, `s12 threw: ${s.error}`);
+  assert.equal(s.pubLie, true, "the lie really does come back without the err");
+  assert.deepEqual(s.pub.bars, [], "and no bar is painted");
+  assert.equal(s.totalBars, 0);
+  assert.equal(s.renderThrew, undefined, "the mutated page does not even fail loudly");
+});
+
+/** Mutation M-A5-public: a second NEW write point; M_A5_MINE cannot answer for it. */
+const M_A5_PUB = {
+  file: (tree) => tree.buildMjs,
+  needle: '          document.getElementById("rulesets-public-error-text").textContent =',
+  replacement: '          document.getElementById("rulesets-public-error-text").innerHTML =',
+};
+
+test("negative control: 社区规则集's wording as innerHTML executes the 4xx body", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await runSections(gate.chrome, "rs_ma5pub", M_A5_PUB);
+
+  assert.equal(r.done, true, `the control's own run must finish too (title=${r.title}, error=${r.error})`);
+  const s = r.result.s15;
+  assert.equal(s.error, undefined, `s15 threw: ${s.error}`);
+  assert.ok(s.pub.probeEls >= 1, "the server's wording really does become an element");
+  // Pinned to THIS section: a control that fired everywhere would not be
+  // telling us which write point it reached.
+  assert.equal(s.mine.probeEls, 0, "and only in its own section");
 });

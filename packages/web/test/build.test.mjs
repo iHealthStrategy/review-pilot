@@ -611,6 +611,7 @@ test("every error-bar call site passes a literal kind", async () => {
       '"tokens"',
       '"project-rules"',
       '"rulesets-mine"',
+      '"rulesets-public"',
       '"usage-skill"',
       '"usage-projects"',
       '"usage-runs"',
@@ -630,6 +631,7 @@ test("every error-bar call site passes a literal kind", async () => {
       'err, "tokens"',
       'projectRulesErr, "project-rules"',
       'mineErr, "rulesets-mine"',
+      'pubErr, "rulesets-public"',
       'err, kind',
       'err, "users"',
       'err, "schedules"',
@@ -696,17 +698,17 @@ test("the 401 literal api() throws and its readers compare stays byte-identical"
   const thrown = 'throw new Error("unauthorized")';
   const compared = 'e.message === "unauthorized"';
   assert.equal(src.split(thrown).length - 1, 1, `exactly one ${thrown}`);
-  // Ten readers now: loadJobs, renderTokens, renderUsers, loadSchedules, TWO
-  // inside renderRulesets — /api/project-rules and /api/rulesets, one per
-  // endpoint it reads through api() so far — and FOUR inside renderUsage, one
-  // per endpoint it reads (/api/usage and the three /api/usage/skill* loads).
-  // All ten return before painting a bar, for the same reason — the login
-  // overlay is already covering the view, so an HTTP banner under it would
-  // only be misleading, and its retry button could earn nothing but another
-  // 401. In renderRulesets and renderUsage the return also stops the requests
-  // that come AFTER the one that 401'd: more empty states under a login gate
-  // would be more lies.
-  assert.equal(src.split(compared).length - 1, 10, `exactly ten ${compared}`);
+  // Eleven readers now: loadJobs, renderTokens, renderUsers, loadSchedules,
+  // THREE inside renderRulesets — /api/project-rules, /api/rulesets and
+  // ?scope=public, one per endpoint it reads through api() so far — and FOUR
+  // inside renderUsage, one per endpoint it reads (/api/usage and the three
+  // /api/usage/skill* loads). All eleven return before painting a bar, for the
+  // same reason — the login overlay is already covering the view, so an HTTP
+  // banner under it would only be misleading, and its retry button could earn
+  // nothing but another 401. In renderRulesets and renderUsage the return also
+  // stops the requests that come AFTER the one that 401'd: more empty states
+  // under a login gate would be more lies.
+  assert.equal(src.split(compared).length - 1, 11, `exactly eleven ${compared}`);
   // And api()'s new message channel must not have swallowed the 401 path: the
   // throw has to come before the !ok branch that calls httpErrorMessage.
   assert.ok(
