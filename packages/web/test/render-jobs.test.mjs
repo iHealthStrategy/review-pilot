@@ -464,12 +464,12 @@ test("errorBarKind: anything outside the closed table throws, and emits no HTML"
       assert.doesNotMatch(String(e.message), /<div id=/, `${String(k)} leaked a built bar`);
     }
   }
-  // ...while the nine real sections are accepted. (This list used to stop at
+  // ...while the twelve real sections are accepted. (This list used to stop at
   // two: #schedules had been added to the table without being added here.)
   // Adding a row to errorBarKind's table without adding it here leaves this
   // case green while covering nothing — which is the exact mistake the note
-  // above records, so #users was put in the same round the row was, and the
-  // four #usage kinds in theirs.
+  // above records, so #users was put in the same round the row was, the four
+  // #usage kinds in theirs, and the three #rulesets scopes in theirs.
   for (const k of [
     "jobs",
     "tokens",
@@ -480,6 +480,9 @@ test("errorBarKind: anything outside the closed table throws, and emits no HTML"
     "usage-skill",
     "usage-projects",
     "usage-runs",
+    "rulesets-mine",
+    "rulesets-public",
+    "rulesets-all",
   ]) {
     assert.equal(errorBarKind(k).prefix, k);
     assert.ok(errorBarKind(k).subject.length > 0);

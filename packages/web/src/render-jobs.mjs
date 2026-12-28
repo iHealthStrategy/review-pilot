@@ -264,13 +264,15 @@ function scanBranchErrorHtml(error) {
  * so nothing on the production path can reach either throw.
  *
  * Adding a section = one row here. Do not copy the two builders below.
- * (#rulesets has its first row now, and the granularity question that row was
- * waiting on is settled: ONE BAR PER DATA SOURCE, not one per container.
- * #rulesets is fed by four loads; `project-rules` covers the 项目必选规则
- * section and nothing else — the install card, 我的规则集 and 社区规则集 keep
- * rendering from their own requests even while this one is down (r_81b26342).
- * The other three loads are all `/api/rulesets` and are bl_9e610ae3; they need
- * a section split of their own, and they do not reopen this decision.)
+ * (#rulesets is complete: four data sources, four rows. `project-rules`
+ * covers 项目必选规则 (/api/project-rules); `rulesets-mine` 我的规则集
+ * (/api/rulesets); `rulesets-public` 社区规则集 (?scope=public);
+ * `rulesets-all` 全部用户规则集 (?scope=all, admin-only). The last three
+ * share ONE pathname and differ only by `scope`, which is exactly why they
+ * are three rows and not one: one of them failing must not take the other
+ * two down with it. ONE BAR PER DATA SOURCE, not one per container — the
+ * install card and whichever sections did load keep rendering (r_81b26342),
+ * and that decision is not reopened here.)
  *
  * #usage is the same shape and is now complete: four loads, four rows, and
  * the four sections cannot cover for each other. `usage-tokens` covers the two
@@ -279,8 +281,8 @@ function scanBranchErrorHtml(error) {
  * (/api/usage/skill/projects); `usage-runs` covers 运行明细
  * (/api/usage/skill/runs). Any one of them down leaves the other three
  * rendering their own data — ONE BAR PER DATA SOURCE, four times over, and
- * that decision is not reopened here. (#rulesets' remaining three loads are
- * still bl_9e610ae3 and still need a section split of their own.)
+ * that decision is not reopened here. (#rulesets is the same shape and is
+ * complete too: four loads, four rows, and no section can cover for another.)
  */
 function errorBarKind(kind) {
   if (typeof kind !== "string" || !/^[a-z][a-z-]*$/.test(kind)) {
@@ -296,8 +298,11 @@ function errorBarKind(kind) {
     "usage-skill": { subject: "评审用量", autoRetry: false },
     "usage-projects": { subject: "项目问题汇总", autoRetry: false },
     "usage-runs": { subject: "运行明细", autoRetry: false },
+    "rulesets-mine": { subject: "我的规则集", autoRetry: false },
+    "rulesets-public": { subject: "社区规则集", autoRetry: false },
+    "rulesets-all": { subject: "全部用户规则集", autoRetry: false },
   };
-  // Built fresh on every call, deliberately. Nine literal properties are not
+  // Built fresh on every call, deliberately. Twelve literal properties are not
   // what this function costs, and hoisting it to module scope buys one shared
   // object every caller can rewrite -- the opposite of what a CLOSED table is
   // for. (A hoisted copy would have to be Object.freeze'd to stay closed, and
