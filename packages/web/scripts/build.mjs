@@ -1503,8 +1503,21 @@ const html = `<!doctype html>
           pubErr = e;
         }
         // Everyone's rulesets, private included — admin-only on the server (403
-        // otherwise), so only ask when the caller actually is one.
-        const all = admin ? await load("/api/rulesets?scope=all", []) : [];
+        // otherwise), so only ask when the caller actually is one. 「不是管理员」
+        // 看 admin 这个本地变量,「加载失败」看 allErr,两副面孔,不再共用一个
+        // [] 当证据。
+        let all = [], allErr = null;
+        if (admin) {
+          try { all = await api("/api/rulesets?scope=all"); }
+          catch (e) {
+            // 403 不是 401:服务端对非管理员的 scope=all 回 403
+            // (packages/server/test/rulesets-api.test.ts 有成文断言)。管理员
+            // 自己收到 403 说明服务端与本地的 me 对不上 —— 那是一次该说出来的
+            // HTTP 失败,走 jobsErrorText 的 4xx 分支,不是登录失效。
+            if (e && e.message === "unauthorized") return;
+            allErr = e;
+          }
+        }
         // Not load(path, {rulesets:[]}): load() hands its fallback back on ANY
         // failure, and an empty array renders 还没有项目必选规则 — a positive
         // claim that nobody on this project is bound by a mandatory rule. That
@@ -1620,22 +1633,38 @@ const html = `<!doctype html>
             ? \`<div class="rs-grid">\${pubCards}</div>\`
             : \`<p class="muted">社区暂无公开规则集。</p>\`);
         };
+        // 管理员才看得到的整张图:每个人名下的规则集,私有也在内。社区那一格只
+        // 显示公开的,没有这一节,一个私有规则集 —— auto-grow 默认就建私有 ——
+        // 除了作者谁也看不见。
+        //
+        // 下面两个常量里的前导换行加 17 个空格同样是输出的一部分,理由见
+        // MINE_HEAD。
+        const ALL_INTRO = "\\n                 " + \`<p class="muted">每个人名下的规则集(含<b>私有</b>),按用户分组。<b>生效</b>=评审真正会加载的条数,<b>命中</b>=其中真的抓到过问题的条数(与「用量统计」里的「规则贡献」同一口径)。「查看规则」看全文;「编辑」以管理员身份修改,保存后对该规则集的所有使用者立即生效。</p>\`;
+        const ALL_BODY =
+          "\\n                 " + \`<input id="rs-admin-filter" style="max-width:320px;margin-bottom:10px" placeholder="按用户 / 规则集 / 项目筛选" />\`
+          + "\\n                 " + \`<div id="rs-admin-list"></div>\`;
+        // 失败态的标题:仍然说这一节是什么、给谁看,只是没有了那个数。
+        const ALL_HEAD_ERR =
+          \`<h3 style="margin-top:26px">全部用户规则集 <span class="muted">仅管理员</span></h3>\`;
+        const allSection = () => {
+          // 非管理员走这里,输出零字节。err 分支一律排在它后面:把「你不是管理
+          // 员」画成一条 403 错误条,是本轮最不该出现的写法。
+          if (!admin) return "";
+          // 标题和那段制度说明都留着:它们讲的是这一节是什么、给谁看、怎么用,
+          // 列表没载到的时候每一句仍然成立、仍然值得读(r_81b26342 的情形一)。
+          // 掉的是「· N 个规则集」—— 手上没有数据时任何数字都是编的。顺序固定:
+          // 说明在上,错误条在下。#rs-admin-filter 与 #rs-admin-list 都不渲染:
+          // 一个筛不出东西的输入框和一个空 div 比没有更难读。
+          if (allErr) return ALL_HEAD_ERR + ALL_INTRO + jobsErrorBarHtml("rulesets-all");
+          return \`<h3 style="margin-top:26px">全部用户规则集 <span class="muted">仅管理员 · \${all.length} 个规则集</span></h3>\` + ALL_INTRO + ALL_BODY;
+        };
         document.querySelector("#rulesets").innerHTML =
           orchestrator
           + projectRulesSection(projectRulesets, projectRulesErr)
           + \`<p class="muted" style="margin-top:26px">规则<strong>按项目</strong>独立管理。每个规则集含「通用规则(始终生效)」+「按需规则(命中改动文件的选择器时才加载)」。skill 自动沉淀的规则<strong>默认采纳生效</strong>,可在「编辑」里随时<strong>停用</strong>某条(停用的既不应用、也不对外公开)。</p>\`
           + mineSection()
           + pubSection()
-          // Admins get the full picture: every person's rulesets, private ones
-          // included. The community grid above only ever shows public ones, so
-          // without this a private ruleset — which auto-grow creates by default —
-          // was invisible to anyone but its owner.
-          + (admin
-              ? \`<h3 style="margin-top:26px">全部用户规则集 <span class="muted">仅管理员 · \${all.length} 个规则集</span></h3>
-                 <p class="muted">每个人名下的规则集(含<b>私有</b>),按用户分组。<b>生效</b>=评审真正会加载的条数,<b>命中</b>=其中真的抓到过问题的条数(与「用量统计」里的「规则贡献」同一口径)。「查看规则」看全文;「编辑」以管理员身份修改,保存后对该规则集的所有使用者立即生效。</p>
-                 <input id="rs-admin-filter" style="max-width:320px;margin-bottom:10px" placeholder="按用户 / 规则集 / 项目筛选" />
-                 <div id="rs-admin-list"></div>\`
-              : "");
+          + allSection();
 
         if (projectRulesErr) {
           // textContent, never innerHTML: jobsErrorText's 4xx branch carries
@@ -1665,13 +1694,18 @@ const html = `<!doctype html>
             jobsErrorText(pubErr, "rulesets-public");
           document.getElementById("rulesets-public-error-retry").onclick = () => { renderRulesets(); };
         }
+        if (allErr) {
+          document.getElementById("rulesets-all-error-text").textContent =
+            jobsErrorText(allErr, "rulesets-all");
+          document.getElementById("rulesets-all-error-retry").onclick = () => { renderRulesets(); };
+        }
 
-        // 这两节失败时是 [],上面的 projectRulesets 失败时是 null —— 同一个函数里
+        // 这三节失败时是 [],上面的 projectRulesets 失败时是 null —— 同一个函数里
         // 两种失败表示法,是有意的,别去「统一」。
         //
         // projectRulesets 是 null,因为它作为参数交给 projectRulesSection,一个
         // null 在那里会当场炸,而那正是唯一可能读错它的地方。
-        // mine / pub 是 [],因为它们有两个共享的下游:下面这行展开,和再下面那个
+        // 这三个是 [],因为它们有两个共享的下游:下面这行展开,和再下面那个
         // if (all.length)。[] 在这两处恰好就是对的值 —— 展开出零个,长度为 0,
         // 管理员列表不会拿我们没有的数据去建。换成 null,这两行就得各加一道
         // 判空,而那两道判空今天一道都不需要。
@@ -1722,6 +1756,9 @@ const html = `<!doctype html>
         wrapTables(document.querySelector("#rulesets"));
         addCopyButtons(document.querySelector("#rulesets"));
         bindCopyButtons(document.querySelector("#rulesets"));
+        // 失败态下这里自然为假(all 是 []),于是 rulesOwnerSeed 不会被清空,
+        // 从用量表跳过来的那个筛选意图会穿过这次失败、留到下一次成功渲染才生效。
+        // 这是想要的:跳转意图不该被一次加载失败吃掉。
         if (all.length) {
           const filter = document.getElementById("rs-admin-filter");
           filter.value = rulesOwnerSeed; // set by a jump from the usage table

@@ -342,6 +342,120 @@ test("renderUsage reads all four of its endpoints through api(), none through lo
   assert.equal(body.split("if (admin) {").length - 1, 2, "projects and runs stay admin-gated");
 });
 
+/**
+ * From `const <name> = () => {` to the `};` that closes it, at that indent,
+ * with whole-line comments dropped.
+ *
+ * Dropping them is load-bearing, not tidiness: the assertion below is about
+ * the order of two pieces of CODE, and mineSection's own comment explains why
+ * the early return comes before any `.length` — so the phrase is in the body
+ * twice over and the naive search finds the prose first.
+ */
+function sliceArrow(src, opener) {
+  const i = src.indexOf(opener);
+  assert.ok(i >= 0, `${opener} still exists`);
+  const end = src.indexOf("\n        };", i);
+  assert.ok(end > i, `${opener} is still closed at its own indent`);
+  return src
+    .slice(i, end)
+    .split("\n")
+    .filter((l) => !l.trim().startsWith("//"))
+    .join("\n");
+}
+
+test("renderRulesets reads all four of its endpoints through api(), none through load()", async () => {
+  // bl_9e610ae3-478. The three /api/rulesets scopes used to be
+  // `load(path, [])`, and load() hands its fallback back on ANY failure — so a
+  // 500 printed 还没有规则集,点上方「+ 新建规则集」创建。 / 社区暂无公开规则集。
+  // / 0 个规则集, three positive sentences about requests nobody was told had
+  // failed. (The fourth, /api/project-rules, was fixed the round before.)
+  //
+  // These are source assertions and they are weak by construction: they catch
+  // a line being deleted, not a line wired somewhere that no longer runs. The
+  // judgement with teeth is in test/dom-rulesets.test.mjs, which drives this
+  // function in a browser and reads #rulesets back.
+  const src = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
+  const i = src.indexOf("async function renderRulesets() {");
+  assert.ok(i >= 0, "renderRulesets still exists");
+  const body = src.slice(i, src.indexOf("\n      // --- Token usage", i));
+  assert.ok(body.length > 0, "renderRulesets' body was sliced");
+  assert.doesNotMatch(body, /load\("\/api\/rulesets/, "no swallowing fallback is left");
+  // Unlike renderUsage's four, these stay [] rather than null — they have two
+  // shared downstream readers ([...mine, ...pub, ...all] and if (all.length))
+  // for which [] is simply the right value. What makes that safe is the
+  // err-first return in each section function, which the next test pins.
+  assert.match(body, /let mine = \[\], mineErr = null;/);
+  assert.match(body, /let pub = \[\], pubErr = null;/);
+  assert.match(body, /let all = \[\], allErr = null;/);
+  // Anchored on the closing quote: this function also issues
+  // api("/api/rulesets/" + id) for delete and for fork, and a prefix count
+  // would quietly include those two and keep agreeing with 3 after one of the
+  // three loads went away.
+  assert.equal(
+    [...body.matchAll(/await api\("\/api\/rulesets(?:\?scope=\w+)?"\)/g)].length,
+    3,
+    "three scopes, three api() calls",
+  );
+  // The admin-only one stays behind the admin check rather than behind a
+  // fallback value: "not an admin" and "it failed" are two different faces,
+  // and conflating them is what the [] placeholder used to do.
+  assert.equal(body.split("if (admin) {").length - 1, 1, "scope=all stays admin-gated");
+  // And the check is read ONCE. There are four awaits in this function and
+  // api() nulls `me` on a 401, so a second isAdmin() could answer differently
+  // from the first within a single render.
+  assert.match(body, /const admin = isAdmin\(\);/);
+  assert.equal(body.split("isAdmin()").length - 1, 1, "the local `admin` is the only reader");
+});
+
+test("each #rulesets section returns its bar BEFORE it reads a length", async () => {
+  // This is the compensation for keeping the arrays at [] instead of null.
+  // With null, forgetting the err-first return is a TypeError the first time
+  // the failure path runs; with [], it is invisible to the source and to the
+  // types alike and simply prints the empty state again. So the ORDER is
+  // pinned here, structurally: move the early return below the length check,
+  // or insert a length read above it, and this turns red. The runtime half is
+  // in test/dom-rulesets.test.mjs.
+  const src = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
+  for (const [fn, errVar] of [
+    ["mineSection", "mineErr"],
+    ["pubSection", "pubErr"],
+    ["allSection", "allErr"],
+  ]) {
+    const b = sliceArrow(src, "const " + fn + " = () => {");
+    const ret = b.indexOf("if (" + errVar + ") return");
+    const len = b.indexOf(".length");
+    assert.ok(ret >= 0, `${fn} still returns early on its own error`);
+    // Not optional: without it, deleting the length read entirely would leave
+    // the comparison below vacuously true.
+    assert.ok(len >= 0, `${fn} still reads a length at all`);
+    assert.ok(ret < len, `${fn}: the error return must precede every .length`);
+  }
+});
+
+test("negative control: moving the error return below the length check turns the above red", async () => {
+  // In memory, no browser: the assertion under test is a source assertion, so
+  // its control can be one too.
+  const src = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
+  const before = sliceArrow(src, "const mineSection = () => {");
+  const guard = '          if (mineErr) return MINE_HEAD + jobsErrorBarHtml("rulesets-mine");\n';
+  assert.equal(
+    before.split(guard).length - 1,
+    1,
+    "exactly one occurrence to move, so the control lands where it means to",
+  );
+  // Same two lines, swapped: the guard now sits after a read of mine.length.
+  const mutated = src.replace(
+    guard,
+    "          const n = mine.length;\n" + guard + "          void n;\n",
+  );
+  assert.notEqual(mutated, src, "the control really changed something");
+  const b = sliceArrow(mutated, "const mineSection = () => {");
+  assert.ok(
+    b.indexOf('if (mineErr) return') > b.indexOf(".length"),
+    "the control did put a length read first",
+  );
+});
+
 test("renderTokens keeps the install card up when the token list fails", async () => {
   // bl_1f29c2b2-ebb: the section used to be `load("/api/tokens", [])`, and
   // load() hands the fallback back on ANY failure — so a 500 rendered the
@@ -591,19 +705,20 @@ test("every error-bar call site passes a literal kind", async () => {
   const src = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
   // The order is SOURCE order, and it is the point of the assertion: adding a
   // section is meant to be visible here. Reading down build.mjs: showJobsError,
-  // renderTokens, then the project-rules pair (projectRulesSection builds the
-  // bar, renderRulesets writes its wording after the innerHTML — two functions,
-  // both between renderTokens and renderUsers), then renderUsage's token
-  // tables, then renderUsers, then showSchedulesError just above loadJobs.
+  // renderTokens, then #rulesets' four (projectRulesSection builds the
+  // project-rules bar; mineSection, pubSection and allSection each build their
+  // own, all three defined just above the innerHTML write, and renderRulesets
+  // writes all four wordings after it), then renderUsage's four, then
+  // renderUsers, then showSchedulesError just above loadJobs.
   // No line numbers on purpose: the ones that used to be here were wrong by
   // the time anyone read them (fu_8b71c59b), and every round that adds a
   // section moves them again. Function names survive the shift.
   //
-  // #usage contributes FOUR now, and their order inside it is the order the
-  // sections are DEFINED in, not the order they are concatenated in:
-  // skillSection, projectSection and runsSection each build their own bar in
-  // their own early return, and all three definitions sit above the
-  // tokenTables ternary.
+  // Both #rulesets and #usage contribute FOUR, and within each the order is
+  // the order the sections are DEFINED in, not the order they are concatenated
+  // in. For #rulesets that happens to be the same; for #usage it is not —
+  // skillSection, projectSection and runsSection all sit above the tokenTables
+  // ternary.
   assert.deepEqual(
     [...src.matchAll(/jobsErrorBarHtml\(([^)]*)\)/g)].map((m) => m[1]),
     [
@@ -612,6 +727,7 @@ test("every error-bar call site passes a literal kind", async () => {
       '"project-rules"',
       '"rulesets-mine"',
       '"rulesets-public"',
+      '"rulesets-all"',
       '"usage-skill"',
       '"usage-projects"',
       '"usage-runs"',
@@ -620,10 +736,15 @@ test("every error-bar call site passes a literal kind", async () => {
       '"schedules"',
     ],
   );
-  // Still SIX, and the fourth is no longer a literal kind: #usage's four bars
-  // write their wording through one helper, so this roster sees `err, kind`
-  // once instead of four literals. That is a real loss of cover here, and the
-  // next assertion in this file is what buys it back.
+  // NINE, and the seventh is not a literal kind: #usage's four bars write
+  // their wording through one helper, so this roster sees `err, kind` once
+  // instead of four literals. That is a real loss of cover here, and the
+  // bindUsageBar roster below is what buys it back.
+  //
+  // #rulesets' four were deliberately NOT collapsed the same way. The helper
+  // would have taken four literals down to one `err, kind` here too, and
+  // "every kind is bound to its OWN err" would then have had to be bought back
+  // a second time, with a second roster. Four inline blocks keep it paid for.
   assert.deepEqual(
     [...src.matchAll(/jobsErrorText\(([^)]*)\)/g)].map((m) => m[1]),
     [
@@ -632,6 +753,7 @@ test("every error-bar call site passes a literal kind", async () => {
       'projectRulesErr, "project-rules"',
       'mineErr, "rulesets-mine"',
       'pubErr, "rulesets-public"',
+      'allErr, "rulesets-all"',
       'err, kind',
       'err, "users"',
       'err, "schedules"',
@@ -698,17 +820,17 @@ test("the 401 literal api() throws and its readers compare stays byte-identical"
   const thrown = 'throw new Error("unauthorized")';
   const compared = 'e.message === "unauthorized"';
   assert.equal(src.split(thrown).length - 1, 1, `exactly one ${thrown}`);
-  // Eleven readers now: loadJobs, renderTokens, renderUsers, loadSchedules,
-  // THREE inside renderRulesets — /api/project-rules, /api/rulesets and
-  // ?scope=public, one per endpoint it reads through api() so far — and FOUR
-  // inside renderUsage, one per endpoint it reads (/api/usage and the three
-  // /api/usage/skill* loads). All eleven return before painting a bar, for the
-  // same reason — the login overlay is already covering the view, so an HTTP
-  // banner under it would only be misleading, and its retry button could earn
-  // nothing but another 401. In renderRulesets and renderUsage the return also
-  // stops the requests that come AFTER the one that 401'd: more empty states
-  // under a login gate would be more lies.
-  assert.equal(src.split(compared).length - 1, 11, `exactly eleven ${compared}`);
+  // Twelve readers now: loadJobs, renderTokens, renderUsers, loadSchedules,
+  // FOUR inside renderRulesets — one per endpoint it reads (/api/project-rules
+  // and the three /api/rulesets scopes) — and FOUR inside renderUsage, one per
+  // endpoint it reads (/api/usage and the three /api/usage/skill* loads). All
+  // twelve return before painting a bar, for the same reason — the login
+  // overlay is already covering the view, so an HTTP banner under it would
+  // only be misleading, and its retry button could earn nothing but another
+  // 401. In renderRulesets and renderUsage the return also stops the requests
+  // that come AFTER the one that 401'd: more empty states under a login gate
+  // would be more lies.
+  assert.equal(src.split(compared).length - 1, 12, `exactly twelve ${compared}`);
   // And api()'s new message channel must not have swallowed the 401 path: the
   // throw has to come before the !ok branch that calls httpErrorMessage.
   assert.ok(

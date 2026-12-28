@@ -888,6 +888,88 @@ export const RULESETS_SECTIONS_PROBE = `
 `;
 
 /**
+ * One 401, on ONE of the three /api/rulesets scopes, per run.
+ *
+ * It cannot be folded into RULESETS_SECTIONS_PROBE: api() clears the token and
+ * nulls `me` on a 401, so the local `admin` is false from then on and no stage
+ * after it could issue the ?scope=all request at all. Putting the token and
+ * `me` back from in here is not an option either — that is the test reaching
+ * around the code under judgement to arrange the state it then judges
+ * (r_7b2f33ca). So: three cheap runs, one failing stage each, selected by
+ * `failStage` in the probe config.
+ *
+ * Stage 1 is read first and asserted healthy, so that "no bar" on the failing
+ * stage means "this stage painted none" rather than "a previous bar is still
+ * up" — on a 401 renderRulesets returns without rewriting #rulesets at all,
+ * which is also why `mine` below is still expected to be TRUE afterwards.
+ *
+ * Which requests were and were not issued is counted by the FIXTURE's `seen`
+ * log, not in here: from inside the page a request that was never made and a
+ * request answered by a shorter route prefix look identical.
+ *
+ * No backtick and no dollar-brace anywhere in here (t_79bb71ba).
+ */
+export const RULESETS_401_PROBE = `
+(async () => {
+  const out = {};
+  const cfg = window.__RP_PROBE_CFG__ || {};
+  const until = async (pred, ms) => {
+    const t0 = Date.now();
+    for (;;) {
+      try { if (pred()) return true; } catch (e) {}
+      if (Date.now() - t0 > ms) return false;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  };
+
+  out.rejections = [];
+  window.addEventListener("unhandledrejection", (e) => {
+    out.rejections.push(String((e && e.reason && e.reason.message) || (e && e.reason) || e));
+  });
+
+  const snap = () => {
+    const root = document.querySelector("#rulesets");
+    const t = root.textContent;
+    return {
+      found: true,
+      totalBars: root.querySelectorAll("[id$='-error']").length,
+      mine: t.indexOf("FAKERS-MINE") >= 0,
+      pub: t.indexOf("FAKERS-PUB") >= 0,
+      pr: t.indexOf("PRFAKE-TITLE") >= 0,
+      mineLie: t.indexOf("还没有规则集") >= 0,
+      pubLie: t.indexOf("社区暂无公开规则集") >= 0
+    };
+  };
+
+  const stage = async (n) => {
+    await fetch("/__probe/stage?s=" + n);
+    let threw;
+    try { await renderRulesets(); } catch (e) { threw = String((e && e.message) || e); }
+    const s = snap();
+    if (threw !== undefined) s.renderThrew = threw;
+    return s;
+  };
+
+  try { out.booted = await until(() => me !== null, 8000); }
+  catch (e) { out.boot = String((e && e.message) || e); }
+
+  try { out.healthy = await stage(1); }
+  catch (e) { out.healthy = { error: String((e && e.message) || e) }; }
+
+  try { out.failed = await stage(cfg.failStage); }
+  catch (e) { out.failed = { error: String((e && e.message) || e) }; }
+
+  out.failStage = cfg.failStage;
+
+  const pre = document.createElement("pre");
+  pre.id = "rp-probe";
+  pre.textContent = encodeURIComponent(JSON.stringify(out));
+  document.body.appendChild(pre);
+  document.title = "PROBE_DONE";
+})();
+`;
+
+/**
  * The #users probe. Nine stages behind ONE boot, all of them driving the real
  * `renderUsers` and reading #users back.
  *
