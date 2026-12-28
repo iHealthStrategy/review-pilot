@@ -16,8 +16,14 @@ import { strict as assert } from "node:assert";
 import { readFile } from "node:fs/promises";
 
 import { buildTree, domGate, makeTree, mutate, runProbe } from "./dom-harness.mjs";
-import { RULESETS_401_PROBE, RULESETS_PROBE, RULESETS_SECTIONS_PROBE } from "./dom-probes.mjs";
+import {
+  RULESETS_401_PROBE,
+  RULESETS_PROBE,
+  RULESETS_SECTIONS_PROBE,
+  RULESETS_SEED_PROBE,
+} from "./dom-probes.mjs";
 import { C4XX, NOT_JSON, RULESETS_CFG, rulesetRoutes } from "./rulesets-fixture.mjs";
+import { usageRoutes } from "./usage-fixture.mjs";
 
 // The wording is asserted whole, not by `includes`: the subject comes from the
 // closed table and the tail from its autoRetry flag, and "稍后自动重试" here
@@ -25,6 +31,11 @@ import { C4XX, NOT_JSON, RULESETS_CFG, rulesetRoutes } from "./rulesets-fixture.
 const BAR_5XX = "项目必选规则加载失败:服务暂时不可用,点「重试」重新加载";
 const BAR_NOT_JSON = "项目必选规则加载失败:服务返回格式异常,点「重试」重新加载";
 const BAR_PREFIX = "项目必选规则加载失败:";
+
+// 真空态那一句,整句比对。片段比对(比如只找「还没有任何用户」)挡不住把它
+// 写进 ALL_INTRO —— 那种写法会让一次 500 也说出这句肯定句。
+const ALL_EMPTY_MSG =
+  "还没有任何用户的规则集。大家用 skill 跑过评审后会自动沉淀出第一个(默认私有),这里会按用户分组列出。";
 
 const trees = [];
 after(async () => {
@@ -559,6 +570,15 @@ test("a 500 on 全部用户规则集 keeps the heading and the explanation, drop
   // absent, so neither is rendered.
   assert.equal(s.adminFilter, false, "no filter box over absent data");
   assert.equal(s.adminList, false, "and no empty list container either");
+  // The sentence the vacant state prints must NOT turn up here. It is a
+  // positive claim — 还没有任何用户的规则集 —— and on this stage we do not know
+  // that; we only know the request failed. One assertion, two wrong ways to
+  // write it: putting the sentence inside ALL_INTRO, and letting the failure
+  // branch print it too.
+  assert.ok(
+    !s.all.text.includes(ALL_EMPTY_MSG),
+    "a failed load must not be reported as 真的一个都没有",
+  );
   // And it covers that section only.
   assert.equal(s.totalBars, 1, `one failure, one bar: ${JSON.stringify(s.barIds)}`);
   assert.ok(s.mine.tables >= 1, "我的规则集 still renders its table");
@@ -664,18 +684,26 @@ test("a 200 that really is empty still says so, on all three sections", async (t
   assert.equal(s.allTally, true, "and 0 个规则集 is a real count");
   assert.ok(s.all.headText.includes("0 个规则集"), s.all.headText);
   assert.equal(s.totalBars, 0, "and no bar is painted");
-  // Existing behaviour, FIXED here rather than improved: with all.length 0 the
-  // admin branch still renders the filter box and the list container, and
-  // renderAdminRulesets is never called, so the container stays an empty div
-  // that does not even say 没有匹配…。 That is bl_9e610ae3's sibling item, out
-  // of scope this round.
-  assert.equal(s.adminFilter, true);
-  assert.equal(s.adminList, true);
-  assert.equal(s.adminListFilled, false, "renderAdminRulesets was never called");
+  assert.deepEqual(s.all.bars, [], "nothing here is a failure");
+  // bl_897702b8-4da / fu_7ad06a0d. This stage used to render a filter box
+  // nothing could be typed into, sitting on top of a div that said nothing at
+  // all — renderAdminRulesets is not called with an empty list, so not even
+  // 没有匹配… appeared. All three now agree: no control, no container, and one
+  // sentence that says what is going on.
+  assert.equal(s.adminFilter, false, "零条数据上没有可筛的集合,不给筛选框");
+  assert.equal(s.adminList, false, "也不给一个什么都不说的空 div");
+  assert.equal(s.adminListFilled, false, "renderAdminRulesets is not called in this state");
+  assert.ok(s.all.text.includes(ALL_EMPTY_MSG), s.all.text);
+  // And only there. 我的规则集 and 社区规则集 have empty states of their own,
+  // with their own wording; this one must not leak across a section boundary.
+  assert.ok(!s.mine.text.includes(ALL_EMPTY_MSG), "not in 我的规则集");
+  assert.ok(!s.pub.text.includes(ALL_EMPTY_MSG), "not in 社区规则集");
   // What this case does NOT verify: whether `rulesOwnerSeed` gets cleared.
-  // Inside the probe it is "" from first render to last, so "cleared" and "not
-  // cleared" produce exactly the same observation; telling them apart needs a
-  // jump from the usage table, which is beyond this round.
+  // Inside this probe it is "" from first render to last, so "cleared" and
+  // "not cleared" produce exactly the same observation here. That proposition
+  // is held by the RULESETS_SEED_PROBE case below, which jumps in from the
+  // usage table with a seed actually set; the two are stated separately and
+  // on purpose.
 });
 
 test("each retry button really re-runs the render and brings all three back", async (t) => {
@@ -820,6 +848,14 @@ test("negative control: dropping 全部用户规则集's error brings the invent
   assert.equal(s.allTally, true, "0 个规则集 really does come back without the err");
   assert.deepEqual(s.all.bars, [], "and no bar is painted");
   assert.equal(s.totalBars, 0);
+  // Since the vacant state got its own sentence, the lie this control catches
+  // is no longer just an invented number: a 500 now also prints 还没有任何用户
+  // 的规则集 in plain words. Harder to spot by eye than 0 个规则集 was, which
+  // is exactly why the assertion is here and not left to the count alone.
+  assert.ok(
+    s.all.text.includes(ALL_EMPTY_MSG),
+    "without the err a failed load is stated as 真的一个都没有",
+  );
   assert.equal(s.renderThrew, undefined, "the mutated page does not even fail loudly");
 });
 
@@ -831,10 +867,12 @@ test("negative control: dropping 全部用户规则集's error brings the invent
 const M_A3 = {
   file: (tree) => tree.buildMjs,
   // The line alone is not unique — renderUsage's projectSection and
-  // runsSection open with the same guard — so the needle carries the line
-  // below it, which names this section's own error variable (t_21ae9f97).
-  needle: '          if (!admin) return "";\n          // 标题和那段制度说明都留着',
-  replacement: "          // 标题和那段制度说明都留着",
+  // runsSection open with the same guard — so the needle carries the first
+  // line of the comment below it, whose 「失败态与真空态」 occurs nowhere else
+  // in build.mjs (t_21ae9f97).
+  needle:
+    '          if (!admin) return "";\n          // 标题和那段制度说明在失败态与真空态下都留着:',
+  replacement: "          // 标题和那段制度说明在失败态与真空态下都留着:",
 };
 
 test("negative control: without the render gate a non-admin sees the admin section", async (t) => {
@@ -851,7 +889,14 @@ test("negative control: without the render gate a non-admin sees the admin secti
   const s1 = r.result.s1;
   assert.equal(s1.error, undefined, `s1 threw: ${s1.error}`);
   assert.equal(s1.all.head, true, "the heading really does appear for a member");
-  assert.equal(s1.adminList, true, "and so does the list container");
+  // The REQUEST gate is still in place, so `all` is [] and the section lands
+  // in its vacant branch: no list container at all. The container is
+  // therefore no longer what shows the leak — the sentence below it is.
+  assert.equal(s1.adminList, false, "the vacant branch renders no container");
+  assert.ok(
+    s1.all.text.includes(ALL_EMPTY_MSG),
+    "a member is being shown this section's own empty state: the render gate is gone",
+  );
   // Measured, and it corrects what the design稿 predicted: the byte comparison
   // across stages stays GREEN under this mutation. The REQUEST gate is still
   // in place, so ?scope=all is never issued, `allErr` is never set, and the
@@ -903,6 +948,16 @@ test("negative control: without the request gate a member's page asks for ?scope
     r.seen.filter((e) => e.includes("scope=all")).length > 0,
     "the request really does go out now",
   );
+  // Measured, and it is a genuine change of behaviour this round, not a
+  // restatement: before the two gates were collapsed into one `allReady`,
+  // THIS line was red. `all` came back with two entries, `if (all.length)`
+  // was true, allSection had returned "" because !admin, and the tail's
+  // filter.value threw "Cannot set properties of null (setting 'value')" —
+  // silently, since nothing asserted renderThrew here. Reading the same
+  // allReady in both places removes the path rather than guarding it.
+  //
+  // 它守的是「两处判据同源」,不是请求闸 —— 请求闸由上面那条 seen 断言守。
+  assert.equal(s1.renderThrew, undefined, "a mismatch between the two gates must not throw");
 });
 
 /** Mutation M-A5-all: the third NEW write point. */
@@ -923,4 +978,180 @@ test("negative control: 全部用户规则集's wording as innerHTML executes th
   assert.ok(s.all.probeEls >= 1, "the server's wording really does become an element");
   assert.equal(s.mine.probeEls, 0, "and only in its own section");
   assert.equal(s.pub.probeEls, 0);
+});
+
+/**
+ * Mutation M-E1: the vacant branch goes, the ternary collapses back to
+ * ALL_BODY. The page then paints the dead filter box and the empty div again
+ * on a genuinely empty 200 — the whole point of this round.
+ */
+const M_E1 = {
+  file: (tree) => tree.buildMjs,
+  needle: "            + ALL_INTRO + (allReady ? ALL_BODY : ALL_EMPTY);",
+  replacement: "            + ALL_INTRO + ALL_BODY;",
+};
+
+test("negative control: without the vacant branch the dead filter box comes back", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await runSections(gate.chrome, "rs_me1", M_E1);
+
+  assert.equal(r.done, true, `the control's own run must finish too (title=${r.title}, error=${r.error})`);
+  const s = r.result.s20;
+  assert.equal(s.error, undefined, `s20 threw: ${s.error}`);
+  assert.equal(s.adminFilter, true, "the filter box over zero rows really does come back");
+  assert.equal(s.adminList, true, "and the container that says nothing");
+  assert.equal(s.adminListFilled, false, "still nothing written into it");
+  assert.ok(!s.all.text.includes(ALL_EMPTY_MSG), "and the sentence is gone");
+});
+
+/**
+ * Mutation M-E3: the vacant sentence is written into ALL_INTRO instead of into
+ * its own branch. The vacant state then looks right — which is the trap — and
+ * the FAILURE state starts claiming nobody has a ruleset.
+ */
+const M_E3 = {
+  file: (tree) => tree.buildMjs,
+  needle: "保存后对该规则集的所有使用者立即生效。</p>",
+  replacement:
+    "保存后对该规则集的所有使用者立即生效。还没有任何用户的规则集。大家用 skill 跑过评审后会自动沉淀出第一个(默认私有),这里会按用户分组列出。</p>",
+};
+
+test("negative control: the vacant sentence inside ALL_INTRO makes a 500 claim 真的一个都没有", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await runSections(gate.chrome, "rs_me3", M_E3);
+
+  assert.equal(r.done, true, `the control's own run must finish too (title=${r.title}, error=${r.error})`);
+  const s13 = r.result.s13;
+  assert.equal(s13.error, undefined, `s13 threw: ${s13.error}`);
+  // The vacant stage still reads right — the mutation is invisible there, and
+  // that is precisely why the failure stage has to be the one asserted.
+  assert.ok(r.result.s20.all.text.includes(ALL_EMPTY_MSG), "s20 still looks correct");
+  assert.ok(
+    s13.all.text.includes(ALL_EMPTY_MSG),
+    "the failure state now prints the vacant sentence, under its own error bar",
+  );
+  assert.deepEqual(s13.all.bars, ["rulesets-all-error"], "bar and claim on the same screen");
+});
+
+// ---------------------------------------------------------------------------
+// rulesOwnerSeed, driven by a real jump from the usage table. Its own probe
+// and its own run: see RULESETS_SEED_PROBE for why neither half can be folded
+// into the sections run.
+
+async function runSeed(chrome, tag, mutation) {
+  const tree = await makeTree(tag);
+  trees.push(tree);
+  if (mutation) await mutate(mutation.file(tree), mutation.needle, mutation.replacement);
+  const html = await readFile(await buildTree(tree), "utf8");
+  const seen = [];
+  const r = await runProbe({
+    chrome,
+    html,
+    probe: RULESETS_SEED_PROBE,
+    cfg: RULESETS_CFG,
+    // rulesets-fixture registers no /api/usage route at all, and #usage is
+    // where this jump starts. The four usage endpoints come straight from
+    // usage-fixture rather than from a second copy here: SKILL_ROW's
+    // rulesOwned is 6, which is what makes the 规则贡献 cell a link for an
+    // admin in the first place.
+    routes: { ...rulesetRoutes(seen), ...usageRoutes() },
+    hash: "#rp_session=TOKA",
+    // Two rounds, three renders each, behind one boot, plus the page's own
+    // polling. The default 8000 is sized for a single render.
+    budget: 32000,
+  });
+  return { ...r, seen };
+}
+
+let seedRun = null;
+const getSeed = (chrome) => (seedRun ??= runSeed(chrome, "rs_seed", null));
+
+/**
+ * Both halves' premises, asserted as data. Without these, "the filter came up
+ * empty" could just as well mean "the link was never there" or "the click did
+ * nothing", and the failure half in particular would decay into "" === "".
+ */
+function seedRound(r, half) {
+  assert.equal(r.done, true, `probe did not finish (title=${r.title}, error=${r.error})`);
+  assert.deepEqual(r.unmatched, [], "the page asked for a route the stub server does not serve");
+  assert.equal(r.result.booted, true, "the page never finished booting");
+  const o = r.result.rounds[half];
+  assert.ok(o, `${half}: no round reported`);
+  assert.equal(o.error, undefined, `${half}: ${o.error}`);
+  assert.equal(o.linkFound, true, `${half}: the 规则贡献 link never rendered in #usage`);
+  assert.equal(o.navFailed, undefined, `${half}: the click did not reach #rulesets (${o.navHash})`);
+  assert.equal(o.timedOut, undefined, `${half}: the render the click triggered never settled`);
+  assert.ok(o.clicked && o.clicked.length > 0, `${half}: the link carries no data-rules-of value`);
+  return o;
+}
+
+test("a vacant admin render answers the jump, and does not leave the seed behind", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const o = seedRound(await getSeed(gate.chrome), "vacant");
+
+  // The proposition with teeth: what a user actually finds in the filter box
+  // on the next successful render. 全库一个都没有 has already answered 那个人
+  // 名下有哪些, so the intent is spent and must not come back.
+  assert.equal(o.filterValue, "", "the jump's intent survived a render that already answered it");
+  // Cross-check, weaker on purpose and stated separately: the variable itself.
+  // This one reads the implementation; the one above reads the behaviour.
+  assert.equal(o.seedAfter, "", "rulesOwnerSeed was not cleared");
+});
+
+test("a failed admin render does not eat the jump: the seed survives to the next one", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const o = seedRound(await getSeed(gate.chrome), "failed");
+
+  assert.equal(o.filterValue, o.clicked, "a single failed load swallowed the jump");
+  assert.equal(o.seedAfter, o.clicked, "rulesOwnerSeed was cleared by a render that answered nothing");
+});
+
+/** Mutation M-E4: the seed is cleared unconditionally, failures included. */
+const M_E4 = {
+  file: (tree) => tree.buildMjs,
+  // Unique by construction. Do NOT anchor on `rulesOwnerSeed = "";` — that
+  // substring also occurs in its `let` declaration, and mutate() requires
+  // exactly one occurrence (t_1be6e66f).
+  needle: "        if (admin && !allErr) {",
+  replacement: "        if (admin) {",
+};
+
+test("negative control: clearing the seed unconditionally eats the jump on a failure", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await runSeed(gate.chrome, "rs_me4", M_E4);
+  const o = seedRound(r, "failed");
+
+  assert.equal(o.filterValue, "", "the failed round really does lose the jump under this mutation");
+  assert.equal(o.seedAfter, "");
+  // And the vacant half cannot see it: both implementations clear there, which
+  // is why one round would not have been enough.
+  assert.equal(r.result.rounds.vacant.filterValue, "", "the vacant half stays green: it is blind to this");
+});
+
+/** Mutation M-E5: the clearing is hung back on the readiness gate. */
+const M_E5 = {
+  file: (tree) => tree.buildMjs,
+  needle: "        if (admin && !allErr) {",
+  replacement: "        if (allReady) {",
+};
+
+test("negative control: hanging the clearing back on the readiness gate strands the seed", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await runSeed(gate.chrome, "rs_me5", M_E5);
+  const o = seedRound(r, "vacant");
+
+  assert.equal(o.filterValue, o.clicked, "the vacant round really does strand the seed under this mutation");
+  assert.equal(o.seedAfter, o.clicked);
+  // The mirror image of M-E4: the failed half keeps the seed either way.
+  assert.equal(
+    r.result.rounds.failed.filterValue,
+    r.result.rounds.failed.clicked,
+    "the failed half stays green: it is blind to this",
+  );
 });

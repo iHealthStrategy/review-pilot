@@ -380,10 +380,14 @@ test("renderRulesets reads all four of its endpoints through api(), none through
   const body = src.slice(i, src.indexOf("\n      // --- Token usage", i));
   assert.ok(body.length > 0, "renderRulesets' body was sliced");
   assert.doesNotMatch(body, /load\("\/api\/rulesets/, "no swallowing fallback is left");
-  // Unlike renderUsage's four, these stay [] rather than null — they have two
-  // shared downstream readers ([...mine, ...pub, ...all] and if (all.length))
-  // for which [] is simply the right value. What makes that safe is the
-  // err-first return in each section function, which the next test pins.
+  // Unlike renderUsage's four, these stay [] rather than null — the one
+  // downstream reader that works off [] itself ([...mine, ...pub, ...all])
+  // spreads zero entries, which is simply the right value. The other reader,
+  // the admin section's "is there anything to filter", is no longer an
+  // `if (all.length)` taking [] as evidence: it is `allReady`, which reads
+  // admin, allErr and all.length as three separate facts. What makes the []
+  // safe is the err-first return in each section function, which the next
+  // test pins.
   assert.match(body, /let mine = \[\], mineErr = null;/);
   assert.match(body, /let pub = \[\], pubErr = null;/);
   assert.match(body, /let all = \[\], allErr = null;/);
@@ -405,6 +409,32 @@ test("renderRulesets reads all four of its endpoints through api(), none through
   // from the first within a single render.
   assert.match(body, /const admin = isAdmin\(\);/);
   assert.equal(body.split("isAdmin()").length - 1, 1, "the local `admin` is the only reader");
+  // 「这一节有东西可筛吗」定义一次、被读两次:allSection 的三元,和末尾那道
+  // 取 #rs-admin-filter 的闸。两处隔着一百行,共用一个名字是它们唯一的联系 ——
+  // 任一处换回 all.length,这两条就红。
+  //
+  // 计数前先把整行注释滤掉(同 sliceArrow 的理由,只是这里自己滤):上面那段
+  // body 是带注释的切片,而这个常量的存在理由本身就写在注释里、按名字提了好
+  // 几次。连注释一起数出来的那个数字,改一句话就会变,挡不住任何东西。
+  const code = body.split("\n").filter((l) => !l.trim().startsWith("//")).join("\n");
+  assert.equal(code.split("const allReady = ").length - 1, 1, "allReady is defined once");
+  assert.equal(code.split("allReady").length - 1, 3, "one definition, exactly two readers");
+  // 它只守源码形状。真正的运行时守护在 dom-rulesets.test.mjs 的 M_A4 那条
+  // renderThrew 断言上:两处判据一旦不同源,末尾那个 filter.value 会当场抛。
+});
+
+test("negative control: inlining the second allReady read turns the above red", async () => {
+  // In memory, no browser: the assertion under test is a source assertion, so
+  // its control can be one too (same shape as the mineSection control below).
+  const src = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
+  const i = src.indexOf("async function renderRulesets() {");
+  const body = src.slice(i, src.indexOf("\n      // --- Token usage", i));
+  const code = body.split("\n").filter((l) => !l.trim().startsWith("//")).join("\n");
+  const guard = "          if (allReady) {\n";
+  assert.equal(code.split(guard).length - 1, 1, "exactly one occurrence to inline");
+  const mutated = code.replace(guard, "          if (all.length > 0) {\n");
+  assert.equal(mutated.split("const allReady = ").length - 1, 1, "the definition is untouched");
+  assert.notEqual(mutated.split("allReady").length - 1, 3, "losing a reader must be visible");
 });
 
 test("each #rulesets section returns its bar BEFORE it reads a length", async () => {

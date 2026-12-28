@@ -1654,3 +1654,122 @@ export const USAGE_401_PROBE = `
   document.title = "PROBE_DONE";
 })();
 `;
+
+/**
+ * rulesOwnerSeed, all three of its states, driven from the usage table.
+ *
+ * A third probe rather than two more fields on RULESETS_SECTIONS_PROBE: that
+ * run is reused by M_A2B / M_A3 / M_A4, so widening it drags three negative
+ * controls along for a reading none of them is about (same reason the 401 one
+ * is separate).
+ *
+ * The seed is written by the 规则贡献 link's onclick in #usage and consumed at
+ * the very end of renderRulesets. Telling "cleared", "cleared unconditionally"
+ * and "never cleared" apart needs all three of:
+ *
+ *  (1) The jump has to be a REAL click. The anchor's href is "#rulesets", so
+ *      the click itself already triggers exactly one render (onclick writes
+ *      the seed, hashchange reaches showView, showView calls renderRulesets).
+ *      This probe must NOT call renderRulesets of its own here: that first
+ *      render already consumes the seed, and the "" a second one would read
+ *      is the same "" under all three implementations (t_4d67622e).
+ *  (2) Two rounds, a vacant one and a failed one. Only the vacant half can see
+ *      "never cleared"; only the failed half can see "cleared unconditionally".
+ *  (3) An observation round AFTER each: stage back to healthy, render once by
+ *      hand (the seed has settled by then, so there is nothing left to
+ *      pollute) and read the value a user would actually find in the filter
+ *      box. That reading is about behaviour; seedAfter, read straight off the
+ *      variable, is the weaker cross-check.
+ *
+ * Every premise is reported as DATA (linkFound / navHash / navFailed /
+ * timedOut), so a premise that stops holding shows up as a named red rather
+ * than as a timeout nobody can read (r_14890292).
+ *
+ * Stages are set out loud with /__probe/stage?s=N (r_a8a24674), and each round
+ * goes back to stage 1 before touching #usage: the usage fixture fails its own
+ * endpoints on stage 13, and stage 20 empties the root one, neither of which
+ * belongs in this judgement.
+ *
+ * Nothing in here assigns to a page variable — rulesOwnerSeed is only ever
+ * READ (r_7b2f33ca).
+ *
+ * No backtick and no dollar-brace anywhere in here (t_79bb71ba).
+ */
+export const RULESETS_SEED_PROBE = `
+(async () => {
+  const out = { rounds: {} };
+  const until = async (pred, ms) => {
+    const t0 = Date.now();
+    for (;;) {
+      try { if (pred()) return true; } catch (e) {}
+      if (Date.now() - t0 > ms) return false;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  };
+
+  out.rejections = [];
+  window.addEventListener("unhandledrejection", (e) => {
+    out.rejections.push(String((e && e.reason && e.reason.message) || (e && e.reason) || e));
+  });
+
+  // The 全部用户规则集 slice only, same rule as the sections probe: a
+  // whole-page search cannot tell this section's wording from a neighbour's.
+  const allText = () => {
+    const root = document.querySelector("#rulesets");
+    const kids = Array.prototype.slice.call(root.children);
+    let i = -1;
+    for (let k = 0; k < kids.length; k++) {
+      const el = kids[k];
+      if (el.tagName === "H3" && el.textContent.indexOf("全部用户规则集") === 0) { i = k; break; }
+    }
+    if (i < 0) return "";
+    let text = kids[i].textContent;
+    for (let k = i + 1; k < kids.length && kids[k].tagName !== "H3"; k++) text += kids[k].textContent;
+    return text;
+  };
+
+  const round = async (name, target, settled) => {
+    const o = {};
+    try {
+      // Healthy stage first, so the usage table itself is never the variable.
+      await fetch("/__probe/stage?s=1");
+      location.hash = "usage";
+      o.linkFound = await until(() => !!document.querySelector("#usage [data-rules-of]"), 8000);
+      if (!o.linkFound) { out.rounds[name] = o; return; }
+      // Only now does #rulesets become the stage under judgement.
+      await fetch("/__probe/stage?s=" + target);
+      const a = document.querySelector("#usage [data-rules-of]");
+      o.clicked = a.getAttribute("data-rules-of");
+      a.click();
+      const navOk = await until(() => location.hash.indexOf("rulesets") >= 0, 4000);
+      o.navHash = location.hash;
+      if (!navOk) { o.navFailed = true; out.rounds[name] = o; return; }
+      // Waited on a terminal state of the page, never on a guessed delay. The
+      // seed block is the last thing renderRulesets does and it is synchronous
+      // after the innerHTML, so once the predicate holds it has already run.
+      if (!(await until(settled, 8000))) o.timedOut = true;
+      o.seedAfter = rulesOwnerSeed;
+      // The observation round.
+      await fetch("/__probe/stage?s=1");
+      await renderRulesets();
+      const f = document.getElementById("rs-admin-filter");
+      o.filterValue = f ? f.value : null;
+    } catch (e) { o.error = String((e && e.message) || e); }
+    out.rounds[name] = o;
+  };
+
+  try { out.booted = await until(() => me !== null, 8000); }
+  catch (e) { out.boot = String((e && e.message) || e); }
+
+  await round("vacant", 20, () =>
+    !document.getElementById("rs-admin-filter")
+    && allText().indexOf("还没有任何用户的规则集") >= 0);
+  await round("failed", 13, () => !!document.getElementById("rulesets-all-error"));
+
+  const pre = document.createElement("pre");
+  pre.id = "rp-probe";
+  pre.textContent = encodeURIComponent(JSON.stringify(out));
+  document.body.appendChild(pre);
+  document.title = "PROBE_DONE";
+})();
+`;

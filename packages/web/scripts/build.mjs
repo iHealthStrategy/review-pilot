@@ -1312,6 +1312,11 @@ const html = `<!doctype html>
           [ownerOf(r), r.name, r.projectLabel, r.project].some((v) =>
             String(v || "").toLowerCase().includes(needle));
         const shown = all.filter(matches);
+        // 这一句只服务一种语义:筛选确实没筛着。all 为空在交互期到不了这里 ——
+        // 那时 allReady 为假,#rs-admin-list 根本不渲染,上面那句 if (!box) return
+        // 先返回了。宁可让一条路结构上不可达,也不要先造一条可达路径再写代码挡
+        // 它(理由与 projectRulesSection 上方那段同源):后者会留一支谁读都得重
+        // 推一遍的死码。
         if (!shown.length) {
           box.innerHTML = \`<p class="muted">没有匹配「\${esc(q)}」的规则集。</p>\`;
           return;
@@ -1643,20 +1648,45 @@ const html = `<!doctype html>
         const ALL_BODY =
           "\\n                 " + \`<input id="rs-admin-filter" style="max-width:320px;margin-bottom:10px" placeholder="按用户 / 规则集 / 项目筛选" />\`
           + "\\n                 " + \`<div id="rs-admin-list"></div>\`;
+        // 真空态的那一句。前导换行加 17 个空格与 ALL_INTRO / ALL_BODY 同源,
+        // 同样是「输出」而不是本文件的缩进(写成转义常量的理由见 MINE_HEAD)。
+        const ALL_EMPTY =
+          "\\n                 " + \`<p class="muted">还没有任何用户的规则集。大家用 skill 跑过评审后会自动沉淀出第一个(默认私有),这里会按用户分组列出。</p>\`;
         // 失败态的标题:仍然说这一节是什么、给谁看,只是没有了那个数。
         const ALL_HEAD_ERR =
           \`<h3 style="margin-top:26px">全部用户规则集 <span class="muted">仅管理员</span></h3>\`;
+        // 这一节到底有没有「可以筛的东西」。定义一处,读两处:allSection 用它
+        // 决定渲不渲染筛选框与列表容器,renderRulesets 末尾用它决定去不去取那
+        // 个 #rs-admin-filter。两处隔着一百行,共用一个名字是它们唯一的联系 ——
+        // 各写一份表达式的话,末尾那个 getElementById 不炸就只是巧合。实测过:
+        // 收成一个名字之前,请求闸与渲染闸一失配,末尾那句 filter.value 当场抛
+        // TypeError;收成一个名字之后,那条路结构上不存在了。
+        const allReady = admin && !allErr && all.length > 0;
         const allSection = () => {
           // 非管理员走这里,输出零字节。err 分支一律排在它后面:把「你不是管理
           // 员」画成一条 403 错误条,是本轮最不该出现的写法。
           if (!admin) return "";
-          // 标题和那段制度说明都留着:它们讲的是这一节是什么、给谁看、怎么用,
-          // 列表没载到的时候每一句仍然成立、仍然值得读(r_81b26342 的情形一)。
-          // 掉的是「· N 个规则集」—— 手上没有数据时任何数字都是编的。顺序固定:
-          // 说明在上,错误条在下。#rs-admin-filter 与 #rs-admin-list 都不渲染:
-          // 一个筛不出东西的输入框和一个空 div 比没有更难读。
+          // 标题和那段制度说明在失败态与真空态下都留着:它们讲的是这一节
+          // 是什么、给谁看、怎么用,列表没载到、或者全库真的一个都没有的时候,
+          // 每一句仍然成立、仍然值得读(r_81b26342 的情形一)。差别只在那个数:
+          // 失败态里掉的是「· N 个规则集」—— 手上没有数据时任何数字都是编的;
+          // 真空态把它留着,0 是真数,不是编的。顺序固定:说明在上,错误条在下。
+          // 两档都不渲染 #rs-admin-filter 与 #rs-admin-list,但理由不是同一条:
+          // 失败态是筛不出东西 —— 数据没到,筛选器对着空气;真空态是没有可筛的
+          // 集合 —— 「从一堆里挑出几个」这个动作在零条上根本不成立。正面判据只
+          // 有一条,就是上面那个 allReady:真的有东西可筛才给筛选器,失败与真空
+          // 都是它的补集。
+          // 另:ALL_INTRO 末句讲「查看规则」看全文、「编辑」以管理员身份修改,
+          // 而这两档屏幕上并没有对应按钮。与失败态同判决,本轮不改那段文案。
           if (allErr) return ALL_HEAD_ERR + ALL_INTRO + jobsErrorBarHtml("rulesets-all");
-          return \`<h3 style="margin-top:26px">全部用户规则集 <span class="muted">仅管理员 · \${all.length} 个规则集</span></h3>\` + ALL_INTRO + ALL_BODY;
+          // !admin 与 allErr 都已经在上面返回过了,剩下的两档由 allReady 分:真
+          // 的有东西可筛 → 筛选框加列表容器;没有 → 那一句空态文案。空态句归这
+          // 里而不是 renderAdminRulesets,是为了让 #rulesets 四节收敛成同一条规
+          // 则:标题 + 制度说明 + (错误条 | 空态句 | 数据)。projectRulesSection /
+          // mineSection / pubSection 今天已经是这个形状;renderAdminRulesets 只
+          // 管「筛选确实无结果」那一种空。
+          return \`<h3 style="margin-top:26px">全部用户规则集 <span class="muted">仅管理员 · \${all.length} 个规则集</span></h3>\`
+            + ALL_INTRO + (allReady ? ALL_BODY : ALL_EMPTY);
         };
         document.querySelector("#rulesets").innerHTML =
           orchestrator
@@ -1705,10 +1735,12 @@ const html = `<!doctype html>
         //
         // projectRulesets 是 null,因为它作为参数交给 projectRulesSection,一个
         // null 在那里会当场炸,而那正是唯一可能读错它的地方。
-        // 这三个是 [],因为它们有两个共享的下游:下面这行展开,和再下面那个
-        // if (all.length)。[] 在这两处恰好就是对的值 —— 展开出零个,长度为 0,
-        // 管理员列表不会拿我们没有的数据去建。换成 null,这两行就得各加一道
-        // 判空,而那两道判空今天一道都不需要。
+        // 这三个是 [],因为真正靠 [] 本身工作的下游只剩一个:下面这行展开 ——
+        // 展开出零个,正是对的值。换成 null,这一行就得加一道判空,而今天不
+        // 需要。另一个下游(管理员那节渲不渲染筛选器与列表容器)已经换成
+        // allReady:它不再把 [] 当证据,而是分别读 admin、allErr、all.length
+        // 三个量 —— 就是上面「两副面孔,不再共用一个 [] 当证据」那条判决本来
+        // 就该覆盖、先前漏掉的那一处。
         // 让这件事安全的不是 [] 本身,是每个 section 函数都在读 .length 之前先
         // 返回错误条 —— 空数组到不了任何一个会把它误读成「真的一个都没有」的
         // 读者手里。build.test.mjs 有一条位置断言钉住这个顺序。
@@ -1756,15 +1788,24 @@ const html = `<!doctype html>
         wrapTables(document.querySelector("#rulesets"));
         addCopyButtons(document.querySelector("#rulesets"));
         bindCopyButtons(document.querySelector("#rulesets"));
-        // 失败态下这里自然为假(all 是 []),于是 rulesOwnerSeed 不会被清空,
-        // 从用量表跳过来的那个筛选意图会穿过这次失败、留到下一次成功渲染才生效。
-        // 这是想要的:跳转意图不该被一次加载失败吃掉。
-        if (all.length) {
-          const filter = document.getElementById("rs-admin-filter");
-          filter.value = rulesOwnerSeed; // set by a jump from the usage table
+        // 判据是「这次渲染有没有把答案交出去」,不是「列表里有没有东西」。
+        // 失败态一个答案都没给出来,seed 留着:从用量表跳过来的那个筛选意图不该
+        // 被一次加载失败吃掉,它会穿过这次失败、到下一次成功渲染才生效。成功态
+        // 即使是 0 条也已经把话说全了 ——「全库一个都没有」同时回答了「那个人名
+        // 下有哪些」—— 所以照清。
+        // 清除只写这一句。「失败时保留」是它的补集,不另写一句:补集不写出来,
+        // 下一个人才不会去「补全」它。
+        if (admin && !allErr) {
+          const seed = rulesOwnerSeed; // set by a jump from the usage table
           rulesOwnerSeed = "";
-          filter.oninput = () => renderAdminRulesets(all, filter.value, byId);
-          renderAdminRulesets(all, filter.value, byId);
+          // filter 不判空:它在不在 DOM 里,跟进不进这个 if,读的是同一个
+          // allReady。判空只会把一条已经不存在的路再挡一遍。
+          if (allReady) {
+            const filter = document.getElementById("rs-admin-filter");
+            filter.value = seed;
+            filter.oninput = () => renderAdminRulesets(all, filter.value, byId);
+            renderAdminRulesets(all, filter.value, byId);
+          }
         }
       }
 

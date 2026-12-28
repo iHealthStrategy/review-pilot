@@ -1,23 +1,41 @@
 /**
- * One-off proof that this round left the #rulesets SUCCESS path byte-identical.
+ * Byte-level comparison of #rulesets against a baseline commit — a MANUAL
+ * tool, re-based every round, not a fixed proof of one round's result.
  *
  * Run it by hand:   node test/baseline-rulesets.mjs
+ *          or:      RP_BASELINE=<sha> node test/baseline-rulesets.mjs
  *
  * What it does: extracts the baseline commit with `git archive`, runs the REAL
  * build in that tree, and drives the SAME probe and the SAME stub routes
  * against both builds. The stub lives in this directory, not in either tree,
  * so both versions see exactly the same responses. Then it compares
- * `#rulesets`'s innerHTML, byte for byte, where the two versions must agree:
+ * `#rulesets`'s innerHTML, byte for byte.
  *
- *   admin,     stage 1  — all four loads healthy
- *   admin,     stage 20 — the three scopes answer a 200 that really IS empty
- *                         (还没有规则集 / 社区暂无公开规则集 / 0 个规则集 are
- *                         all TRUE here, and this round does not touch them)
- *   non-admin, stage 1  — the admin section is absent either way
+ * WHICH STAGES GO IN WHICH LIST IS PART OF EACH ROUND'S WORK. Whoever touches
+ * #rulesets re-sorts `compare` and `notEqual` to match what their round meant
+ * to change, re-points BASELINE at the commit they started from, and runs it;
+ * the output belongs in that round's report. A stage left in `compare` after a
+ * round deliberately changed it fails on `assert.equal` and reads exactly like
+ * a regression, which is worse than useless.
  *
- * Only those. The failure stages are the point of the round and the baseline
- * swallows them through `load()`'s fallback, so they must NOT agree —
- * asserted below, or the comparisons above would be proving nothing.
+ * As it stands (bl_897702b8-4da, the admin vacant state):
+ *
+ *   MUST AGREE
+ *     admin,     stage 1  — all four loads healthy, data in every section
+ *     non-admin, stage 1  — the admin section is absent either way
+ *
+ *   MUST DIFFER
+ *     admin, stage 11 / 13 — bl_9e610ae3: the baseline swallowed the failure
+ *                            through `load()`'s fallback and printed an empty
+ *                            state; now it paints a bar
+ *     admin, stage 20      — THIS round: a genuinely empty 200 used to render a
+ *                            dead filter box over an empty div, and now renders
+ *                            one sentence instead. 还没有规则集 and 社区暂无公开
+ *                            规则集 are untouched; so is 「· 0 个规则集」, which
+ *                            is a real count
+ *
+ * The MUST DIFFER half is not decoration: without it the comparisons above
+ * would be proving nothing.
  *
  * Whitespace is why this exists at all. Three runs of "newline + N spaces" in
  * the old concatenation were OUTPUT, not source indentation, and this round
@@ -26,7 +44,7 @@
  * `npm test` notices — this script is the only thing that would.
  *
  * NOT a `*.test.mjs`, on purpose, and that is a judgement rather than an
- * oversight (r_1f58c26c (3)):
+ * oversight (r_1f58c26c (3)) — unchanged by its promotion to a standing tool:
  *   - it pins a literal commit sha, so it turns red the day that commit is
  *     garbage-collected or the history is rewritten — a resident case that
  *     fails for a reason unrelated to the code is worse than no case;
@@ -35,9 +53,10 @@
  * The RESIDENT guards for the success path are in `test/dom-rulesets.test.mjs`:
  * "premise: all three ruleset scopes render for an admin, and each is asked
  * once", "a 200 that really is empty still says so, on all three sections" and
- * "a non-admin never sees the admin section". This script is the one-off
- * byte-level confirmation on top of them; its result belongs in the round's
- * report, and it stays here so anyone can re-run it.
+ * "a non-admin never sees the admin section". This script is the byte-level
+ * confirmation on top of them: those cases read named facts off the page, and
+ * a stray space inside MINE_HEAD / ALL_INTRO / ALL_BODY / ALL_EMPTY is not one
+ * of them.
  */
 import { strict as assert } from "node:assert";
 import { execFile } from "node:child_process";
@@ -128,11 +147,11 @@ async function main() {
 
     const base = await probeOf(chrome, baseWeb, `baseline ${BASELINE}`);
     const head = await probeOf(chrome, WEB_ROOT, "head");
-    compare(base, head, ["s1", "s20"], "admin");
+    compare(base, head, ["s1"], "admin");
 
-    // The reverse assertion, without which the two lines above prove nothing:
+    // The reverse assertion, without which the line above proves nothing:
     // on a failure the baseline swallowed the error and printed the empty
-    // state, and that is exactly what this round changed.
+    // state, and that is what bl_9e610ae3 changed.
     for (const stage of ["s11", "s13"]) {
       assert.notEqual(
         norm(head.result[stage].html),
@@ -147,11 +166,28 @@ async function main() {
       );
     }
 
+    // Stage 20 differs too, but for a different reason and with a different
+    // shape, so it gets its own line rather than joining the loop above: that
+    // loop's log is about a failure that stopped lying, and this one is about
+    // a dead control that went away. One log line saying both would be saying
+    // neither.
+    assert.notEqual(
+      norm(head.result.s20.html),
+      norm(base.result.s20.html),
+      "s20 is identical to the baseline — the vacant state was not changed",
+    );
+    console.log(
+      `admin s20: differs, as intended (baseline adminFilter=${base.result.s20.adminFilter} ` +
+      `adminList=${base.result.s20.adminList} allTally=${base.result.s20.allTally}, ` +
+      `head adminFilter=${head.result.s20.adminFilter} adminList=${head.result.s20.adminList} ` +
+      `allTally=${head.result.s20.allTally})`,
+    );
+
     const baseM = await probeOf(chrome, baseWeb, `baseline ${BASELINE} (member)`, MEMBER);
     const headM = await probeOf(chrome, WEB_ROOT, "head (member)", MEMBER);
     compare(baseM, headM, ["s1"], "member");
 
-    console.log("OK: the #rulesets success path is byte-identical to " + BASELINE);
+    console.log("OK: every stage landed on the side of " + BASELINE + " it was meant to");
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }
