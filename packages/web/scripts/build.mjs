@@ -796,10 +796,55 @@ const html = `<!doctype html>
         document.getElementById("jobs-error-text").textContent = jobsErrorText(err, "jobs");
       }
 
+      // #detail's failure used to be indistinguishable from "nothing is open":
+      // load() swallowed the error, handed back null, and the panel was emptied
+      // -- the very same blank showView leaves on a view switch. On the 5s
+      // refresh() tick that meant an open task quietly vanished mid-read.
+      //
+      // The bar replaces the panel whole. Keeping the last good detail on
+      // screen under the bar for a 5xx (and replacing it only for a 4xx) is a
+      // real improvement and a larger change than this one -- it needs an
+      // ownership marker on the rendered detail so a bar from task A is not
+      // left over task B. It is its own pool item, not something skipped here.
       async function showJob(id) {
-        const job = await load("/api/jobs/" + id, null);
         const el = document.getElementById("detail");
-        if (!job) { el.innerHTML = ""; return; }
+        let job;
+        try {
+          // encodeURIComponent because the id comes off location.hash: a "?" or
+          // "#" in it would cut the request path short, and a space or a
+          // non-ASCII character would be left for the browser to guess at. It
+          // stops the request being built WRONG; it is not an injection guard
+          // (escaping on the way out is esc()'s job and is untouched). Server
+          // ids are [A-Za-z0-9_-] and pass through byte for byte.
+          // (Spelled without parentheses on purpose: build.test.mjs counts the
+          // literal f-e-t-c-h-( in the built page to keep api() the only HTTP
+          // gate, and that count does not strip comments.)
+          job = await api("/api/jobs/" + encodeURIComponent(id));
+        } catch (e) {
+          // api() already cleared the token and raised the login gate on a 401,
+          // so a banner would sit under the overlay saying nothing useful. The
+          // panel is also EMPTIED here, which the other sections do not do:
+          // what is on screen is the previous session's task -- its findings,
+          // its logs, its repo -- and whoever reaches this browser next must
+          // not be left reading it.
+          if (e && e.message === "unauthorized") { el.innerHTML = ""; return; }
+          console.error(e);                        // already redacted; see api()
+          // Built once, then only rewritten. showJob sits on the refresh()
+          // tick, so rebuilding the bar every 5s would take the retry button
+          // out from under a finger and put it out of a keyboard's reach.
+          if (!document.getElementById("job-detail-error")) {
+            el.innerHTML = jobsErrorBarHtml("job-detail");
+          }
+          // Wording AND handler are rewritten on every failure, including the
+          // ones that found the bar already up: open task A, fail, open task B,
+          // fail -- the guard above keeps A's bar, so A's id would stay captured
+          // in the old handler and "重试" would fetch the task the reader left.
+          // Retrying calls showJob(id) rather than refresh(): refresh() would
+          // also re-run the schedules and jobs loads, which did not fail.
+          document.getElementById("job-detail-error-text").textContent = jobDetailErrorText(e);
+          document.getElementById("job-detail-error-retry").onclick = () => showJob(id);
+          return;
+        }
         const findings = (job.findings || []).map((f) =>
           \`<li><span class="sev sev-\${esc(f.severity)}">[\${esc(f.severity)}]</span> <code>\${esc(f.filePath)}\${f.line ? ":" + esc(f.line) : ""}</code> — <b>\${esc(f.title)}</b><br/><span class="muted">\${esc(f.detail || "")}</span>\${f.suggestion ? "<br/>💡 " + esc(f.suggestion) : ""}</li>\`
         ).join("");

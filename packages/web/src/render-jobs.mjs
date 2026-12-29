@@ -249,6 +249,19 @@ function scanBranchErrorHtml(error) {
  *                ONCE; that is why `renderUsage` still has exactly three call
  *                sites and the case counting them did not have its threshold
  *                diluted by four identical callbacks.
+ *                `job-detail` is the THIRD true one (after `jobs` and
+ *                `schedules`, and those three are all of them), and it is
+ *                true for the same reason `jobs` is rather than by analogy
+ *                with it: `refresh()` ends on
+ *                `if (v === "tasks" && sub) showJob(sub)`, so an open task
+ *                detail is re-fetched on the same 5s tick as the list. The
+ *                same clock that keeps the promise for `jobs` keeps it here.
+ *                Said out loud rather than discovered later: on a 404 that
+ *                automatic retry can only 404 again, every five seconds,
+ *                until the reader leaves the view. Giving one kind a
+ *                different request rhythm is a behaviour change to a
+ *                skeleton thirteen sections share, and is deliberately not
+ *                made here.
  *                (Written down rather than left implicit: a bare `false` here
  *                reads as taste, and the next round would have no way to tell
  *                whether anybody had checked.)
@@ -290,6 +303,10 @@ function errorBarKind(kind) {
   }
   const table = {
     jobs: { subject: "任务列表", autoRetry: true },
+    // #detail, the open task's own panel. Its wording does NOT come from
+    // jobsErrorText below — see jobDetailErrorText for why this one endpoint
+    // keeps its 4xx detail off the screen.
+    "job-detail": { subject: "任务详情", autoRetry: true },
     tokens: { subject: "个人访问令牌", autoRetry: false },
     "project-rules": { subject: "项目必选规则", autoRetry: false },
     users: { subject: "用户列表", autoRetry: false },
@@ -302,7 +319,7 @@ function errorBarKind(kind) {
     "rulesets-public": { subject: "社区规则集", autoRetry: false },
     "rulesets-all": { subject: "全部用户规则集", autoRetry: false },
   };
-  // Built fresh on every call, deliberately. Twelve literal properties are not
+  // Built fresh on every call, deliberately. Thirteen literal properties are not
   // what this function costs, and hoisting it to module scope buys one shared
   // object every caller can rewrite -- the opposite of what a CLOSED table is
   // for. (A hoisted copy would have to be Object.freeze'd to stay closed, and
@@ -387,6 +404,53 @@ function jobsErrorText(err, kind) {
   // 4xx branch goes without one does not apply here.
   if (/^响应格式异常:/.test(msg)) return k.subject + "加载失败:服务返回格式异常" + tail;
   return k.subject + "加载失败:网络连接失败" + tail;
+}
+
+/**
+ * #detail's wording, and the one place on this page that does NOT pass a 4xx
+ * detail through to the reader.
+ *
+ * Why this endpoint and not the others: `GET /api/jobs/:id` answers a miss
+ * with `job not found: <id>` (rest-api.ts), so its 4xx detail is the id out
+ * of the reader's own URL, handed back. Measured against a real server, the
+ * body is `{"error":"job not found: no_such_job_123"}`. Two things follow.
+ * The reader learns nothing from it — the id is already in their address bar
+ * — and it is the one 4xx detail here whose bytes an outsider can choose, by
+ * sending someone a link. Neither is a hole on its own (the wording goes in
+ * as textContent, and `redactJobError` truncates), but nothing is bought by
+ * carrying it: for this endpoint the status code already says everything the
+ * reader can act on.
+ *
+ * So the WHOLE 4xx range answers from fixed local strings, and `err.message`
+ * is never interpolated. The only thing lifted out of it is the three-digit
+ * code, and that comes from the regex CAPTURE `(4\d\d)` rather than from a
+ * slice of the message — nothing but those three digits can reach the screen,
+ * whatever the server put after them.
+ *
+ * Everything that is not a 4xx falls through to `jobsErrorText(err,
+ * "job-detail")` unchanged: 5xx, a non-JSON 2xx and a network failure are
+ * already fixed strings carrying no server text, so there is nothing to
+ * improve on and one implementation keeps all thirteen sections saying the
+ * same thing in the same words.
+ *
+ * `new Error("unauthorized")` never gets here: showJob returns on it before
+ * painting a bar, as every section does.
+ */
+function jobDetailErrorText(err) {
+  // Through the closed table, not a literal: the subject is "任务详情" in
+  // exactly one place, and deleting the row makes this throw rather than
+  // quietly print "undefined加载失败".
+  const subject = errorBarKind("job-detail").subject;
+  const msg = err && err.message ? String(err.message) : "";
+  const m = /^HTTP (4\d\d)/.exec(msg);
+  if (!m) return jobsErrorText(err, "job-detail");
+  // 404 is the common one by far — a deleted task, or a mistyped id in a
+  // pasted link — and it is the only 4xx a reader can do anything about, so
+  // it gets the sentence that says what to try.
+  if (m[1] === "404") {
+    return subject + "加载失败:打不开这条任务,它可能已被删除,或链接里的任务 ID 不对";
+  }
+  return subject + "加载失败:请求被拒绝(HTTP " + m[1] + ")";
 }
 
 /**
@@ -570,6 +634,7 @@ export const INLINE_RENDER_FNS = [
   scanBranchErrorHtml,
   jobsErrorBarHtml,
   jobsErrorText,
+  jobDetailErrorText,
   makeOnceCache,
   elideSecret,
   installBlockHtml,
@@ -592,6 +657,7 @@ export {
   scanBranchErrorHtml,
   jobsErrorBarHtml,
   jobsErrorText,
+  jobDetailErrorText,
   makeOnceCache,
   elideSecret,
   installBlockHtml,

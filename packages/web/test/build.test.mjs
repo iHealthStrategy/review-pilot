@@ -735,7 +735,10 @@ test("every error-bar call site passes a literal kind", async () => {
   const src = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
   // The order is SOURCE order, and it is the point of the assertion: adding a
   // section is meant to be visible here. Reading down build.mjs: showJobsError,
-  // renderTokens, then #rulesets' four (projectRulesSection builds the
+  // showJob's catch (#detail, the open task's own panel — it sits between the
+  // two because the jobs list and the task detail are both inside view-tasks
+  // and the detail is rendered right after the list), renderTokens, then
+  // #rulesets' four (projectRulesSection builds the
   // project-rules bar; mineSection, pubSection and allSection each build their
   // own, all three defined just above the innerHTML write, and renderRulesets
   // writes all four wordings after it), then renderUsage's four, then
@@ -753,6 +756,7 @@ test("every error-bar call site passes a literal kind", async () => {
     [...src.matchAll(/jobsErrorBarHtml\(([^)]*)\)/g)].map((m) => m[1]),
     [
       '"jobs"',
+      '"job-detail"',
       '"tokens"',
       '"project-rules"',
       '"rulesets-mine"',
@@ -843,6 +847,81 @@ test("renderUsage has exactly three call sites, all of them a person", async () 
   assert.equal(all - defs, 3, "three call sites");
 });
 
+test("showJob builds its request path with encodeURIComponent, and real ids survive it", async () => {
+  // Source-level, because showJob lives inside build.mjs's template literal
+  // and cannot be imported. The runtime judgement is s6 in
+  // test/dom-job-detail.test.mjs, with M5 as its negative control.
+  const src = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
+  assert.match(src, /api\("\/api\/jobs\/" \+ encodeURIComponent\(id\)\)/);
+  // The id arrives off location.hash, where a "?" or a "#" would cut the
+  // request path short and ask the server for a DIFFERENT task. That is what
+  // this guards; escaping on the way out is esc()'s job and is untouched.
+  assert.doesNotMatch(
+    src,
+    /api\("\/api\/jobs\/" \+ id\)/,
+    "the raw concatenation on the detail path is gone",
+  );
+  // And it costs nothing for the ids the server actually issues: every one
+  // of them comes back byte-identical. Not asserted with encodeURIComponent
+  // on this side — a round trip through the function under discussion would
+  // be green however it behaved (r_a145da0e). The expected value is the
+  // input itself, which is the whole claim.
+  const SHAPE = /^[A-Za-z0-9_-]+$/;
+  for (const id of ["job_9", "job-9", "JOB9", "0", "a_b-C9", "job_01HXYZ_abc"]) {
+    assert.match(id, SHAPE, "premise: this is a real-looking id");
+    assert.equal(encodeURIComponent(id), id, `${id} would be rewritten on the way out`);
+  }
+  // The other half: the characters this is FOR really do change.
+  for (const id of ["job#frag", "job?x=1", "job/9", "任务 9"]) {
+    assert.doesNotMatch(id, SHAPE);
+    assert.notEqual(encodeURIComponent(id), id, `${id} passed through unchanged`);
+  }
+});
+
+test("#detail's bar is built once, and its wording goes in as text", async () => {
+  // Three properties of showJob's catch, all source-level; the runtime
+  // judgements are s1 / s2 / s7 in test/dom-job-detail.test.mjs with M1 / M3 /
+  // M6 as controls.
+  const src = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
+  const i = src.indexOf("async function showJob(");
+  assert.ok(i >= 0, "showJob still exists");
+  const end = src.indexOf('document.getElementById("task-form")', i);
+  assert.ok(end > i, "the end anchor must be found — a miss silently slices to EOF");
+  const body = src.slice(i, end);
+
+  // (1) Built once. showJob is on the refresh() tick, so a bar rebuilt every
+  // five seconds takes the retry button out from under a finger.
+  assert.match(body, /if \(!document\.getElementById\("job-detail-error"\)\) \{/);
+  // (2) The wording is textContent, never innerHTML. jobDetailErrorText's
+  // non-4xx branches delegate to jobsErrorText, whose 格式异常 and network
+  // strings are ours — but the delegation is one edit away from carrying a
+  // server's 4xx wording again, and this is the line that makes that
+  // harmless either way.
+  assert.match(
+    body,
+    /getElementById\("job-detail-error-text"\)\.textContent = jobDetailErrorText\(e\)/,
+  );
+  assert.doesNotMatch(body, /job-detail-error-text"\)\.innerHTML/);
+  // (3) The handler is rewritten on EVERY failure, not just when the bar is
+  // built: with the bar reused across two different tasks, a handler bound
+  // inside the guard would keep the first task's id in its closure.
+  assert.ok(
+    body.indexOf('getElementById("job-detail-error-retry").onclick') >
+      body.indexOf('jobsErrorBarHtml("job-detail")'),
+    "the handler is written after the bar exists",
+  );
+  const guardOpen = body.indexOf('if (!document.getElementById("job-detail-error")) {');
+  const guardClose = body.indexOf("\n          }", guardOpen);
+  assert.ok(guardClose > guardOpen, "the guard block's closing brace must be found");
+  assert.ok(
+    body.indexOf('getElementById("job-detail-error-retry").onclick') > guardClose,
+    "the handler must be OUTSIDE the build-once guard, or 重试 strands on the first task",
+  );
+  // (4) And the detail path no longer swallows its error into a fallback:
+  // load() is what made a failure indistinguishable from an empty panel.
+  assert.doesNotMatch(body, /load\("\/api\/jobs\//, "showJob must not go back through load()");
+});
+
 test("the 401 literal api() throws and its readers compare stays byte-identical", async () => {
   // The halves are coupled by a bare string; a typo on either side turns
   // "the login gate is already up" into "render an HTTP banner over it".
@@ -850,17 +929,43 @@ test("the 401 literal api() throws and its readers compare stays byte-identical"
   const thrown = 'throw new Error("unauthorized")';
   const compared = 'e.message === "unauthorized"';
   assert.equal(src.split(thrown).length - 1, 1, `exactly one ${thrown}`);
-  // Twelve readers now: loadJobs, renderTokens, renderUsers, loadSchedules,
-  // FOUR inside renderRulesets — one per endpoint it reads (/api/project-rules
-  // and the three /api/rulesets scopes) — and FOUR inside renderUsage, one per
-  // endpoint it reads (/api/usage and the three /api/usage/skill* loads). All
-  // twelve return before painting a bar, for the same reason — the login
-  // overlay is already covering the view, so an HTTP banner under it would
-  // only be misleading, and its retry button could earn nothing but another
-  // 401. In renderRulesets and renderUsage the return also stops the requests
-  // that come AFTER the one that 401'd: more empty states under a login gate
-  // would be more lies.
-  assert.equal(src.split(compared).length - 1, 12, `exactly twelve ${compared}`);
+  // Thirteen readers now: loadJobs, showJob, renderTokens, renderUsers,
+  // loadSchedules, FOUR inside renderRulesets — one per endpoint it reads
+  // (/api/project-rules and the three /api/rulesets scopes) — and FOUR inside
+  // renderUsage, one per endpoint it reads (/api/usage and the three
+  // /api/usage/skill* loads). All thirteen return before painting a bar, for
+  // the same reason — the login overlay is already covering the view, so an
+  // HTTP banner under it would only be misleading, and its retry button could
+  // earn nothing but another 401. In renderRulesets and renderUsage the return
+  // also stops the requests that come AFTER the one that 401'd: more empty
+  // states under a login gate would be more lies.
+  //
+  // TWELVE of them are a bare `return;`. The thirteenth, showJob's, is the
+  // variant `{ el.innerHTML = ""; return; }` — it empties #detail on the way
+  // out, and it is the only one that has to: the others leave a list or a
+  // table from the same session on screen, while #detail holds one specific
+  // task's findings and logs, and the session that was allowed to read them
+  // has just ended. Asserted below so the variant cannot quietly spread to
+  // the other twelve (where blanking a section under the login gate would be
+  // a regression) or quietly lose its clearing half.
+  assert.equal(src.split(compared).length - 1, 13, `exactly thirteen ${compared}`);
+  const bare = 'if (e && e.message === "unauthorized") return;';
+  const clearing = 'if (e && e.message === "unauthorized") { el.innerHTML = ""; return; }';
+  assert.equal(src.split(bare).length - 1, 12, `exactly twelve bare ${bare}`);
+  assert.equal(src.split(clearing).length - 1, 1, "exactly one clearing 401 guard");
+  // ...and it is showJob's, not somebody else's. Anchored between showJob and
+  // the function that follows it, with the end anchor asserted found so a
+  // rename can never silently widen this to the rest of the file.
+  const sj = src.indexOf("async function showJob(");
+  assert.ok(sj >= 0, "showJob still exists");
+  const sjEnd = src.indexOf('document.getElementById("task-form")', sj);
+  assert.ok(sjEnd > sj, "the end anchor must be found — a miss silently slices to EOF");
+  const sjBody = src.slice(sj, sjEnd);
+  assert.equal(sjBody.split(clearing).length - 1, 1, "the clearing guard is showJob's");
+  assert.ok(
+    sjBody.indexOf(clearing) < sjBody.indexOf('jobsErrorBarHtml("job-detail")'),
+    "the 401 guard comes before the bar is built",
+  );
   // And api()'s new message channel must not have swallowed the 401 path: the
   // throw has to come before the !ok branch that calls httpErrorMessage.
   assert.ok(

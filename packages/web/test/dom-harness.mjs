@@ -101,6 +101,9 @@ const SKIPPED_JUDGEMENTS =
   "#schedules 加载失败态(12 个阶段:503 / 4xx / 4xx 空 detail / 非法 JSON / " +
   "断网 / 恢复 / 空列表阴性对照 / 不推进 jobs 退避 / 双错误条同屏 / 401) / " +
   "#schedules 重试按钮真点击 / 十六条阴性对照 / " +
+  "#detail 任务详情失败态(12 个阶段:正常渲染 / 500 / 连续失败不重建 / 404 恶意 id / " +
+  "403 注入 / 非 JSON / 断网 / 含 # 的 id 不被截断 / 恢复 / 换任务后重试改绑 / " +
+  "重试真点击 / 401 清空面板) / #detail 不推进 jobs 退避 / #detail 六条阴性对照 / " +
   "探针完成标记自检 / raw 响应哨兵自检";
 
 function searchedPaths() {

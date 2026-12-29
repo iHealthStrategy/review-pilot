@@ -11,6 +11,7 @@ import {
   jobLogsHtml,
   jobsBackoffMs,
   errorBarKind,
+  jobDetailErrorText,
   jobsErrorBarHtml,
   jobsErrorText,
   jobsTableHtml,
@@ -464,14 +465,16 @@ test("errorBarKind: anything outside the closed table throws, and emits no HTML"
       assert.doesNotMatch(String(e.message), /<div id=/, `${String(k)} leaked a built bar`);
     }
   }
-  // ...while the twelve real sections are accepted. (This list used to stop at
+  // ...while the thirteen real sections are accepted. (This list used to stop at
   // two: #schedules had been added to the table without being added here.)
   // Adding a row to errorBarKind's table without adding it here leaves this
   // case green while covering nothing — which is the exact mistake the note
   // above records, so #users was put in the same round the row was, the four
-  // #usage kinds in theirs, and the three #rulesets scopes in theirs.
+  // #usage kinds in theirs, and the three #rulesets scopes in theirs, and
+  // job-detail in its own.
   for (const k of [
     "jobs",
+    "job-detail",
     "tokens",
     "project-rules",
     "users",
@@ -487,6 +490,196 @@ test("errorBarKind: anything outside the closed table throws, and emits no HTML"
     assert.equal(errorBarKind(k).prefix, k);
     assert.ok(errorBarKind(k).subject.length > 0);
   }
+});
+
+// ---------------------------------------------------------------------------
+// jobDetailErrorText — #detail's wording. The one section that does NOT pass
+// a 4xx detail through, because GET /api/jobs/:id answers a miss by echoing
+// the id back.
+// ---------------------------------------------------------------------------
+
+// What a real server actually sends, measured rather than imagined: booting
+// createApiHandler(new MemoryRepository()) and asking for a job that is not
+// there answers 404 with body {"error":"job not found: no_such_job_123"}.
+// The message below is what api() builds out of that, via httpErrorMessage.
+const MISS_DETAIL = "job not found: no_such_job_123";
+const MISS_PATH = "/api/jobs/no_such_job_123";
+const SUBJ_DETAIL = "任务详情加载失败:";
+
+test("jobDetailErrorText: a 404 says the task is gone, and does not echo the id", () => {
+  // The input is built by httpErrorMessage on purpose — that is the real
+  // producer, so this breaks if api()'s message shape ever drifts. The
+  // EXPECTED value is written out by hand; computing it with the function
+  // under test would be green however badly that function broke (r_a145da0e).
+  const err = new Error(httpErrorMessage(404, MISS_DETAIL, MISS_PATH));
+  assert.equal(
+    jobDetailErrorText(err),
+    SUBJ_DETAIL + "打不开这条任务,它可能已被删除,或链接里的任务 ID 不对",
+  );
+  // The three things the server put in the message, none of which reach the
+  // screen: its own wording, the id out of the reader's URL, and the path.
+  // Checked as substrings of the OUTPUT, so this stays true however the
+  // sentence above is later reworded.
+  const out = jobDetailErrorText(err);
+  assert.ok(!out.includes("job not found"), out);
+  assert.ok(!out.includes("no_such_job_123"), out);
+  assert.ok(!out.includes("/api/jobs"), out);
+});
+
+test("jobDetailErrorText: a 404 detail an outsider chose cannot reach the bar", () => {
+  // The attacker-controlled channel is the id in a link someone is sent:
+  // rest-api.ts interpolates it straight into the 404 message. Markup, a
+  // credential-shaped string and a full-width payload all go in; nothing but
+  // our own fixed sentence comes out.
+  const nasty = '<img src=x onerror=alert(1)> rpat_SECRETTOKEN123 任务<b>删了</b>';
+  const err = new Error(httpErrorMessage(404, "job not found: " + nasty, "/api/jobs/" + nasty));
+  const out = jobDetailErrorText(err);
+  assert.equal(out, SUBJ_DETAIL + "打不开这条任务,它可能已被删除,或链接里的任务 ID 不对");
+  // Spelled out rather than left to the equality above: equality alone would
+  // still pass if the sentence were later changed to append the detail.
+  for (const piece of ["<img", "onerror", "SECRETTOKEN123", "<b>", "任务<"]) {
+    assert.ok(!out.includes(piece), `${piece} reached the bar: ${out}`);
+  }
+});
+
+test("jobDetailErrorText: every other 4xx names only the code, from the capture", () => {
+  for (const code of [400, 401, 403, 409, 418, 429, 499]) {
+    const err = new Error(httpErrorMessage(code, "secret-detail-" + code, MISS_PATH));
+    const out = jobDetailErrorText(err);
+    assert.equal(out, SUBJ_DETAIL + "请求被拒绝(HTTP " + code + ")");
+    assert.ok(!out.includes("secret-detail"), out);
+  }
+  // The code comes off the regex CAPTURE (4\d\d), not a slice of the
+  // message: a server that writes more digits straight after the code cannot
+  // make the bar say them.
+  assert.equal(
+    jobDetailErrorText(new Error("HTTP 403999: x for /p")),
+    SUBJ_DETAIL + "请求被拒绝(HTTP 403)",
+  );
+  // And /^…/ is anchored: a 4xx-looking phrase in the MIDDLE of some other
+  // failure's message must not be promoted to a status code.
+  assert.equal(
+    jobDetailErrorText(new Error("Failed to fetch HTTP 404")),
+    jobsErrorText(new Error("Failed to fetch HTTP 404"), "job-detail"),
+  );
+});
+
+test("jobDetailErrorText: everything that is not a 4xx is jobsErrorText, byte for byte", () => {
+  // The delegation is the point: 5xx / non-JSON-2xx / network carry no server
+  // text to improve on, and thirteen sections saying the same words in the
+  // same order is worth more than a local variant. Expectations are written
+  // out by hand as well as compared, so "both sides broke together" cannot
+  // pass this.
+  const cases = [
+    [new Error("HTTP 500: boom for /api/jobs/x"), SUBJ_DETAIL + "服务暂时不可用,稍后自动重试"],
+    [new Error("HTTP 503: boom for /api/jobs/x"), SUBJ_DETAIL + "服务暂时不可用,稍后自动重试"],
+    [new Error("响应格式异常:不是 JSON"), SUBJ_DETAIL + "服务返回格式异常,稍后自动重试"],
+    [new Error("Failed to fetch"), SUBJ_DETAIL + "网络连接失败,稍后自动重试"],
+    [new Error(""), SUBJ_DETAIL + "网络连接失败,稍后自动重试"],
+    [undefined, SUBJ_DETAIL + "网络连接失败,稍后自动重试"],
+    [null, SUBJ_DETAIL + "网络连接失败,稍后自动重试"],
+  ];
+  for (const [err, want] of cases) {
+    assert.equal(jobDetailErrorText(err), want, String(err && err.message));
+    assert.equal(jobDetailErrorText(err), jobsErrorText(err, "job-detail"));
+  }
+  // The 5xx detail specifically: rest-api.ts hands an unclassified exception's
+  // own text back, which can carry a connection string's password.
+  assert.ok(!jobDetailErrorText(new Error("HTTP 500: pg://u:pw@h/db")).includes("pw@h"));
+});
+
+test("job-detail promises an automatic retry, because refresh() really re-runs showJob", () => {
+  // The tail is not taste: build.mjs's refresh() ends on
+  // `if (v === "tasks" && sub) showJob(sub)`, so the row's autoRetry:true is a
+  // fact about the caller. Pinned on both sides — the table's flag and the
+  // sentence a reader sees.
+  assert.equal(errorBarKind("job-detail").autoRetry, true);
+  assert.equal(errorBarKind("job-detail").subject, "任务详情");
+  assert.match(jobDetailErrorText(new Error("Failed to fetch")), /,稍后自动重试$/);
+  // ...and the 4xx wordings deliberately carry no tail, like every other 4xx
+  // on the page: the button is right beside the words.
+  assert.doesNotMatch(jobDetailErrorText(new Error("HTTP 404: x for /p")), /重试$/);
+  assert.doesNotMatch(jobDetailErrorText(new Error("HTTP 403: x for /p")), /重试$/);
+});
+
+test("adding job-detail changed no other section's wording, all twelve, all four branches", () => {
+  // Measured against the previous commit rather than asserted from memory:
+  // the same 48 pairs were produced by HEAD's render-jobs.mjs and by this one
+  // in a single node process, and all 48 matched. That comparison cannot live
+  // in the suite (it needs a git archive), so its RESULT is pinned here as a
+  // literal table. Hand-written values, not computed ones — jobsErrorText
+  // computing its own expectations would be green whatever it did.
+  const ERRS = {
+    "5xx": new Error("HTTP 503: x for /api/p"),
+    "4xx": new Error("HTTP 403: forbidden for /api/p"),
+    fmt: new Error("响应格式异常:服务返回的不是 JSON"),
+    net: new Error("Failed to fetch"),
+  };
+  const table = [
+    ["jobs", "5xx", "任务列表加载失败:服务暂时不可用,稍后自动重试"],
+    ["jobs", "4xx", "任务列表加载失败:HTTP 403: forbidden for /api/p"],
+    ["jobs", "fmt", "任务列表加载失败:服务返回格式异常,稍后自动重试"],
+    ["jobs", "net", "任务列表加载失败:网络连接失败,稍后自动重试"],
+    ["tokens", "5xx", "个人访问令牌加载失败:服务暂时不可用,点「重试」重新加载"],
+    ["tokens", "4xx", "个人访问令牌加载失败:HTTP 403: forbidden for /api/p"],
+    ["tokens", "fmt", "个人访问令牌加载失败:服务返回格式异常,点「重试」重新加载"],
+    ["tokens", "net", "个人访问令牌加载失败:网络连接失败,点「重试」重新加载"],
+    ["project-rules", "5xx", "项目必选规则加载失败:服务暂时不可用,点「重试」重新加载"],
+    ["project-rules", "4xx", "项目必选规则加载失败:HTTP 403: forbidden for /api/p"],
+    ["project-rules", "fmt", "项目必选规则加载失败:服务返回格式异常,点「重试」重新加载"],
+    ["project-rules", "net", "项目必选规则加载失败:网络连接失败,点「重试」重新加载"],
+    ["users", "5xx", "用户列表加载失败:服务暂时不可用,点「重试」重新加载"],
+    ["users", "4xx", "用户列表加载失败:HTTP 403: forbidden for /api/p"],
+    ["users", "fmt", "用户列表加载失败:服务返回格式异常,点「重试」重新加载"],
+    ["users", "net", "用户列表加载失败:网络连接失败,点「重试」重新加载"],
+    ["schedules", "5xx", "定时扫描列表加载失败:服务暂时不可用,稍后自动重试"],
+    ["schedules", "4xx", "定时扫描列表加载失败:HTTP 403: forbidden for /api/p"],
+    ["schedules", "fmt", "定时扫描列表加载失败:服务返回格式异常,稍后自动重试"],
+    ["schedules", "net", "定时扫描列表加载失败:网络连接失败,稍后自动重试"],
+    ["usage-tokens", "5xx", "服务端任务 Token 消耗加载失败:服务暂时不可用,点「重试」重新加载"],
+    ["usage-tokens", "4xx", "服务端任务 Token 消耗加载失败:HTTP 403: forbidden for /api/p"],
+    ["usage-tokens", "fmt", "服务端任务 Token 消耗加载失败:服务返回格式异常,点「重试」重新加载"],
+    ["usage-tokens", "net", "服务端任务 Token 消耗加载失败:网络连接失败,点「重试」重新加载"],
+    ["usage-skill", "5xx", "评审用量加载失败:服务暂时不可用,点「重试」重新加载"],
+    ["usage-skill", "4xx", "评审用量加载失败:HTTP 403: forbidden for /api/p"],
+    ["usage-skill", "fmt", "评审用量加载失败:服务返回格式异常,点「重试」重新加载"],
+    ["usage-skill", "net", "评审用量加载失败:网络连接失败,点「重试」重新加载"],
+    ["usage-projects", "5xx", "项目问题汇总加载失败:服务暂时不可用,点「重试」重新加载"],
+    ["usage-projects", "4xx", "项目问题汇总加载失败:HTTP 403: forbidden for /api/p"],
+    ["usage-projects", "fmt", "项目问题汇总加载失败:服务返回格式异常,点「重试」重新加载"],
+    ["usage-projects", "net", "项目问题汇总加载失败:网络连接失败,点「重试」重新加载"],
+    ["usage-runs", "5xx", "运行明细加载失败:服务暂时不可用,点「重试」重新加载"],
+    ["usage-runs", "4xx", "运行明细加载失败:HTTP 403: forbidden for /api/p"],
+    ["usage-runs", "fmt", "运行明细加载失败:服务返回格式异常,点「重试」重新加载"],
+    ["usage-runs", "net", "运行明细加载失败:网络连接失败,点「重试」重新加载"],
+    ["rulesets-mine", "5xx", "我的规则集加载失败:服务暂时不可用,点「重试」重新加载"],
+    ["rulesets-mine", "4xx", "我的规则集加载失败:HTTP 403: forbidden for /api/p"],
+    ["rulesets-mine", "fmt", "我的规则集加载失败:服务返回格式异常,点「重试」重新加载"],
+    ["rulesets-mine", "net", "我的规则集加载失败:网络连接失败,点「重试」重新加载"],
+    ["rulesets-public", "5xx", "社区规则集加载失败:服务暂时不可用,点「重试」重新加载"],
+    ["rulesets-public", "4xx", "社区规则集加载失败:HTTP 403: forbidden for /api/p"],
+    ["rulesets-public", "fmt", "社区规则集加载失败:服务返回格式异常,点「重试」重新加载"],
+    ["rulesets-public", "net", "社区规则集加载失败:网络连接失败,点「重试」重新加载"],
+    ["rulesets-all", "5xx", "全部用户规则集加载失败:服务暂时不可用,点「重试」重新加载"],
+    ["rulesets-all", "4xx", "全部用户规则集加载失败:HTTP 403: forbidden for /api/p"],
+    ["rulesets-all", "fmt", "全部用户规则集加载失败:服务返回格式异常,点「重试」重新加载"],
+    ["rulesets-all", "net", "全部用户规则集加载失败:网络连接失败,点「重试」重新加载"],
+  ];
+  assert.equal(table.length, 48, "twelve pre-existing kinds times four branches");
+  for (const [kind, branch, want] of table) {
+    assert.equal(jobsErrorText(ERRS[branch], kind), want, `${kind}/${branch}`);
+  }
+  // The roster itself, so a kind cannot be dropped from the table above and
+  // from errorBarKind in the same edit without this noticing.
+  assert.deepEqual(
+    [...new Set(table.map((r) => r[0]))].sort(),
+    [
+      "jobs", "project-rules", "rulesets-all", "rulesets-mine", "rulesets-public",
+      "schedules", "tokens", "usage-projects", "usage-runs", "usage-skill",
+      "usage-tokens", "users",
+    ],
+    "the twelve that existed before job-detail",
+  );
 });
 
 // ---------------------------------------------------------------------------

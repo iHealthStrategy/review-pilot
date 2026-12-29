@@ -1773,3 +1773,256 @@ export const RULESETS_SEED_PROBE = `
   document.title = "PROBE_DONE";
 })();
 `;
+
+/**
+ * The #detail probe: what the open task's panel does when its load fails.
+ *
+ * The bug it is for: showJob did `await load("/api/jobs/" + id, null)` and
+ * `load()` hands back its fallback on ANY failure, so the catch-all below it
+ * emptied the panel — the SAME blank showView leaves on a view switch. On the
+ * 5s refresh() tick an open task therefore vanished mid-read, with nothing on
+ * screen to say why. Blank and blank are byte-identical, which is why this
+ * judgement has to run in a browser rather than read the source.
+ *
+ * Stage ORDER is load-bearing:
+ *   - s9 (401) runs LAST. api() clears the token and raises the login gate,
+ *     and nothing after it could reach the server.
+ *   - s7 (the retry rebinding) needs TWO different ids to fail in a row, so
+ *     it drives showJob itself rather than going through `stage`.
+ *
+ * Stage numbers are set out loud with /__probe/stage?s=N, never by counting
+ * requests server-side (r_a8a24674).
+ *
+ * Everything is scoped to #detail, never document.body: the dump carries the
+ * page's own inline script source, so a whole-page search always hits.
+ *
+ * No backtick and no dollar-brace anywhere in here: this file is itself a
+ * template literal and either one would end it early (t_79bb71ba).
+ */
+export const JOB_DETAIL_PROBE = `
+(async () => {
+  const out = { timeline: [] };
+  const until = async (pred, ms, what) => {
+    const t0 = Date.now();
+    for (;;) {
+      try { if (pred()) return; } catch (e) {}
+      if (Date.now() - t0 > ms) throw new Error("timeout waiting for " + what);
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  };
+
+  const CFG = window.__RP_PROBE_CFG__;
+  const ID_OK = CFG.idOk;
+  const ID_NASTY = CFG.idNasty;
+  const ID_HASH = CFG.idHash;
+  const ID_A = CFG.idA;
+  const ID_B = CFG.idB;
+
+  // What the panel is showing, as one word. "blank" is the state this whole
+  // round exists to keep out of a failure — and it is also the legitimate
+  // state of a panel with nothing open, which is exactly the confusion.
+  const kindOf = (root) => {
+    if (!root) return "gone";
+    if (root.querySelector("#job-detail-error")) return "bar";
+    if (root.querySelector("h2")) return "detail";
+    if (root.innerHTML === "") return "blank";
+    return "other";
+  };
+
+  const root0 = document.getElementById("detail");
+  out.timeline.push(kindOf(root0));
+  if (root0) {
+    new MutationObserver(() => {
+      const k = kindOf(document.getElementById("detail"));
+      if (out.timeline[out.timeline.length - 1] !== k) out.timeline.push(k);
+    }).observe(root0, { childList: true, subtree: true, characterData: true });
+  }
+
+  // Count the page's own detail requests and remember the last URL it built.
+  // Installed before anything is driven; "/api/jobs?limit=50" (the list) does
+  // not contain "/api/jobs/", so the poll is not counted.
+  let detailFetches = 0;
+  let lastUrl = null;
+  const realFetch = window.fetch;
+  window.fetch = (u, o) => {
+    if (String(u).indexOf("/api/jobs/") >= 0) { detailFetches += 1; lastUrl = String(u); }
+    return realFetch(u, o);
+  };
+
+  const snap = () => {
+    const root = document.getElementById("detail");
+    const bar = root.querySelector("#job-detail-error");
+    const txt = root.querySelector("#job-detail-error-text");
+    const btn = root.querySelector("#job-detail-error-retry");
+    return {
+      bar: !!bar,
+      barText: txt ? txt.textContent : null,
+      barAria: bar ? bar.getAttribute("aria-live") : null,
+      retry: !!btn,
+      // Marks this probe wrote onto the live nodes: the bar renders the same
+      // bytes whether it was rewritten or rebuilt, so a DOM comparison would
+      // be green either way and only node identity can tell them apart.
+      retryMark: btn ? (btn.dataset.probeMark || null) : null,
+      barMark: bar ? (bar.dataset.probeMark || null) : null,
+      blank: root.innerHTML === "",
+      detail: !!root.querySelector("h2"),
+      probeEls: root.querySelectorAll("[data-probe]").length,
+      // OUTSIDE #detail: the jobs list is fed by a different request and must
+      // come through a detail failure untouched.
+      jobsTable: !!document.querySelector("#jobs table"),
+      jobsBar: !!document.getElementById("jobs-error"),
+      activeId: document.activeElement ? document.activeElement.id : null,
+      // The backoff belongs to loadJobs alone; a failing #detail must not
+      // move it, or one dead task would throttle the whole list.
+      failStreak: jobsFailStreak,
+      skipUntil: jobsSkipUntil,
+      lastUrl: lastUrl,
+      html: root.innerHTML,
+      stageSeen: null,
+      found: true,
+    };
+  };
+
+  const stage = async (n, id) => {
+    await fetch("/__probe/stage?s=" + n);
+    await showJob(id === undefined ? ID_OK : id);
+    const s = snap();
+    s.stageSeen = n;
+    return s;
+  };
+
+  try {
+    await until(() => me !== null, 8000, "boot (me)");
+    out.booted = true;
+  } catch (e) { out.boot = String((e && e.message) || e); }
+
+  // ---- s0: the premise. A healthy load really does paint a panel, so
+  // "blank" below means something went wrong rather than "showJob does
+  // nothing in here".
+  try { out.s0 = await stage(6); }
+  catch (e) { out.s0 = { error: String((e && e.message) || e) }; }
+
+  // ---- s1: 500. The bar goes up and the panel is NOT blanked.
+  try { out.s1 = await stage(1); }
+  catch (e) { out.s1 = { error: String((e && e.message) || e) }; }
+
+  // ---- s2: the SAME failure twice more. Node identity plus a mark on the
+  // node, because the bar's bytes do not change between rewrite and rebuild.
+  try {
+    const btn1 = document.getElementById("job-detail-error-retry");
+    btn1.dataset.probeMark = "m1";
+    btn1.focus();
+    const focusedFirst = document.activeElement === btn1;
+    await stage(1);
+    const s2 = await stage(1);
+    const btn2 = document.getElementById("job-detail-error-retry");
+    out.s2 = Object.assign({}, s2, {
+      sameNode: btn2 === btn1,
+      focusedFirst: focusedFirst,
+      found: true,
+    });
+  } catch (e) { out.s2 = { error: String((e && e.message) || e) }; }
+
+  // ---- s3: 404 for an id built out of markup. Two separate things: the
+  // fixed local sentence is what shows, and the id is nowhere in the panel —
+  // neither raw nor percent-encoded, which is the form the server echoes it
+  // in once encodeURIComponent has done its job.
+  try { out.s3 = await stage(2, ID_NASTY); }
+  catch (e) { out.s3 = { error: String((e && e.message) || e) }; }
+
+  // ---- s4: 403 whose detail is markup of the server's own making (a proxy,
+  // a WAF, a validation message). This is the channel a 404 cannot test: the
+  // bytes are chosen by the responder, not derived from the id.
+  try { out.s4 = await stage(3); }
+  catch (e) { out.s4 = { error: String((e && e.message) || e) }; }
+
+  // ---- s5: 200, body is not JSON.
+  try { out.s5 = await stage(4); }
+  catch (e) { out.s5 = { error: String((e && e.message) || e) }; }
+
+  // ---- s5b: the network itself fails. The stub cannot produce this (its
+  // routes return responses), so window.fetch is replaced for this one stage,
+  // narrowed to the detail path, and restored in a finally.
+  try {
+    const prev = window.fetch;
+    window.fetch = (u, o) => (String(u).indexOf("/api/jobs/") >= 0
+      ? Promise.reject(new TypeError("Failed to fetch"))
+      : prev(u, o));
+    try { await showJob(ID_OK); } finally { window.fetch = prev; }
+    out.s5b = Object.assign({}, snap(), { found: true });
+  } catch (e) { out.s5b = { error: String((e && e.message) || e) }; }
+
+  // ---- s6: an id carrying "#". Unencoded, the path is cut at the hash and
+  // the server is asked for a DIFFERENT task; encoded, it arrives whole. The
+  // stub answers 404 for the truncated id and 200 for the encoded one, so the
+  // judgement is a rendered panel rather than a string comparison.
+  try { out.s6 = await stage(7, ID_HASH); }
+  catch (e) { out.s6 = { error: String((e && e.message) || e) }; }
+
+  // ---- s6b: it comes back. The bar is replaced by the panel, not stacked.
+  try {
+    await stage(1);                       // make sure a bar is up first
+    out.s6b = await stage(6);
+  } catch (e) { out.s6b = { error: String((e && e.message) || e) }; }
+
+  // ---- s7: task A fails, then task B fails. The guard keeps A's bar on
+  // screen, so the handler is the only thing that can have been rewritten —
+  // and pressing 重试 has to ask for B, the task the reader is looking at.
+  try {
+    await fetch("/__probe/stage?s=1");
+    await showJob(ID_A);
+    const bar1 = document.getElementById("job-detail-error");
+    if (bar1) bar1.dataset.probeMark = "s7bar";
+    await showJob(ID_B);
+    const bar2 = document.getElementById("job-detail-error");
+    const btn = document.getElementById("job-detail-error-retry");
+    // One synchronous block: api() calls fetch synchronously and showJob
+    // calls api() synchronously, so the click's request is issued inside
+    // click() itself and no timer can slip between the two readings.
+    const n0 = detailFetches;
+    if (btn) btn.click();
+    out.s7 = Object.assign({}, snap(), {
+      sameBar: bar2 === bar1,
+      barMarkKept: bar2 ? (bar2.dataset.probeMark || null) : null,
+      clickIssued: detailFetches - n0,
+      clickedUrl: lastUrl,
+      found: true,
+    });
+  } catch (e) { out.s7 = { error: String((e && e.message) || e) }; }
+
+  // ---- s8: the retry really brings the panel back. Separate from s7 so a
+  // red one names which half stopped holding.
+  try {
+    await fetch("/__probe/stage?s=1");
+    await showJob(ID_OK);
+    const before = snap();
+    await fetch("/__probe/stage?s=6");
+    const btn = document.getElementById("job-detail-error-retry");
+    const n0 = detailFetches;
+    if (btn) btn.click();
+    const issued = detailFetches - n0;
+    // Bounded, and it must NOT throw: with the onclick gone this has to
+    // report a clean "it stayed broken", not an exception.
+    try { await until(() => !document.getElementById("job-detail-error"), 2000, "recovery"); }
+    catch (e) { out.s8timedOut = true; }
+    out.s8 = Object.assign({}, snap(), {
+      hadButton: !!btn,
+      beforeBar: before.bar,
+      clickIssued: issued,
+      found: true,
+    });
+  } catch (e) { out.s8 = { error: String((e && e.message) || e) }; }
+
+  // ---- s9: 401, and it runs LAST. The login gate is already covering the
+  // page, so no bar — but unlike every other section the panel IS emptied:
+  // what was on it is the previous session's task.
+  try { out.s9 = await stage(5); }
+  catch (e) { out.s9 = { error: String((e && e.message) || e) }; }
+
+  const pre = document.createElement("pre");
+  pre.id = "rp-probe";
+  pre.textContent = encodeURIComponent(JSON.stringify(out));
+  document.body.appendChild(pre);
+  document.title = "PROBE_DONE";
+})();
+`;
