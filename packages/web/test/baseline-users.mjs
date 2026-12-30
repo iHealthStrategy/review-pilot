@@ -2,8 +2,7 @@
  * Byte-level comparison of #users against a baseline commit — a MANUAL tool,
  * re-based every round, not a fixed proof of one round's result.
  *
- * Run it by hand:   node test/baseline-users.mjs
- *          or:      RP_BASELINE=<sha> node test/baseline-users.mjs
+ * Run it by hand:   RP_BASELINE=<sha> node test/baseline-users.mjs
  *
  * What it does: extracts the baseline commit with `git archive`, runs the REAL
  * build in that tree, and drives the SAME probe and the SAME stub routes
@@ -24,7 +23,7 @@
  * invisible in that configuration. Both halves have to be stated.
  *
  * As it stands (bl_a49d0bc6-ab2, the note's first sentence on the failure
- * state; run this round with RP_BASELINE=8c02d8c):
+ * state; the table below was written against 8c02d8c):
  *
  *   rolesManagedExternally: false — no note in either version
  *     MUST AGREE  stage 1 / 2 / 3 — this round does not touch this shape at
@@ -74,7 +73,16 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = dirname(HERE);
 const REPO_ROOT = dirname(dirname(WEB_ROOT));
 
-const BASELINE = process.env.RP_BASELINE || "f4f4dc4";
+// 刻意没有默认 sha。这个脚本每轮都要重新挑参照,写死一个默认值等于埋一个会过期
+// 的快照:过期那天它跑得起来、然后对拍失败,读上去跟一个真回归一模一样
+// (r_e1186524)。缺参数就在这里停住,比那种红有用得多。退出码 2 专门留给「你没
+// 给参数」,对拍真的对不上走的是另一条路。
+const BASELINE = process.env.RP_BASELINE;
+if (!BASELINE) {
+  console.error("用法: RP_BASELINE=<sha> node test/baseline-users.mjs");
+  console.error("没有默认 sha:参照提交每轮都变,写死一个只会过期成假回归。");
+  process.exit(2);
+}
 
 const sha = (s) => createHash("sha256").update(s, "utf8").digest("hex").slice(0, 16);
 
