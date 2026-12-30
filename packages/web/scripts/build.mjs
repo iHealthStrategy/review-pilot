@@ -203,6 +203,15 @@ const html = `<!doctype html>
       pre code { background: none; border: none; padding: 0; word-break: normal; white-space: pre; }
       #detail { margin-top: 16px; }
       .muted { color: var(--text-dim); font-size: 12.5px; }
+      /* Boot status. Visibility is driven by CONTENT, not by a style write:
+         the text is the single source of truth, so clearing it is the only
+         way to hide it and the two can never disagree. :empty is literal —
+         the element must be authored with nothing between its tags, not even
+         a space. */
+      #boot-status { display: none; margin: 0 0 18px; }
+      #boot-status:not(:empty) { display: block; }
+      #boot-fail { display: none; }
+      #boot-fail:not(:empty) { display: block; margin: 10px 0 0; }
       .token { display: flex; gap: 12px; align-items: center; }
       #user-handle { color: var(--accent-2); font-weight: 500; }
 
@@ -373,6 +382,7 @@ const html = `<!doctype html>
         <a href="#users" data-view="users" id="nav-users" style="display:none">用户管理</a>
       </nav>
       <main>
+        <p class="muted" id="boot-status"></p>
         <div class="view" id="view-tasks">
           <div class="view-head"><h2>任务</h2></div>
           <div class="sub-head">
@@ -434,6 +444,7 @@ const html = `<!doctype html>
         <p class="muted" style="margin:0 0 18px">使用统一身份认证登录。账号与密码由身份提供方(authentik)管理,本平台只负责评审与权限。</p>
         <button type="button" id="auth-login">使用 authentik 登录</button>
         <p class="muted result" id="auth-result"></p>
+        <p class="muted result" id="boot-fail"></p>
       </div>
     </div>
 
@@ -744,6 +755,20 @@ const html = `<!doctype html>
 
       // --- view routing (sidebar + hash) ---
       function showView(name) {
+        // No identity, no protected view. Two states reach here that way: boot
+        // has not finished (or failed) and the gate is up, or the reader just
+        // logged out. In both, every renderX below would paint a NON-ADMIN
+        // version of an admin's page — #usage headed with the per-user wording
+        // at an administrator is the symptom this guard was opened on — and
+        // would fire its requests carrying a token the page has no identity
+        // for. The early return also stops rp_view from being overwritten, so
+        // a half-booted session cannot rewrite where the NEXT one opens.
+        //
+        // One gate here rather than a flag at each call site: the renderX
+        // calls below and the hashchange listener are all downstream of it.
+        // Nothing is undone — whichever view was active stays active under the
+        // gate, and init() replays location.hash once an identity arrives.
+        if (!me) return;
         // The hash is the source of truth so refresh restores the page. Form:
         //   "<view>" or "<view>/<sub>" (tasks/<jobId> keeps an open job detail).
         // Merged views keep old hashes working via aliases:
@@ -2425,14 +2450,73 @@ curl \${o}/api/jobs      -H "Authorization: Bearer rpat_…"</pre>
         if (v === "tasks" && sub) showJob(sub);
       }
 
+      // Boot retry schedule: three attempts, sleeping between them.
+      //
+      // Why its own ladder and not one of the page's existing timers:
+      //   setInterval(refresh, 5000) drives several blocks at once and
+      //   refresh() opens with its own identity guard, so making it carry boot
+      //   retries would be a second job inside one timer.
+      //   jobsBackoffMs's ladder exists to take LOAD OFF a background poll.
+      //   This is the opposite job: it blocks the first screen and wants a
+      //   definite answer fast. loadJobs already says as much where it reads
+      //   jobsSkipUntil.
+      // Not injectable on purpose: the DOM harness drives these with Chrome's
+      // virtual clock, so four seconds of page time cost well under a second
+      // of wall clock and no test seam has to exist in shipped code.
+      const BOOT_RETRY_DELAYS_MS = [1000, 3000];
+
       async function init() {
         consumeAuthFragment(); // pick up a session/error returned by the OIDC redirect
         if (token()) {
-          try {
-            const meRes = await api("/api/auth/me");
-            me = meRes.user;
-            rolesManagedExt = !!meRes.rolesManagedExternally;
-          } catch { me = null; }
+          const boot = document.getElementById("boot-status");
+          // Written synchronously, BEFORE the first await: while identity is
+          // unknown this is the only thing in <main>, because showView has not
+          // run and every view is display:none.
+          boot.textContent = "正在连接服务,重试中…";
+          let retryable = true;
+          for (let i = 0; i < BOOT_RETRY_DELAYS_MS.length + 1; i++) {
+            // The token this attempt is made with. If it changed while the
+            // request was in flight — the reader logged out, or logged in
+            // again — the answer belongs to a session that is gone, so drop it
+            // and stop: this loop no longer has a say. That window is one this
+            // loop introduced. The GENERAL problem of a late response
+            // overwriting a newer identity is not covered here.
+            const sent = token();
+            try {
+              const meRes = await api("/api/auth/me");
+              if (token() !== sent) { me = null; break; }
+              me = meRes.user;
+              rolesManagedExt = !!meRes.rolesManagedExternally;
+              break;
+            } catch (e) {
+              me = null;
+              // authRetryable reads only e.message and answers true/false. The
+              // message itself carries the endpoint path and must not reach
+              // the DOM, so nothing below writes it anywhere.
+              retryable = authRetryable(e);
+              if (!retryable) break;
+              if (i < BOOT_RETRY_DELAYS_MS.length)
+                await new Promise((r) => setTimeout(r, BOOT_RETRY_DELAYS_MS[i]));
+            }
+          }
+          // Success, retries exhausted and refused-outright all pass here.
+          boot.textContent = "";
+          if (!me) {
+            // Only the retryable kinds end with the token still in place, and
+            // only they get a word about it. Fixed text, textContent, no part
+            // of any message or URL.
+            if (retryable)
+              document.getElementById("boot-fail").textContent =
+                "连接服务失败,请稍后重试(登录状态仍然保留)";
+            // Otherwise the server read the request and refused it: the login
+            // gate IS the whole story, and saying the connection failed would
+            // be a false sentence. Drop the token so the reader comes back
+            // through the identity provider. api() has already done this for a
+            // 401; doing it again is idempotent and keeps one rule here
+            // instead of two. #auth-result is touched by neither path, so an
+            // OIDC error already sitting there stays readable.
+            else setToken("");
+          }
         }
         applyMe();
         if (me) {

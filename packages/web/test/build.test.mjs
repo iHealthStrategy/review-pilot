@@ -1130,3 +1130,53 @@ test("authRetryable classifies on the same three regexes as jobsErrorText", asyn
   // refusal as a transport glitch and earn three more requests.
   for (const re of inRetryable) assert.ok(re.startsWith("/^"), `not anchored: ${re}`);
 });
+
+// ---------------------------------------------------------------------------
+// How the two boot texts are written. They are the only thing in <main> while
+// identity is unknown, and the failure they report on is an exception whose
+// message carries the endpoint path (httpErrorMessage appends it) and, for a
+// 4xx, the server's own words. Neither may reach the page.
+//
+// A source assertion, because no runtime input distinguishes "a fixed Chinese
+// sentence" from "a fixed Chinese sentence that WOULD have interpolated
+// something if the error had carried it". The runtime half — the right text in
+// the right state — is dom-boot.test.mjs.
+// ---------------------------------------------------------------------------
+
+test("the boot texts are fixed strings written as textContent", async () => {
+  const src = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
+  const i = src.indexOf("      async function init() {");
+  assert.ok(i >= 0, "init() still exists");
+  const end = src.indexOf("\n      }\n", i);
+  assert.ok(end > i, "init() is still closed at its own indent");
+  // Whole-line comments dropped (r_9d038a56): the body's own comments name
+  // these identifiers in prose, and a reworded comment must not move a count.
+  const body = src
+    .slice(i, end)
+    .split("\n")
+    .filter((l) => !l.trim().startsWith("//"))
+    .join("\n");
+
+  // Three writes, all of a plain double-quoted literal to .textContent: the
+  // notice, clearing it, the failure. A template literal, a concatenation or
+  // an innerHTML would match none of these patterns and drop the count.
+  const direct = [...body.matchAll(/getElementById\("boot-fail"\)[\s\S]{0,40}?\.textContent\s*=\s*\n?\s*("[^"]*")/g)];
+  const viaLocal = [...body.matchAll(/\bboot\.(\w+)\s*=\s*("[^"]*")/g)];
+  assert.equal(direct.length, 1, "one write to #boot-fail, with a literal");
+  assert.equal(viaLocal.length, 2, "two writes through the #boot-status handle");
+  for (const m of viaLocal) assert.equal(m[1], "textContent", "the handle writes textContent");
+
+  // Neither id is addressed anywhere else in the file.
+  assert.equal(src.split('getElementById("boot-status")').length - 1, 1);
+  assert.equal(src.split('getElementById("boot-fail")').length - 1, 1);
+  assert.equal(body.split("innerHTML").length - 1, 0, "init writes no HTML");
+
+  // init() never reads the exception's own words: authRetryable takes the
+  // whole error and answers a boolean, and nothing here unwraps it.
+  assert.equal(body.split(".message").length - 1, 0, "the exception's text stays out of init");
+  assert.equal(body.split("authRetryable(e)").length - 1, 1, "classification has one call site");
+
+  // And the sentences are the fixed ones.
+  assert.ok(body.includes('"正在连接服务,重试中…"'), "the retrying notice");
+  assert.ok(body.includes('"连接服务失败,请稍后重试(登录状态仍然保留)"'), "the exhausted notice");
+});
