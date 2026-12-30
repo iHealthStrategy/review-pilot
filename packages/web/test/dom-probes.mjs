@@ -2486,7 +2486,42 @@ export const SCHEDULES_BASELINE_PROBE = `
       await new Promise((r) => setTimeout(r, 25));
     }
   };
-  const snap = () => {
+  // 量 getBoundingClientRect 之前先等版面停下来。三道,缺一不可:
+  //   1 document.fonts.ready —— 字体换上去会改变文字度量。外面包 try 是
+  //     因为这条探针也在**基线树**上跑,不要因为一个环境差异把整条探针废掉。
+  //   2 两帧 rAF,**但必须跟一个超时赛跑**。实测 --headless=new +
+  //     --virtual-time-budget 没有合成器,requestAnimationFrame **永远不触发**;
+  //     光等两帧会把整条探针挂死,报成「probe did not finish」而不是某条
+  //     断言变红 —— 最难读的那种失败。真浏览器里 rAF 会先到。
+  //   3 量到连续三次一致为止。这一道才是真正管用的:实测 fonts.ready
+  //     兼两帧之后版面**还会再动一次**,没等到的那次比最终值小 6px,
+  //     而且时有时无 —— 固定时长的等待和小容差都挡不住。
+  const measure = () => {
+    const root = document.querySelector("#schedules");
+    const head = document.getElementById("open-schedule-modal");
+    return [
+      Math.round(root.getBoundingClientRect().top),
+      Math.round(head.getBoundingClientRect().top),
+    ];
+  };
+  const settle = async () => {
+    try { await document.fonts.ready; } catch (e) {}
+    await Promise.race([
+      new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))),
+      new Promise((r) => setTimeout(r, 50)),
+    ]);
+    let last = String(measure());
+    let same = 1;
+    const t0 = Date.now();
+    while (same < 3 && Date.now() - t0 < 3000) {
+      await new Promise((r) => setTimeout(r, 50));
+      const now = String(measure());
+      same = now === last ? same + 1 : 1;
+      last = now;
+    }
+  };
+  const snap = async () => {
+    await settle();
     const root = document.querySelector("#schedules");
     const notice = document.getElementById("schedule-op-error");
     return {
@@ -2511,14 +2546,14 @@ export const SCHEDULES_BASELINE_PROBE = `
   try {
     await fetch("/__probe/stage?s=11");
     await loadSchedules();
-    out.many = snap();
+    out.many = await snap();
   } catch (e) { out.many = { error: String((e && e.message) || e) }; }
 
   // 空列表。
   try {
     await fetch("/__probe/stage?s=10");
     await loadSchedules();
-    out.empty = snap();
+    out.empty = await snap();
   } catch (e) { out.empty = { error: String((e && e.message) || e) }; }
 
   const pre = document.createElement("pre");

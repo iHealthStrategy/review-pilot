@@ -28,6 +28,31 @@
  * 默认给 <p> 的 margin: 1em 0 会在空态下顶出一条空隙。基线树上没有这个节点,
  * 所以高度那一项只在新版侧判。
  *
+ * 版面那两条(schedTop / headTop)复跑曾经抖,修法主要在探针那边,这边
+ * 另给 ≤2px 的容差兜底;noticeHeight 那两条维持严格相等。实测与理由:
+ *
+ *   抖动有多大 —— 条目里记的是 1–2px(196!==197、197!==195)。本轮重测,
+ *   幅度比那个大得多,形态也不同:schedTop 在 **191 和 197 两个值之间跳**
+ *   (差 6px),五次跑里两次跳到 191,跳的是基线侧;同一批次里 innerHTML
+ *   次次逐字节一致,headTop 始终 151。所以这不是亚像素噪声,是整整一行
+ *   文字的度量在字体换上去前后差了一次 —— 也就是说,单靠放宽容差根本
+ *   治不了它:要放到 6px 以上才不红,而那已经大到能放过真正的版面回归。
+ *
+ *   真正的修法在探针里 —— dom-probes.mjs 的 SCHEDULES_BASELINE_PROBE 量之前
+ *   先 await document.fonts.ready、再等两帧 rAF(跟超时赛跑,详见那边注释),
+ *   最后**量到连续三次一致为止**。加了第三道之后连跑 6 次,12 个 stage
+ *   全部是 schedTop=197 / headTop=151,两棵树逐次完全相等,一次没红。
+ *
+ *   那为什么还留 2px 容差 —— 对稳定等待兜底。它不是主力,也不应当被
+ *   当成主力读:真实的版面错位(多出一个空 <p> 的 margin: 1em 0、容器塌陷、
+ *   小节顺序颠倒)量级在十几到几十 px,远在 2px 之上,照样会红。
+ *   noticeHeight 量的是「有没有多出一条空隙」,不是亚像素定位,所以不放宽 ——
+ *   放宽反而会把 1–2px 的真空隙放过去。
+ *
+ *   不再守什么 —— 1–2px 的亚像素差。真有谁引入了恰好 ≤2px 的版面回归,
+ *   这条断言看不出来;那一类只能靠上面那段 innerHTML 逐字节对拍和
+ *   dom-schedule-ops.test.mjs 的常驻用例。
+ *
  * 故意**不是** *.test.mjs(r_1f58c26c (3)):
  *   - 它钉死一个字面 sha,那个提交被 gc 掉或历史被重写的那天它就恒红 ——
  *     一条因为与代码无关的理由而失败的常驻用例,比没有这条用例更糟;
@@ -114,8 +139,16 @@ async function main() {
       const bs = base.result[stage];
       assert.equal(bs.noticeHeight, null, `前提:基线树上本来就没有这个节点(${stage})`);
       assert.equal(h.noticeHeight, 0, `${stage}: 空提示条占了 ${h.noticeHeight}px 版面`);
-      assert.equal(h.schedTop, bs.schedTop, `${stage}: #schedules 的顶边动了`);
-      assert.equal(h.headTop, bs.headTop, `${stage}: 上面那排小标题的位置动了`);
+      // 亚像素定位允许 2px 容差,理由见本文件头部的说明。
+      const near = (a, b) => Math.abs(a - b) <= 2;
+      assert.ok(
+        near(h.schedTop, bs.schedTop),
+        `${stage}: #schedules 的顶边动了(${bs.schedTop} → ${h.schedTop},容差 2px)`,
+      );
+      assert.ok(
+        near(h.headTop, bs.headTop),
+        `${stage}: 上面那排小标题的位置动了(${bs.headTop} → ${h.headTop},容差 2px)`,
+      );
       console.log(
         `${stage}: noticeHeight=${h.noticeHeight} schedTop=${h.schedTop}(base ${bs.schedTop}) ` +
         `headTop=${h.headTop}(base ${bs.headTop})`,
