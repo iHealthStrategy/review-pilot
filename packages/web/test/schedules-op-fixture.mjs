@@ -14,6 +14,12 @@ import { rawResponse } from "./dom-harness.mjs";
 // 字符,放得再靠后就算真漏了也测不出来。
 export const C500 = "CANARY500X";
 
+// 4xx 分支的响应体。片段按 r_d72b9562 选：**变异前后都要能被稳定解析**——
+// textContent 写入时它原样是一串文字、页面上查不到 #probe-x；innerHTML 写入
+// 时 HTML 解析器必然把它变成一个带 id 的 <b> 元素。两种实现下结果都是确定
+// 的，这条判定才有判别力。
+export const HTML_400 = "<b id=probe-x>bad</b> cron";
+
 const sched = (id, name, enabled) => ({
   id, name, repoFullName: "acme/probe", branches: ["main"],
   timeOfDay: "03:00", timezone: "UTC", delivery: { type: "none" },
@@ -39,7 +45,7 @@ export const MANY = [
  * stage 号是 stub 选择器不是顺序:服务端记住最后被告知的那个,顺序由探针显式
  * 驱动(r_a8a24674)。
  *
- *   1  写操作 503   2  写操作 401
+ *   1  写操作 503   2  写操作 401   3  写操作 400（体里带 HTML 片段）
  *   10 健康空列表   11 健康多行     其余 健康单行、写操作成功
  */
 export function scheduleOpRoutes() {
@@ -54,6 +60,8 @@ export function scheduleOpRoutes() {
         // 503 是这条路径最像真的那种失败。
         case 1: return rawResponse(503, "application/json", JSON.stringify({ error: C500 }));
         case 2: return rawResponse(401, "application/json", '{"error":"nope"}');
+        // 3：4xx —— scheduleOpText 四条分支里唯一把服务端文案放上屏的那条。
+        case 3: return rawResponse(400, "application/json", JSON.stringify({ error: HTML_400 }));
         default: return {};
       }
     },

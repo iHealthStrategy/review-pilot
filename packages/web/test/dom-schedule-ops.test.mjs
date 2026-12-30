@@ -17,6 +17,9 @@
  * 这个文件跑到一半不动、最后超时的话,第一反应不该是「环境跑不了」,先查
  * preamble 还在不在 —— 尤其是 W1 那条把写法换回 alert 的对照。
  *
+ * 4xx 这一支（V6 / W5）是 fu_644eb18a 补上的：它是 scheduleOpText 四条分支里
+ * 唯一把服务端文案放上屏的那条，此前在运行时一次都没被驱动过。
+ *
  * 不覆盖什么:删除按钮的确认框本轮不在改动范围内,confirm 被 stub 成恒 true,
  * 所以「用户按了取消」这条路径这里一条都没验(s_76358bb0)。
  */
@@ -28,11 +31,18 @@ import { buildTree, domGate, makeTree, mutate, runProbe } from "./dom-harness.mj
 import { SCHEDULE_OPS_PREAMBLE, SCHEDULE_OPS_PROBE } from "./dom-probes.mjs";
 // fixture 与 stub 路由表单独成一个非 test 模块:test/baseline-schedules.mjs
 // 要拿同一份去喂基线树和当前树(t_802e4916)。
-import { C500, scheduleOpRoutes } from "./schedules-op-fixture.mjs";
+import { C500, HTML_400, scheduleOpRoutes } from "./schedules-op-fixture.mjs";
 
 const RUN_503 = "定时扫描立即运行失败:服务暂时不可用";
 const DISABLE_503 = "定时扫描停用失败:服务暂时不可用";
 const DEL_503 = "定时扫描删除失败:服务暂时不可用";
+
+// 从 fixture 常量拼，不手抄：fixture 改了片段而这里没跟，必须当场红，不能
+// 悄悄假绿。拼的两头都是测试侧自己的字面量，不是被测函数算出来的
+// （r_a145da0e 禁的是后者）。冒号全部是半角，按 scheduleOpText / httpErrorMessage
+// 的实测字节写。路径跟在文案后面是既定口径，内部工具，利于排障（r_6b5f6330）。
+const T400 =
+  "定时扫描立即运行失败:HTTP 400: " + HTML_400 + " for /api/schedules/sch_fake_1/run";
 
 const trees = [];
 after(async () => {
@@ -174,6 +184,28 @@ test("V2: 401 时不弹框、不写英文串,话由登录门去说", async (t) =
   assert.ok(!s.view.includes("unauthorized"), `英文串上屏了:${s.view.slice(0, 200)}`);
 });
 
+/**
+ * V6：4xx 是 scheduleOpText 唯一把服务端文案放上屏的分支。fu_644eb18a 之前
+ * 它在运行时一次都没被驱动过，「只走 textContent」只有源码字符串断言守着。
+ *
+ * 两件事一起守，分开写：
+ *   · 文案照原样上屏（服务端说什么就显示什么，包括接口路径 —— r_6b5f6330）；
+ *   · 那段 HTML 只是文字，没有被解析成元素。
+ * 第二条才是安全性质；没有它，把写入换成 innerHTML 也能让第一条差一点点
+ * 过去（标签被吃掉），所以两条都要。
+ */
+test("V6: 4xx 的服务端文案原样上屏，HTML 片段只是文字，没被解析成元素", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const s = stageOf(await getRun(gate.chrome), "s4");
+
+  assert.equal(s.text, T400, "4xx 分支的文案不是服务端那一句");
+  assert.equal(s.probeEls, 0, "提示条里解析出了 #probe-x —— 写入走的是 innerHTML");
+  assert.equal(s.barChildEls, 0, "提示条长出了子元素，它不该有任何子节点");
+  assert.equal(s.pageProbeEls, 0, "整页任何地方都不该出现这个元素");
+  assert.equal(s.ops.alerts, 0, `4xx 还是弹框了：${JSON.stringify(s.ops.alertTexts)}`);
+});
+
 // --- V5 的常驻替代护栏(r_1f58c26c(3))。逐字节对拍脚本钉死一个 sha,不常驻;
 // 这两条读的是成功路径上有名有姓的事实,是它在 npm test 里的替身。 ---
 
@@ -308,4 +340,32 @@ test("负向对照:拿掉按钮态回滚,按钮就卡在「运行中…」", asy
   assert.equal(s.error, undefined, `s1 threw: ${s.error}`);
   assert.equal(s.runDisabled, true, "V4 没被推翻 —— 按钮居然自己好了");
   assert.equal(s.runLabel, "运行中…");
+});
+
+/**
+ * W5：把提示条的写入换成 innerHTML。
+ *
+ * 守的是本轮新增写入点的安全性质，正是 r_53f00ac8(B)(1) 点名要常驻的那一种：
+ * 文案看上去只是少了几个尖括号，普通的文字断言差一点就放过去了，真正分辨得
+ * 出来的是「解析没解析出元素」。每条对照只做一种变异。
+ *
+ * needle 在 build.mjs 里恰好命中一次（t_1be6e66f）：同名的 textContent 写入
+ * 另有一处在 clearScheduleOpError 里，靠右边的 scheduleOpText(err, op) 把两
+ * 者分开。
+ */
+test("负向对照：把提示条写入换成 innerHTML，V6 立刻变红", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await runOps(gate.chrome, "schedops_w5", {
+    file: buildFile,
+    needle:
+      '        document.getElementById("schedule-op-error").textContent = scheduleOpText(err, op);',
+    replacement:
+      '        document.getElementById("schedule-op-error").innerHTML = scheduleOpText(err, op);',
+  });
+  assert.equal(r.done, true, `对照自己的运行也必须跑完 (title=${r.title}, error=${r.error})`);
+  const s = r.result.s4;
+  assert.equal(s.error, undefined, `s4 threw: ${s.error}`);
+  assert.ok(s.probeEls > 0, "innerHTML 之后片段还是没解析成元素 —— 变异没落到实处");
+  assert.notEqual(s.text, T400, "V6 的文案断言没有被这条变异推翻");
 });

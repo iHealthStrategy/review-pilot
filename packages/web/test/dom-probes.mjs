@@ -2405,6 +2405,27 @@ export const SCHEDULE_OPS_PROBE = `
     };
   } catch (e) { out.s3c = { error: String((e && e.message) || e) }; }
 
+  // ---- s4：4xx。scheduleOpText 四条分支里唯一把服务端文案放上屏的那条，
+  // 在这之前只有源码断言守着（fu_644eb18a）。顺带让这条分支第一次在运行时
+  // 被真正驱动到。
+  try {
+    await fetch("/__probe/stage?s=3");
+    await loadSchedules();                       // 回到单行，行 id 固定
+    const s = { found: true };
+    const run = btn("[data-run]");
+    await run.onclick();                         // onclick 返回 promise，等它落定
+    s.text = barText();
+    const bar = barEl();
+    // 写入方式的判别。textContent 写的话片段还是一串文字，解析不出元素；
+    // innerHTML 写的话这里必然大于 0。三读分开：提示条内部、它有没有长出
+    // 子元素、以及整页（万一哪天提示挪了地方）。
+    s.probeEls = bar ? bar.querySelectorAll("#probe-x").length : -1;
+    s.barChildEls = bar ? bar.children.length : -1;
+    s.pageProbeEls = document.querySelectorAll("#probe-x").length;
+    s.ops = ops();
+    out.s4 = s;
+  } catch (e) { out.s4 = { error: String((e && e.message) || e) }; }
+
   // ---- s2:401,最后做。api() 清令牌、升登录门之后才 throw;applyMe 在 me
   // 为空时只藏 #userbar,loadSchedules 401 时直接 return 不重写 #schedules ——
   // 所以表格和三颗按钮原样留在页面上,第二、三颗照样驱动得了。
