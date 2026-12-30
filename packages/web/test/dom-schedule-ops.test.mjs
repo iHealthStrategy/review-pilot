@@ -24,55 +24,15 @@ import test, { after } from "node:test";
 import { strict as assert } from "node:assert";
 import { readFile } from "node:fs/promises";
 
-import { buildTree, domGate, makeTree, mutate, rawResponse, runProbe } from "./dom-harness.mjs";
+import { buildTree, domGate, makeTree, mutate, runProbe } from "./dom-harness.mjs";
 import { SCHEDULE_OPS_PREAMBLE, SCHEDULE_OPS_PROBE } from "./dom-probes.mjs";
-
-// 十个字符,放在响应体第 0 字节:V8 的 SyntaxError 只引用它解析失败的前十个
-// 字符,放得再靠后就算真漏了也测不出来。
-const C500 = "CANARY500X";
-
-const sched = (id, name, enabled) => ({
-  id, name, repoFullName: "acme/probe", branches: ["main"],
-  timeOfDay: "03:00", timezone: "UTC", delivery: { type: "none" },
-  enabled, running: false,
-});
-// enabled: true ⇒ 按钮写着「停用」⇒ turningOn 为 false ⇒ 文案走 disable 这一支。
-const ONE = [sched("sch_fake_1", "probe-sched", true)];
-const MANY = [
-  sched("sch_fake_1", "probe-a", true),
-  sched("sch_fake_2", "probe-b", false),
-  Object.assign(sched("sch_fake_3", "probe-c", true), { running: true }),
-];
+// fixture 与 stub 路由表单独成一个非 test 模块:test/baseline-schedules.mjs
+// 要拿同一份去喂基线树和当前树(t_802e4916)。
+import { C500, scheduleOpRoutes } from "./schedules-op-fixture.mjs";
 
 const RUN_503 = "定时扫描立即运行失败:服务暂时不可用";
 const DISABLE_503 = "定时扫描停用失败:服务暂时不可用";
 const DEL_503 = "定时扫描删除失败:服务暂时不可用";
-
-/**
- * 一个 key 同时兜住 GET 列表与三种写方法(runProbe 按前缀匹配),按 req.method
- * 分流。**列表永远健康**,失败只加在写操作上 —— 这样「表格还在、三颗按钮还
- * 能按」在每个 stage 都是前提而不是运气。
- *
- * stage 号是 stub 选择器不是顺序:服务端记住最后被告知的那个,顺序由探针显式
- * 驱动(r_a8a24674)。
- */
-function scheduleOpRoutes() {
-  return {
-    "/api/schedules": (req, state) => {
-      if (req.method === "GET") {
-        if (state.stage === 10) return [];          // 健康的空列表
-        if (state.stage === 11) return MANY;        // 健康的多行
-        return ONE;
-      }
-      switch (state.stage) {
-        // 503 是这条路径最像真的那种失败。
-        case 1: return rawResponse(503, "application/json", JSON.stringify({ error: C500 }));
-        case 2: return rawResponse(401, "application/json", '{"error":"nope"}');
-        default: return {};                          // 成功
-      }
-    },
-  };
-}
 
 const trees = [];
 after(async () => {

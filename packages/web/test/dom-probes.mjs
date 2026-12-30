@@ -2441,3 +2441,69 @@ export const SCHEDULE_OPS_PROBE = `
   document.title = "PROBE_DONE";
 })();
 `;
+
+/**
+ * #schedules 的成功路径快照,给 test/baseline-schedules.mjs 的逐字节对拍用。
+ *
+ * 只走健康响应:本轮改的是失败路径,成功路径的产出应当一个字节都不变。
+ * 两种 fixture 各取一次(空列表 / 多行),因为 renderSchedules 的两个分支
+ * (表格 / 「暂无定时扫描」)是两段不同的模板。
+ *
+ * 另外量一次版面:提示条为空时它的 offsetHeight 必须是 0,#schedules 的
+ * 顶边位置在基线与新版之间必须一致 —— 防的是「空 div 撑出一条空隙」这种
+ * 只有肉眼才发现得了的回归。基线树上没有这个节点,所以高度那一项在基线侧
+ * 报 null,脚本按「新版必须是 0」判,不做两侧对比。
+ */
+export const SCHEDULES_BASELINE_PROBE = `
+(async () => {
+  const out = {};
+  const until = async (pred, ms, what) => {
+    const t0 = Date.now();
+    for (;;) {
+      try { if (pred()) return; } catch (e) {}
+      if (Date.now() - t0 > ms) throw new Error("timeout waiting for " + what);
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  };
+  const snap = () => {
+    const root = document.querySelector("#schedules");
+    const notice = document.getElementById("schedule-op-error");
+    return {
+      found: true,
+      html: root.innerHTML,
+      // 版面:基线树上没有这个节点,noticeHeight 会是 null。
+      noticeHeight: notice ? notice.offsetHeight : null,
+      schedTop: Math.round(root.getBoundingClientRect().top),
+      headTop: Math.round(
+        document.getElementById("open-schedule-modal").getBoundingClientRect().top,
+      ),
+    };
+  };
+
+  try {
+    await until(() => me !== null, 8000, "boot (me)");
+    out.booted = true;
+  } catch (e) { out.boot = String((e && e.message) || e); }
+
+  // 多行:enabled true / false 各一条,外加一条 running —— 把 writeActions
+  // 的三颗按钮和 running 分支都渲染出来。
+  try {
+    await fetch("/__probe/stage?s=11");
+    await loadSchedules();
+    out.many = snap();
+  } catch (e) { out.many = { error: String((e && e.message) || e) }; }
+
+  // 空列表。
+  try {
+    await fetch("/__probe/stage?s=10");
+    await loadSchedules();
+    out.empty = snap();
+  } catch (e) { out.empty = { error: String((e && e.message) || e) }; }
+
+  const pre = document.createElement("pre");
+  pre.id = "rp-probe";
+  pre.textContent = encodeURIComponent(JSON.stringify(out));
+  document.body.appendChild(pre);
+  document.title = "PROBE_DONE";
+})();
+`;
