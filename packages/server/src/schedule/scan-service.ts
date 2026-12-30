@@ -6,6 +6,7 @@ import type { DiffFile, DiffFileStatus } from "../providers/git-provider.js";
 import type { CommandRunner } from "../review/command-runner.js";
 import type { RecordTokenUsageInput } from "../persistence/repository.js";
 import { cloneWithRetry } from "../review/git-clone.js";
+import { redactErrorText } from "../review/git-safety.js";
 import { changedRanges, filterToChangedLines } from "../review/diff-lines.js";
 import type { GraphCacheService } from "../review/graph-cache.js";
 import type { ReviewContext, ReviewEngine } from "../review/review-engine.js";
@@ -148,7 +149,9 @@ export class ScheduledScanService {
             branch,
             commitCount: commits.length,
             findings: [],
-            error: (err as Error).message,
+            // Persisted into lastScan and shown in the UI, so it is washed here,
+            // where the message first leaves the catch.
+            error: redactErrorText((err as Error).message),
           });
         }
       }

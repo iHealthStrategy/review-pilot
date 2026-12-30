@@ -225,6 +225,43 @@ test("ScheduledScanService: one branch's review failure doesn't abort the scan",
   assert.equal(result.totalFindings, 1); // failed branch contributes 0
 });
 
+test("ScheduledScanService: creds in a branch's review failure are redacted", async () => {
+  // Written out literally, not computed by the code under test (a broken
+  // redactor must not be able to keep this green).
+  const RAW =
+    "git fetch https://ci-bot:ghp_AAAABBBBCCCCDDDD@github.com/acme/web.git failed: fatal: Authentication failed";
+  const REDACTED =
+    "git fetch https://***@github.com/acme/web.git failed: fatal: Authentication failed";
+  const git = new FakeGit([
+    [/for-each-ref/, "good\nbad\n"],
+    [/log refs\/remotes\/origin\/good/, "g1\n"],
+    [/log refs\/remotes\/origin\/bad/, "b1\n"],
+    [/diff --name-status/, "M\tsrc/a.ts\n"],
+    [/diff .* -- src\/a\.ts/, "@@ +1 @@\n+z"],
+  ]);
+  const engine = {
+    kind: "mock" as const,
+    review: async (ctx: { pullRequest: { sourceBranch: string } }) => {
+      if (ctx.pullRequest.sourceBranch === "bad") throw new Error(RAW);
+      return [{ filePath: "src/a.ts", severity: "minor" as const, title: "t", detail: "d" }];
+    },
+  };
+  const service = new ScheduledScanService({
+    git,
+    createEngine: () => engine,
+    defaultEngine: "mock",
+    enabledEngines: ["mock"],
+    scan: async () => ["src/a.ts"],
+  });
+  const result = await service.scan({ ...config, branches: [] }, new Date("2026-06-10T20:00:00Z"));
+
+  // Asserting on the returned object is the same thing as asserting on what is
+  // persisted: Scheduler.runConfig writes the scan result straight into
+  // `lastScan` (`store.update(config.id, { ..., lastScan: result })`) with no
+  // transformation in between.
+  assert.equal(result.branches.find((b) => b.branch === "bad")!.error, REDACTED);
+});
+
 test("ScheduledScanService: a branch with no commits today is skipped", async () => {
   const git = new FakeGit([[/log refs\/remotes\/origin\/main/, ""]]); // no commits today
   const result = await makeService(git).scan(config, new Date("2026-06-10T20:00:00Z"));
