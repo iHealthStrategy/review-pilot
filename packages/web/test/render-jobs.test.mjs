@@ -976,8 +976,19 @@ test("adding job-detail changed no other section's wording, all twelve, all four
   for (const [kind, branch, want] of table) {
     assert.equal(jobsErrorText(ERRS[branch], kind), want, `${kind}/${branch}`);
   }
-  // The roster itself, so a kind cannot be dropped from the table above and
-  // from the registry in the same edit without this noticing.
+  // What this assertion catches: the table's kind set drifting away from the
+  // registry's viaJobsErrorText column while the length and all forty-eight
+  // wordings still line up — swap one kind's four rows for a duplicate of
+  // another kind's and this is the only assertion in this file that moves.
+  //
+  // What it does NOT catch: a kind dropped from the table AND from the
+  // registry in one edit. Both sides shrink together and all three assertions
+  // in this test stay green. That edit is caught outside this test, by the
+  // cross-checks that hold the registry against the production source, which
+  // the same edit does not touch — among them "the registry and
+  // errorBarKind's closed table agree, both ways" in this file, and
+  // "jobsErrorText's call sites cover exactly the kinds the registry says go
+  // through it" in build.test.mjs.
   assert.deepEqual(
     [...new Set(table.map((r) => r[0]))].sort(),
     roster,
