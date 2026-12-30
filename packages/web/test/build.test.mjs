@@ -263,7 +263,14 @@ test("negative control: rule one catches a name build.mjs calls directly", async
   // jobsBackoffMs is written out in loadJobs (`const wait = jobsBackoffMs(…)`),
   // so rule one alone is enough to mark it referenced.
   assert.deepEqual(
-    await scanMutatedTree("scan_r1", "  jobsBackoffMs,\n  errorBarKind,\n];", "  errorBarKind,\n];"),
+    await scanMutatedTree(
+      "scan_r1",
+      // Extended by one line when authRetryable was appended: the anchor is
+      // unique only because it ends the ARRAY (`];`) rather than the export
+      // block (`};`), so it has to reach the real last entry.
+      "  jobsBackoffMs,\n  errorBarKind,\n  authRetryable,\n];",
+      "  errorBarKind,\n  authRetryable,\n];",
+    ),
     ["jobsBackoffMs"],
   );
 });
@@ -1077,4 +1084,49 @@ test("the jobs backoff ladder is computed by the tested pure function", async ()
     /jobsFailStreak >= 3 \? Date\.now\(\) \+ 60000/,
     "the untestable nested ternary is gone",
   );
+});
+
+// ---------------------------------------------------------------------------
+// authRetryable and jobsErrorText classify on the same three message shapes.
+// They are two functions on purpose — one decides an IDENTITY action, the
+// other produces wording — which means the shared part can drift.
+//
+// This is the SOURCE half of that guard: the three regexes are literally the
+// same three. The behavioural half lives in render-jobs.test.mjs and feeds
+// one list of messages to both; it catches a regex that changed MEANING, this
+// one catches a regex that changed in one body and not the other even where
+// no message in that list happens to tell the difference.
+//
+// Full-line comments are stripped first (r_9d038a56): both bodies name these
+// regexes in prose, and a reworded comment must not move this count.
+// ---------------------------------------------------------------------------
+
+test("authRetryable classifies on the same three regexes as jobsErrorText", async () => {
+  const src = await readFile(resolve(root, "src/render-jobs.mjs"), "utf8");
+  const body = (name) => {
+    const start = src.indexOf(`function ${name}(`);
+    assert.ok(start >= 0, `${name} is defined`);
+    // To the next top-level `}` at column 0 — every function in this file is
+    // written at the top level, so that is its closing brace.
+    const end = src.indexOf("\n}\n", start);
+    assert.ok(end > start, `${name} has a top-level close`);
+    return src
+      .slice(start, end)
+      .split("\n")
+      .filter((l) => !l.trim().startsWith("//"))
+      .join("\n");
+  };
+  const tests = (text) => [...text.matchAll(/if \((\/[^\n]*?\/)\.test\(msg\)\)/g)].map((m) => m[1]);
+
+  const inRetryable = tests(body("authRetryable"));
+  const inWording = tests(body("jobsErrorText"));
+  // Stated rather than assumed: a slice that came back empty would make the
+  // comparison below pass by saying nothing.
+  assert.equal(inRetryable.length, 3, `authRetryable: ${inRetryable.join(" ")}`);
+  assert.equal(inWording.length, 3, `jobsErrorText: ${inWording.join(" ")}`);
+  assert.deepEqual([...inRetryable].sort(), [...inWording].sort());
+  // Every one of them anchored. An unanchored regex would let a server that
+  // echoes one of these shapes back inside its own 4xx detail relabel its
+  // refusal as a transport glitch and earn three more requests.
+  for (const re of inRetryable) assert.ok(re.startsWith("/^"), `not anchored: ${re}`);
 });

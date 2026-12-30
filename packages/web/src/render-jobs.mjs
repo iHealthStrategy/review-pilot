@@ -618,6 +618,60 @@ function jobsBackoffMs(failStreak) {
 }
 
 /**
+ * Does this failure of /api/auth/me mean "keep the token and try again", or
+ * "clear it and go back to the login gate"? True = keep + retry.
+ *
+ * Deliberately NOT merged into jobsErrorText and deliberately not a flag on
+ * it: this one decides an IDENTITY action, that one produces wording, and a
+ * change made for the sake of one would silently change the other. What the
+ * two DO share is the classification — the three anchored regexes below are
+ * the same three jobsErrorText branches on. render-jobs.test.mjs pins that
+ * with a behavioural cross-check, feeding one list of messages to both,
+ * rather than by reading either body.
+ *
+ * The 401 branch is first for READABILITY, not for correctness: measured on
+ * this checkout the literal "unauthorized" matches none of the three regexes
+ * below it, so moving it changes no answer today. It is written first because
+ * it is the one case where the caller must not retry at all, and because a
+ * later regex loosened into an .includes would start reaching it.
+ */
+function authRetryable(err) {
+  const msg = err && err.message ? String(err.message) : "";
+  // api() throws this exact string on a 401, before its !ok branch, and has
+  // already done setToken("") + me = null + applyMe() + showAuth(). Falling
+  // through to the default `true` would put a 401 into the retry loop: three
+  // more requests carrying a token the server just refused.
+  if (msg === "unauthorized") return false;
+  // 5xx. The server is up enough to answer and may well answer differently a
+  // second from now. httpErrorMessage's "HTTP <code>" prefix is what makes
+  // this readable; change the prefix there and this collapses into the
+  // default below.
+  if (/^HTTP 5\d\d/.test(msg)) return true;
+  // 4xx that is not 401: the server read the request and refused it.
+  //
+  // Measured on this checkout, /api/auth/me cannot produce one. requiredRole
+  // in packages/server/src/auth/authorize.ts names this pathname in its
+  // "viewer" group, viewer is the lowest rank, and the RBAC block in
+  // rest-api.ts answers "no principal" with 401 and "role too low" with 403 —
+  // so 403 is unreachable for the lowest role, the route exists so 404 is
+  // unreachable, and the server emits no 429 anywhere. A 403/404/429 arriving
+  // here therefore came from a proxy, a gateway or a WAF, and this branch is
+  // contract backstop only. A real 429 would need Retry-After handled along
+  // with it; that is a separate pool item, not an exception carved out here.
+  if (/^HTTP 4\d\d/.test(msg)) return false;
+  // A 2xx whose body is not JSON. api() turns that into this ONE fixed
+  // string. Anchored with ^, never `includes`, for jobsErrorText's reason: a
+  // server that echoes the phrase back must not be able to relabel its own
+  // refusal as a transport glitch and earn three more requests.
+  if (/^响应格式异常:/.test(msg)) return true;
+  // A rejected fetch, and anything unrecognised: keep the token, retry. The
+  // asymmetry is the argument — keeping a token that turns out to be dead
+  // costs one more login, clearing a live one costs a session the reader did
+  // nothing to lose.
+  return true;
+}
+
+/**
  * Inlining order = array order. `scripts/build.mjs` reads only this export, so
  * a new top-level function that is not added here becomes a ReferenceError in
  * the browser that `build.test.mjs`'s syntax check cannot see.
@@ -643,6 +697,7 @@ export const INLINE_RENDER_FNS = [
   httpErrorMessage,
   jobsBackoffMs,
   errorBarKind,
+  authRetryable,
 ];
 
 export {
@@ -666,4 +721,5 @@ export {
   httpErrorMessage,
   jobsBackoffMs,
   errorBarKind,
+  authRetryable,
 };

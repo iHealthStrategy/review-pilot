@@ -4,6 +4,7 @@ import { dirname, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  authRetryable,
   elideSecret,
   httpErrorMessage,
   installBlockHtml,
@@ -312,11 +313,19 @@ test("jobsErrorText: the 4xx branch is still tried before the 格式异常 one",
   // order starts deciding real cases, and a server could relabel its own
   // failure as ours. Pinning it costs one line and makes that change arrive
   // as a red test instead of silently.
-  const src = await readFile(resolve(root, "src/render-jobs.mjs"), "utf8");
-  // Anchored on the whole `if`, never on the bare regex: /^HTTP 4\d\d/ also
-  // appears in a docstring further down the file, so indexOf on the bare form
-  // would quietly start answering for THAT line the moment this branch was
-  // deleted — and report the order as fine.
+  // Scoped to jobsErrorText's OWN body, which is what this case is named
+  // after. It used to count across the whole file; authRetryable now carries
+  // these same two lines by design (it classifies on the same three shapes),
+  // so a file-wide count answers 2 and says nothing about either function.
+  // That the two stay in step is a separate judgement, pinned twice: by the
+  // behavioural cross-check at the bottom of this file, and by a source
+  // parity assertion in build.test.mjs.
+  //
+  // toString() also disposes of the hazard the old comment here flagged — a
+  // docstring further down the file carrying the bare regex — because a
+  // function body has no docstring in it. The anchor stays the whole `if`
+  // anyway: it costs nothing and keeps the assertion about a BRANCH.
+  const src = jobsErrorText.toString();
   const fourxx = "if (/^HTTP 4\\d\\d/.test(msg))";
   const fmt = "if (/^响应格式异常:/.test(msg))";
   assert.equal(src.split(fourxx).length - 1, 1, "exactly one 4xx branch");
@@ -1215,4 +1224,118 @@ test('installBlockHtml: a null command renders the literal "null" (existing beha
   const a = instAttrs(installBlockHtml("x", "y", null));
   assert.equal(a["data-copy"], "null");
   assert.equal(instVisible(installBlockHtml("x", "y", null)), "null");
+});
+
+
+// ---------------------------------------------------------------------------
+// authRetryable — "keep the token and try again" vs "clear it and go back to
+// the login gate". init() is its only caller.
+// ---------------------------------------------------------------------------
+
+test("authRetryable: a 401 never gets a retry", () => {
+  // api() throws this exact string and has already cleared the token. Three
+  // more requests carrying a token the server just refused is the thing this
+  // first branch exists to stop, and it has to beat every regex below it.
+  assert.equal(authRetryable(new Error("unauthorized")), false);
+});
+
+test("authRetryable: 5xx and a non-JSON 2xx are retried, other 4xx are not", () => {
+  for (const m of ["HTTP 500: 服务暂时不可用 for /api/auth/me", "HTTP 503: x", "HTTP 599: x"]) {
+    assert.equal(authRetryable(new Error(m)), true, m);
+  }
+  assert.equal(authRetryable(new Error("响应格式异常:服务返回的内容不是合法 JSON")), true);
+  for (const m of ["HTTP 400: x", "HTTP 403: forbidden", "HTTP 404: x", "HTTP 429: x", "HTTP 499: x"]) {
+    assert.equal(authRetryable(new Error(m)), false, m);
+  }
+});
+
+test("authRetryable: a rejected fetch and anything unrecognised keep the token", () => {
+  // The asymmetry is the whole argument: keeping a dead token costs one more
+  // login, clearing a live one costs a session the reader did nothing to lose.
+  assert.equal(authRetryable(new TypeError("Failed to fetch")), true);
+  assert.equal(authRetryable(new Error("NetworkError when attempting to fetch resource.")), true);
+  assert.equal(authRetryable(new Error("something nobody has seen")), true);
+});
+
+test("authRetryable: no message at all is still an answer, not a crash", () => {
+  // init() hands it whatever came out of the catch. A thrown string, a thrown
+  // null and a thrown object with no message all reach here.
+  for (const e of [undefined, null, {}, "unauthorized", new Error("")]) {
+    assert.equal(authRetryable(e), true, String(e));
+  }
+});
+
+test("authRetryable: the three classifying regexes are anchored at the start", () => {
+  // Not `includes`: a 4xx whose server detail quotes one of the other two
+  // shapes must stay a 4xx. httpErrorMessage puts the server's own text into
+  // the message, so this is reachable without anyone being malicious.
+  assert.equal(authRetryable(new Error("HTTP 400: upstream said HTTP 503")), false);
+  assert.equal(authRetryable(new Error("HTTP 400: 响应格式异常:上游这么说的")), false);
+  // And the reverse: a transport failure whose text merely mentions a 4xx is
+  // not a refusal by the server.
+  assert.equal(authRetryable(new Error("Failed to fetch, server was at HTTP 403 earlier")), true);
+});
+
+/**
+ * The cross-check the two functions' own comments promise, done by BEHAVIOUR
+ * rather than by reading either body: one list of messages goes into both,
+ * and jobsErrorText's wording says which of its four branches took it. If
+ * either function's regexes move — an anchor dropped, 5\d\d widened, a
+ * branch reordered — some message in the list changes bucket in one and not
+ * the other and this goes red.
+ *
+ * The agreed table, and the one place the two legitimately differ:
+ *   5xx       → retry      badjson → retry
+ *   4xx       → clear      network → retry
+ *   "unauthorized" is authRetryable's own first branch; jobsErrorText has no
+ *   reason to know about it and buckets it as network. Listed explicitly so
+ *   that the divergence is a stated fact rather than a gap in the list.
+ */
+test("authRetryable and jobsErrorText classify the same message the same way", () => {
+  const bucket = (msg) => {
+    const t = jobsErrorText(new Error(msg), "jobs");
+    if (t.includes("服务暂时不可用")) return "5xx";
+    if (t.includes("服务返回格式异常")) return "badjson";
+    if (t.includes("网络连接失败")) return "network";
+    return "4xx";
+  };
+  const retryForBucket = { "5xx": true, badjson: true, network: true, "4xx": false };
+
+  const messages = [
+    "HTTP 500: 服务暂时不可用 for /api/auth/me",
+    "HTTP 503: x",
+    "HTTP 599: x",
+    "HTTP 400: bad request",
+    "HTTP 403: forbidden: requires 'admin'",
+    "HTTP 404: job not found: j1",
+    "HTTP 429: slow down",
+    "HTTP 499: x",
+    "响应格式异常:服务返回的内容不是合法 JSON",
+    "Failed to fetch",
+    "NetworkError when attempting to fetch resource.",
+    "",
+    "something nobody has seen",
+    // Anchor probes: the shapes appear, but not at the start.
+    "upstream returned HTTP 500 to us",
+    "proxy says 响应格式异常:x",
+    "HTTP 400: upstream said HTTP 503",
+    // Codes just outside both classes.
+    "HTTP 302: x",
+    "HTTP 200: x",
+    "HTTP 600: x",
+  ];
+  // The list has to actually reach all four buckets, or agreement is cheap.
+  const seen = new Set(messages.map(bucket));
+  assert.deepEqual([...seen].sort(), ["4xx", "5xx", "badjson", "network"]);
+
+  for (const m of messages) {
+    assert.equal(
+      authRetryable(new Error(m)),
+      retryForBucket[bucket(m)],
+      `${JSON.stringify(m)} is ${bucket(m)} to jobsErrorText`,
+    );
+  }
+  // The stated divergence.
+  assert.equal(bucket("unauthorized"), "network");
+  assert.equal(authRetryable(new Error("unauthorized")), false);
 });
