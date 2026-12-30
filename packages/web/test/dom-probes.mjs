@@ -2580,3 +2580,213 @@ export const SCHEDULES_BASELINE_PROBE = `
   document.title = "PROBE_DONE";
 })();
 `;
+
+/**
+ * The #scan-modal-body probe: what one scheduled scan's result modal does
+ * when its load fails.
+ *
+ * The bug it is for: showScanDetail did await load("/api/schedules/" + id,
+ * null), and load() hands its fallback back on ANY failure -- a 401, a 5xx, a
+ * body that is not JSON, the network being down. The guard under it then said
+ * "尚无扫描结果(还没成功跑过一次)", a positive sentence, and a false one for a
+ * scan that has in fact been running every day. The failure state and the
+ * genuine never-ran state were byte-identical, which is why this judgement
+ * has to run in a browser rather than read the source.
+ *
+ * Stage ORDER is load-bearing in three places:
+ *   - s9 (401) runs LAST. api() clears the token and raises the login gate,
+ *     and nothing after it could reach the server.
+ *   - s8 is a HEALTHY load placed immediately before it, on purpose. What the
+ *     401 has to make disappear is a real rendered scan result -- a repo
+ *     name, a branch name, a finding -- and "innerHTML is an empty string"
+ *     alone would be green even if nothing had ever been painted.
+ *   - s6 / s7 drive showScanDetail themselves rather than through stage(),
+ *     because each needs two calls in a row.
+ *
+ * Every stage calls closeModal first and records whether the modal was open
+ * BEFORE the call. The modal never closes by itself, so without that reset
+ * "a 401 does not open the modal" would be satisfied by a leftover open state
+ * from the stage before and would be green forever (r_14890292).
+ *
+ * Stage numbers are set out loud with /__probe/stage?s=N, never by counting
+ * requests server-side (r_a8a24674). s=9 is the healthy one, not s=0: the
+ * harness reads Number(s) || 1, so 0 would fall back to the 503.
+ *
+ * Everything is scoped to #scan-modal, never document.body: the dump carries
+ * the page's own inline script source, so a whole-page search always hits.
+ *
+ * No backtick and no dollar-brace anywhere in here: this file is itself a
+ * template literal and either one would end it early (t_79bb71ba).
+ */
+export const SCAN_DETAIL_PROBE = `
+(async () => {
+  const out = {};
+  const until = async (pred, ms, what) => {
+    const t0 = Date.now();
+    for (;;) {
+      try { if (pred()) return; } catch (e) {}
+      if (Date.now() - t0 > ms) throw new Error("timeout waiting for " + what);
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  };
+
+  const CFG = window.__RP_PROBE_CFG__;
+  const ID_A = CFG.idA;
+  const ID_B = CFG.idB;
+
+  // Count the page's own detail requests and remember the last URL it built.
+  // Page-side, not server-side: Chrome retries a reset idempotent GET inside
+  // its own HTTP stack, so the two numbers are not the same (r_e5a863ac).
+  // The list poll asks for "/api/schedules", which does not contain
+  // "/api/schedules/", so it is not counted.
+  let detailFetches = 0;
+  let lastUrl = null;
+  const realFetch = window.fetch;
+  window.fetch = (u, o) => {
+    if (String(u).indexOf("/api/schedules/") >= 0) { detailFetches += 1; lastUrl = String(u); }
+    return realFetch(u, o);
+  };
+
+  const snap = () => {
+    const modal = document.getElementById("scan-modal");
+    const body = document.getElementById("scan-modal-body");
+    const title = document.getElementById("scan-modal-title");
+    const bar = body.querySelector("#scan-detail-error");
+    const txt = body.querySelector("#scan-detail-error-text");
+    const btn = body.querySelector("#scan-detail-error-retry");
+    const bodyText = body.textContent || "";
+    return {
+      open: modal.classList.contains("open"),
+      bar: !!bar,
+      barText: txt ? txt.textContent : null,
+      barAria: bar ? bar.getAttribute("aria-live") : null,
+      retry: !!btn,
+      // The sentence this whole round exists to keep off the failure path.
+      empty: bodyText.indexOf("尚无扫描结果") >= 0,
+      panel: !!body.querySelector("h3"),
+      title: title.textContent,
+      html: body.innerHTML,
+      blank: body.innerHTML === "",
+      probeEls: body.querySelectorAll("[data-probe]").length,
+      // OUTSIDE the modal: the #schedules list is fed by a different request
+      // and must come through a detail failure untouched.
+      schedTable: !!document.querySelector("#schedules table"),
+      schedBar: !!document.getElementById("schedules-error"),
+      gateOpen: !!document.querySelector(".auth-gate.open"),
+      lastUrl: lastUrl,
+      stageSeen: null,
+      found: true,
+    };
+  };
+
+  const stage = async (n, id) => {
+    closeModal("scan-modal");
+    const modalBefore = document.getElementById("scan-modal").classList.contains("open");
+    await fetch("/__probe/stage?s=" + n);
+    await showScanDetail(id === undefined ? ID_A : id);
+    const s = snap();
+    s.stageSeen = n;
+    s.modalBefore = modalBefore;
+    return s;
+  };
+
+  try {
+    await until(() => me !== null, 8000, "boot (me)");
+    out.booted = true;
+  } catch (e) { out.boot = String((e && e.message) || e); }
+
+  // ---- s0: the premise. A healthy load really does paint the panel, so
+  // every "this is not the panel" judgement below means something rather
+  // than being satisfied by a showScanDetail that does nothing in here.
+  try { out.s0 = await stage(9); }
+  catch (e) { out.s0 = { error: String((e && e.message) || e) }; }
+
+  // ---- s1: 503. The bar goes up and the false sentence is NOT what shows.
+  try { out.s1 = await stage(1); }
+  catch (e) { out.s1 = { error: String((e && e.message) || e) }; }
+
+  // ---- s2: 200 with no lastScan -- the one case where that sentence is
+  // true. It has to be unchanged, and it must NOT come with an error bar.
+  try { out.s2 = await stage(2); }
+  catch (e) { out.s2 = { error: String((e && e.message) || e) }; }
+
+  // ---- s3: 404. rest-api.ts answers a miss by echoing the id back, so the
+  // judgement is that neither the id nor the server's own wording arrives.
+  try { out.s3 = await stage(3); }
+  catch (e) { out.s3 = { error: String((e && e.message) || e) }; }
+
+  // ---- s4: 403 whose detail is markup of the SERVER's own making (a proxy,
+  // a WAF, a validation message). Bytes the responder picked, not ones
+  // derived from the id.
+  try { out.s4 = await stage(4); }
+  catch (e) { out.s4 = { error: String((e && e.message) || e) }; }
+
+  // ---- s5: 200, body is not JSON.
+  try { out.s5 = await stage(5); }
+  catch (e) { out.s5 = { error: String((e && e.message) || e) }; }
+
+  // ---- s6: the retry really re-sends, and brings the panel back.
+  try {
+    closeModal("scan-modal");
+    await fetch("/__probe/stage?s=1");
+    await showScanDetail(ID_A);
+    const before = snap();
+    await fetch("/__probe/stage?s=9");
+    const btn = document.getElementById("scan-detail-error-retry");
+    // One synchronous block: api() calls fetch before its first await and
+    // showScanDetail calls api() before its own, so the click's request is
+    // issued inside click() itself and no timer can slip between the two
+    // readings.
+    const n0 = detailFetches;
+    if (btn) btn.click();
+    const issued = detailFetches - n0;
+    // Bounded, and it must NOT throw: with the onclick gone this has to
+    // report a clean "it stayed broken", not an exception.
+    try { await until(() => !document.getElementById("scan-detail-error"), 2000, "recovery"); }
+    catch (e) { out.s6timedOut = true; }
+    out.s6 = Object.assign({}, snap(), {
+      hadButton: !!btn,
+      beforeBar: before.bar,
+      clickIssued: issued,
+      found: true,
+    });
+  } catch (e) { out.s6 = { error: String((e && e.message) || e) }; }
+
+  // ---- s7: scan A fails, then scan B fails. There is no build-once guard
+  // here, so the bar is rebuilt -- but the handler still has to follow the
+  // reader: pressing 重试 must ask for B, the scan they are looking at.
+  try {
+    closeModal("scan-modal");
+    await fetch("/__probe/stage?s=1");
+    await showScanDetail(ID_A);
+    await showScanDetail(ID_B);
+    const btn = document.getElementById("scan-detail-error-retry");
+    const n0 = detailFetches;
+    if (btn) btn.click();
+    out.s7 = Object.assign({}, snap(), {
+      hadButton: !!btn,
+      clickIssued: detailFetches - n0,
+      clickedUrl: lastUrl,
+      found: true,
+    });
+  } catch (e) { out.s7 = { error: String((e && e.message) || e) }; }
+
+  // ---- s8: a healthy load again, and this one is a PREMISE rather than a
+  // judgement of its own: it is the scan result s9 has to make disappear.
+  try { out.s8 = await stage(9); }
+  catch (e) { out.s8 = { error: String((e && e.message) || e) }; }
+
+  // ---- s9: 401, and it runs LAST. The login gate is already covering the
+  // page, so no bar and no modal -- but unlike thirteen of the fourteen read
+  // guards this one EMPTIES, because closeModal only takes the open class
+  // off and what is inside is the previous session's scan.
+  try { out.s9 = await stage(6); }
+  catch (e) { out.s9 = { error: String((e && e.message) || e) }; }
+
+  const pre = document.createElement("pre");
+  pre.id = "rp-probe";
+  pre.textContent = encodeURIComponent(JSON.stringify(out));
+  document.body.appendChild(pre);
+  document.title = "PROBE_DONE";
+})();
+`;
