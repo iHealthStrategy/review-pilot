@@ -270,13 +270,23 @@ test("A14: an answer made with a session that has since been replaced is dropped
   assert.equal(s.boot.navUsers, "none", "the admin-only nav was never revealed");
   assert.equal(s.boot.activeView, null, "and no view was painted for an identity the page does not have");
   assert.deepEqual(s.rejections, []);
-  // Recorded, not endorsed. `retryable` is still at the true it starts at when
-  // the loop leaves by this door, so the exhausted-retries sentence is written
-  // even though nothing failed to connect. The advice it gives is still the
-  // right one and the token it promises is still there, so it is pinned as it
-  // stands rather than quietly left unasserted — changing it should be a
-  // decision, not a drift. The round's report carries it as an open item.
-  assert.equal(s.boot.bootFail, FAILED);
+  // fu_7cebead2, fixed. This door used to write the exhausted-retries sentence
+  // — `retryable` is still at the true it starts at — and that sentence was a
+  // lie: the server answered this request perfectly well, the answer just
+  // belonged to a session that is gone. So this branch now writes nothing at
+  // all, and it does not clear the token either: what is in storage is a
+  // NEWER session, and dropping it would throw away the login the reader has
+  // just obtained. The login gate says the whole of what there is to say.
+  //
+  // WHAT IS STILL OPEN, and why fu_7cebead2 does NOT close on this round: the
+  // reader is left standing at the login gate and has to refresh by hand
+  // before that new session is used. Re-running the attempt with the new
+  // token is a different change — it needs an attempt cap, isolation from the
+  // existing retry budget, and an argument that a session being replaced over
+  // and over cannot spin — and none of that is in this round's scope.
+  assert.equal(s.boot.bootFail, "", "a door the server answered must not claim the connection failed");
+  // The token is still the NEW one (asserted above as tokenIsSwapped): this
+  // branch takes neither of the two exits the exhausted path has.
 });
 
 // ---------------------------------------------------------------------------
@@ -417,7 +427,7 @@ test("negative control: without the generation check, a replaced session's answe
     swapTo: "TOKB",
     mutation: {
       file: buildFile,
-      needle: "              if (token() !== sent) { me = null; break; }\n",
+      needle: "              if (token() !== sent) { me = null; sessionChanged = true; break; }\n",
       replacement: "",
     },
   });
@@ -427,4 +437,38 @@ test("negative control: without the generation check, a replaced session's answe
   // session was replaced while that answer was in the air.
   assert.equal(r.result.boot.navUsers, "", "A14's hidden nav is pinned by the check, not by luck");
   assert.equal(r.result.boot.activeView, "view-tasks", "and so is its empty main");
+});
+
+/**
+ * M7: the `sessionChanged` half of the collapsed condition is deleted, so the
+ * generation-check door falls back through the exhausted-retries exit and
+ * writes 连接服务失败 again — the false sentence fu_7cebead2 reported.
+ *
+ * A14's control and only A14's: no other case in this file replaces a session
+ * mid-flight, so this edit leaves every one of them green. It is also the
+ * complement of M6 — M6 deletes the check itself (the answer gets applied),
+ * this one keeps the check and breaks only what the page SAYS afterwards.
+ */
+test("negative control: without sessionChanged, a door that worked claims the connection failed", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await runBoot(gate.chrome, "boot_m7", {
+    mePlan: ["ok"],
+    swapTo: "TOKB",
+    mutation: {
+      file: buildFile,
+      needle: "          if (!me && !sessionChanged) {\n",
+      replacement: "          if (!me) {\n",
+    },
+  });
+  assert.equal(r.done, true, `the control's own run must finish too (title=${r.title}, error=${r.error})`);
+  assert.equal(
+    r.result.boot.bootFail,
+    FAILED,
+    "A14's empty bootFail is pinned by the new flag, not by luck",
+  );
+  // The rest of A14 is untouched by this edit: the answer is still dropped.
+  // Said out loud so the control cannot be read as "the generation check broke".
+  assert.equal(r.result.boot.navUsers, "none", "the answer is still dropped");
+  assert.equal(r.result.boot.activeView, null);
 });

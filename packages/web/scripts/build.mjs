@@ -2521,6 +2521,9 @@ curl \${o}/api/jobs      -H "Authorization: Bearer rpat_…"</pre>
           // run and every view is display:none.
           boot.textContent = "正在连接服务,重试中…";
           let retryable = true;
+          // 这个循环有两种「没拿到身份」的结局,收尾处要分开对待,所以多记
+          // 一个标志:代际检查命中(会话在请求飞行中被换掉)是其中一种。
+          let sessionChanged = false;
           for (let i = 0; i < BOOT_RETRY_DELAYS_MS.length + 1; i++) {
             // The token this attempt is made with. If it changed while the
             // request was in flight — the reader logged out, or logged in
@@ -2531,7 +2534,7 @@ curl \${o}/api/jobs      -H "Authorization: Bearer rpat_…"</pre>
             const sent = token();
             try {
               const meRes = await api("/api/auth/me");
-              if (token() !== sent) { me = null; break; }
+              if (token() !== sent) { me = null; sessionChanged = true; break; }
               me = meRes.user;
               rolesManagedExt = !!meRes.rolesManagedExternally;
               break;
@@ -2548,7 +2551,22 @@ curl \${o}/api/jobs      -H "Authorization: Bearer rpat_…"</pre>
           }
           // Success, retries exhausted and refused-outright all pass here.
           boot.textContent = "";
-          if (!me) {
+          // 代际检查命中时两条路都不走(fu_7cebead2)。
+          //
+          // 不写「连接服务失败」:服务刚刚正常应答了这一次请求,只是答案属于
+          // 一个已经不在的会话。retryable 还停在它的初值 true 上,所以这一支
+          // 原本会写出那句话 —— 一句假话。
+          //
+          // 也不清令牌:storage 里躺着的是一个**更新**的会话,清掉它等于把
+          // 用户刚拿到的登录状态扔了。
+          //
+          // 两条都不走,登录门自己把话说完。
+          //
+          // 已知遗留,fu_7cebead2 据此**不关单**:这一支下用户仍停在登录门,
+          // 要手动刷新才能用上那个新会话。用新令牌自动重走一次是另一条路,
+          // 它要带的次数上限、与现有重试预算的隔离、以及防止连续换令牌打转的
+          // 论证都不在本轮范围内。
+          if (!me && !sessionChanged) {
             // Only the retryable kinds end with the token still in place, and
             // only they get a word about it. Fixed text, textContent, no part
             // of any message or URL.
