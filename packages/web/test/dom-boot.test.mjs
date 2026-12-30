@@ -55,7 +55,8 @@ after(async () => {
  * the probe's closed table. `seedToken` puts a session in localStorage instead
  * of handing it over in the fragment — needed only where the fragment has to
  * carry something else, because consumeAuthFragment reads rp_session OR
- * oidc_error, never both.
+ * oidc_error, never both. `swapTo` asks the preamble to put a DIFFERENT
+ * session into storage while the first attempt is still in flight.
  *
  * The budget is 24000 of PAGE time, not wall clock: two retries are 4s of page
  * time and Chrome's virtual clock spends well under a second of real time on
@@ -72,7 +73,7 @@ async function runBoot(chrome, tag, opts) {
     probe: BOOT_PROBE,
     preamble: BOOT_PREAMBLE,
     cfg: { mePlan: opts.mePlan, after: opts.after || "none" },
-    bootCfg: { mePlan: opts.mePlan, token: opts.seedToken || "" },
+    bootCfg: { mePlan: opts.mePlan, token: opts.seedToken || "", swapTo: opts.swapTo || "" },
     routes: { "/api/usage/skill": () => ({ rows: [] }) },
     hash: opts.hash === undefined ? "#rp_session=TOKA" : opts.hash,
     budget: 24000,
@@ -234,6 +235,51 @@ test("A11: with no session at all, neither boot element is ever written", async 
 });
 
 // ---------------------------------------------------------------------------
+// Session generation, at its minimum.
+// ---------------------------------------------------------------------------
+
+let swapRun = null;
+test("A14: an answer made with a session that has since been replaced is dropped", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  // The preamble hands the request to the real fetch and only THEN calls the
+  // page's own setToken, so a second session lands while the first attempt is
+  // still in the air — through the same door the login and logout paths use
+  // (r_7b2f33ca), not by writing to a page variable. The server answers that
+  // attempt normally, with an administrator: the answer is perfectly good, it
+  // just belongs to a session that is no longer the page's.
+  //
+  // WHAT THIS DOES NOT COVER. Only the one check init()'s retry loop makes:
+  // the token at send differs from the token at return, inside that loop. The
+  // general problem — any late response overwriting a newer identity, from a
+  // request made anywhere else on the page — is not covered by this case, by
+  // this file, or by this round (r_96a8e241); it is pooled separately.
+  const s = ok((swapRun ??= await runBoot(gate.chrome, "boot_a14", { mePlan: ["ok"], swapTo: "TOKB" })));
+
+  assert.equal(s.boot.meCalls, 1, "asked once: a replaced session is not a reason to ask again");
+  assert.equal(
+    s.boot.tokenIsSwapped,
+    true,
+    "the NEW session is still in storage — dropping the answer must not drop it too",
+  );
+  // What "dropped" means, read three ways. None of them is a restatement of
+  // the others: the gate is what the reader sees, navUsers is the admin-only
+  // nav that applyMe would have revealed had an identity been applied, and
+  // activeView is showView having run at all.
+  assert.equal(s.boot.gateOpen, true, "the page ends with no identity");
+  assert.equal(s.boot.navUsers, "none", "the admin-only nav was never revealed");
+  assert.equal(s.boot.activeView, null, "and no view was painted for an identity the page does not have");
+  assert.deepEqual(s.rejections, []);
+  // Recorded, not endorsed. `retryable` is still at the true it starts at when
+  // the loop leaves by this door, so the exhausted-retries sentence is written
+  // even though nothing failed to connect. The advice it gives is still the
+  // right one and the token it promises is still there, so it is pinned as it
+  // stands rather than quietly left unasserted — changing it should be a
+  // decision, not a drift. The round's report carries it as an open item.
+  assert.equal(s.boot.bootFail, FAILED);
+});
+
+// ---------------------------------------------------------------------------
 // showView's guard. These are the symptom the round was opened on.
 // ---------------------------------------------------------------------------
 
@@ -356,4 +402,29 @@ test("negative control: unconditionally, a refused boot claims the connection fa
   // This is what A4-A7's `bootFail === ""` is for: a 403 would be reported to
   // the reader as a connection failure, which the service answering disproves.
   assert.equal(r.result.boot.bootFail, FAILED, "A4-A7 catch the false sentence");
+});
+/**
+ * M6: the generation check is deleted — the answer from the replaced session
+ * is applied, and the page paints an identity that belongs to a session it no
+ * longer holds. This is A14's control and only A14's: no other case in this
+ * file replaces a session, so this edit leaves all of them green.
+ */
+test("negative control: without the generation check, a replaced session's answer is applied", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await runBoot(gate.chrome, "boot_m6", {
+    mePlan: ["ok"],
+    swapTo: "TOKB",
+    mutation: {
+      file: buildFile,
+      needle: "              if (token() !== sent) { me = null; break; }\n",
+      replacement: "",
+    },
+  });
+  assert.equal(r.done, true, `the control's own run must finish too (title=${r.title}, error=${r.error})`);
+  // Both halves of what A14 asserts flip: an identity is applied, so applyMe
+  // reveals the admin-only nav and showView paints a view — for a reader whose
+  // session was replaced while that answer was in the air.
+  assert.equal(r.result.boot.navUsers, "", "A14's hidden nav is pinned by the check, not by luck");
+  assert.equal(r.result.boot.activeView, "view-tasks", "and so is its empty main");
 });

@@ -2048,6 +2048,10 @@ export const JOB_DETAIL_PROBE = `
  *     recorded as they happen rather than sampled afterwards. Frames are
  *     de-duplicated by value, so the body being parsed does not bury them.
  *
+ * Job five, and also optional: replacing the stored session WHILE the first
+ * attempt is in flight (`CFG.swapTo`), which is the only way to reach init()'s
+ * generation check from outside the page.
+ *
  * Seeding localStorage is job four, and optional: most cases arrive logged in
  * through `hash: "#rp_session=…"`, which init() itself consumes. The seed is
  * for the one shape that hash cannot make — a session already in storage WITH
@@ -2060,7 +2064,7 @@ export const JOB_DETAIL_PROBE = `
 export const BOOT_PREAMBLE = `
 (() => {
   const CFG = window.__RP_BOOT_CFG__ || {};
-  const rec = { meCalls: 0, skillCalls: 0, frames: [] };
+  const rec = { meCalls: 0, skillCalls: 0, frames: [], swappedTo: null };
   window.__RP_BOOT = rec;
 
   if (CFG.token) localStorage.setItem("rp_session", CFG.token);
@@ -2074,6 +2078,24 @@ export const BOOT_PREAMBLE = `
       const step = plan.length ? plan[Math.min(rec.meCalls, plan.length - 1)] : null;
       rec.meCalls++;
       if (step === "net") return Promise.reject(new TypeError("Failed to fetch"));
+      // Job five: a second session arrives while the FIRST attempt is still in
+      // the air. The request is handed to the real fetch first, and its promise
+      // cannot settle before the synchronous line after it, so the replacement
+      // genuinely happens mid-flight — after init() captured the old token,
+      // before the answer comes back.
+      //
+      // setToken is the page's own door, the one the login and logout paths
+      // both go through, and it invalidates the skill-token cache exactly as
+      // they do (r_7b2f33ca); nothing here assigns to a page variable. If it
+      // were missing the call would throw inside this wrapper and the attempt
+      // would fail, which the case's count of attempts turns red — a quiet
+      // no-swap is not a way this can end.
+      if (CFG.swapTo && rec.meCalls === 1) {
+        const inFlight = real(input, init);
+        rec.swappedTo = CFG.swapTo;
+        window.setToken(CFG.swapTo);
+        return inFlight;
+      }
     } else if (path.indexOf("/api/usage/skill") >= 0) {
       rec.skillCalls++;
     }
@@ -2134,6 +2156,11 @@ export const BOOT_PROBE = `
     authResult: txt("auth-result"),
     gateOpen: document.getElementById("auth-gate").classList.contains("open"),
     tokenKept: !!localStorage.getItem("rp_session"),
+    // True only where the case asked the preamble to replace the session mid
+    // flight AND the token now in storage is that new one. Reported as a
+    // comparison rather than as the value, so no session string of any kind
+    // travels out through the probe's output.
+    tokenIsSwapped: !!REC.swappedTo && localStorage.getItem("rp_session") === REC.swappedTo,
     meCalls: REC.meCalls,
     skillCalls: REC.skillCalls,
     rpView: localStorage.getItem("rp_view"),
