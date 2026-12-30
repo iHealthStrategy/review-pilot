@@ -47,6 +47,7 @@ import type { SkillFinding } from "../domain/entities.js";
 import { normalizeProjectKey, skillIsOutdated, slugify } from "../skill/review-skill.js";
 import type { ReviewRule, ReviewRuleset, RulesetVisibility } from "../domain/entities.js";
 import { RULE_LOAD_POLICY } from "../domain/entities.js";
+import { redactCreds } from "../review/git-safety.js";
 import { applyRuleHits, rankLayered, rankRules, type RuleLayer } from "../review/rule-ranking.js";
 import type { UpdateRulesetPatch } from "../persistence/repository.js";
 import { type EnvAdmin, ENV_ADMIN_ID, envAdminFrom } from "../auth/env-admin.js";
@@ -1983,7 +1984,20 @@ export function createApiHandler(repo: Repository, options: ApiOptions = {}) {
       else if (err instanceof EntityNotFoundError) send(404, { error: err.message });
       else if (err instanceof ScheduleNotFoundError) send(404, { error: err.message });
       else if (err instanceof SyntaxError) send(400, { error: "invalid JSON body" });
-      else send(500, { error: (err as Error).message });
+      else {
+        // Unclassified: the detail is ours, not the caller's. Echoing a
+        // downstream message here put it on the wire for every consumer —
+        // proxies, devtools, non-web clients — so the body is a fixed string
+        // and the detail stays server-side, the same shape as the OIDC branch
+        // in app.ts. Creds are stripped from the log line too: a stack is the
+        // diagnostic, a token inside it never is, and whether console output
+        // gets collected or persisted is still an open question.
+        console.error(
+          `unhandled error on ${method} ${parsed.pathname}:`,
+          redactCreds((err as Error).stack ?? String(err)),
+        );
+        send(500, { error: "internal server error" });
+      }
     }
   };
 }

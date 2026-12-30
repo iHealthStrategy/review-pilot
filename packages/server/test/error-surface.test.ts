@@ -40,7 +40,6 @@ async function tsFiles(dir: string): Promise<string[]> {
  *     schedule/scan-service   x1  lastScan.branches[].error
  *     schedule/scheduler.ts   x1  (runConfig)  lastResult
  *     schedule/feishu.ts      x1  -> lastResult, via deliverFeishu's one failure exit
- *     api/rest-api.ts         x1  detail goes to console.error only; body is fixed
  *   Local log / stderr only, not changed here, premise unverified:
  *     schedule/scheduler.ts   x1  (refresh)  tick failure
  *     auth/oidc.ts            x2
@@ -52,13 +51,17 @@ async function tsFiles(dir: string): Promise<string[]> {
  *   Sources that produce a message (not landing sites), not changed here:
  *     review/external-engine.ts x1, review/agent-sdk-engine.ts x1
  *
+ * Absent on purpose: api/rest-api.ts's unclassified-500 branch no longer reads
+ * `.message` at all — the response body is a fixed string and the detail goes to
+ * console.error as `(err as Error).stack ?? String(err)`. That is why this table
+ * lost its rest-api.ts entry in the same commit that changed the branch.
+ *
  * Not covered by the pattern: mcp-server.ts's second exception exit, which is
  * written `err instanceof Error ? err.message : String(err)`.
  */
 test("packages/server/src: per-file count of downstream-exception message reads", async () => {
   const EXPECTED: Record<string, number> = {
     "action/run-review.ts": 1,
-    "api/rest-api.ts": 1,
     "auth/oidc.ts": 2,
     "index.ts": 2,
     "review/agent-sdk-engine.ts": 1,

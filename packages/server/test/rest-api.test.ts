@@ -27,6 +27,45 @@ const json = (method: string, body?: unknown) => ({
   ...(body ? { body: JSON.stringify(body) } : {}),
 });
 
+test("REST: an unclassified handler error answers a fixed string, detail stays server-side", async () => {
+  // Written out literally, not computed by the code under test.
+  const RAW =
+    "git fetch https://ci-bot:ghp_AAAABBBBCCCCDDDD@github.com/acme/web.git failed: fatal: Authentication failed";
+  const REDACTED =
+    "git fetch https://***@github.com/acme/web.git failed: fatal: Authentication failed";
+  await withApi(async (base, repo) => {
+    (repo as unknown as { listProjects: () => Promise<never> }).listProjects = async () => {
+      throw new Error(RAW);
+    };
+    const seen: unknown[][] = [];
+    const real = console.error;
+    // Captures the evidence and, incidentally, keeps the 500's stack out of the
+    // test output. The swap itself is not an assertion.
+    console.error = (...a: unknown[]) => {
+      seen.push(a);
+    };
+    let text: string;
+    try {
+      const res = await fetch(`${base}/api/projects`);
+      assert.equal(res.status, 500);
+      text = await res.text();
+    } finally {
+      console.error = real;
+    }
+    // This round's equation: the body's `error` is always this fixed string.
+    assert.equal((JSON.parse(text) as { error: string }).error, "internal server error");
+    assert.ok(!text.includes("ghp_AAAABBBBCCCCDDDD"));
+    assert.ok(!text.includes("ci-bot"));
+
+    // Separate, weaker propositions \u2014 diagnosability and "no creds in the log".
+    // They are NOT the redaction equation above; do not read the three together
+    // as one "redaction verified".
+    const logged = seen.map((a) => a.join(" ")).join("\n");
+    assert.ok(logged.includes(REDACTED), "the redacted message should still be in the stack");
+    assert.ok(!logged.includes("ghp_AAAABBBBCCCCDDDD"), "no credential should reach the log");
+  });
+});
+
 test("REST: health check", async () => {
   await withApi(async (base) => {
     const res = await fetch(`${base}/api/health`);
