@@ -164,6 +164,10 @@ with the caller-supplied headers:
 }
 ```
 
+`error` carries the failure's text with inline `user:token@` credentials
+redacted to `//***@`. Its wording is not part of this contract and may change;
+match on `status`, not on the error text.
+
 Delivery is best-effort (a single POST); the caller owns its own retries/timeout.
 
 ### Scheduled daily scans

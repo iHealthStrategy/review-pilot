@@ -166,6 +166,13 @@ test("TaskService: branch-mode task runs ephemerally and delivers via callback",
   assert.equal(payload.status, "completed");
   assert.equal(payload.conclusion, "neutral");
   assert.equal(payload.findings.length, 1);
+  // 成功回调不该因为失败分支的脱敏而长出 error 键。逐字节那条在
+  // callback.test.ts("a payload with no string error passes through untouched")。
+  assert.ok(
+    !Object.prototype.hasOwnProperty.call(payload, "error"),
+    `成功回调带上了 error：${cb.body}`,
+  );
+  assert.equal(cb.body.indexOf('"error"'), -1);
 });
 
 test("TaskService: branch-mode requires a callback url", async () => {
@@ -198,4 +205,86 @@ test("TaskService: a task with neither PR nor branches is rejected", async () =>
     repoFullName: "acme/demo",
   });
   assert.equal(outcome.status, "ignored");
+});
+
+/**
+ * 跑一次 branch 模式失败回调,返回出站口捕获到的 (url, body)。
+ *
+ * 等待方式照抄本文件既有那条成功用例:createTask 同步返回 accepted,真正的
+ * 投递在被 `void` 掉的那条链上(trigger-service.ts 的 fire-and-forget),所以
+ * 用 callbackSender 自己 resolve 一个 Promise,不要用 setTimeout 猜时间。
+ */
+async function deliverBranchFailure(
+  message: string,
+): Promise<{ url: string; body: string }> {
+  const repo = new MemoryRepository({ clock: fixedClock(), idGen: seqIdGen() });
+  await repo.init();
+  const branchReview = {
+    review: async () => {
+      throw new Error(message);
+    },
+  } as unknown as BranchReviewService;
+
+  let resolveDelivered: (v: { url: string; body: string }) => void;
+  const delivered = new Promise<{ url: string; body: string }>((r) => {
+    resolveDelivered = r;
+  });
+
+  const service = new TaskService({
+    repo,
+    providerFor,
+    defaultEngine: "mock",
+    enabledEngines: ["mock"],
+    branchReview,
+    genId: () => "task_fail",
+    callbackSender: async (url, _headers, body) => {
+      resolveDelivered({ url, body });
+    },
+  });
+
+  const outcome = await service.createTask({
+    platform: "github",
+    repoFullName: "acme/demo",
+    headBranch: "feature/x",
+    baseBranch: "main",
+    callback: { url: "https://hook.example/cb" },
+  });
+  assert.equal(outcome.status, "accepted");
+  return delivered;
+}
+
+/**
+ * 本轮的收口命题,端到端的那一半:走的是真实的出站路径
+ * review() 抛 → trigger-service 的 .catch → deliverCallback → callbackSender。
+ *
+ * 这条看不见「脱敏住在哪个函数里」—— 挪到调用点它照样绿。那一半由
+ * callback.test.ts 的同名命题守(r_c765f2c2 的形态要求)。
+ */
+test("TaskService: the branch-mode failure callback ships a redacted error", async () => {
+  const cb = await deliverBranchFailure(
+    "git clone -- https://bot:ghs_SECRET123@github.com/o/r.git /tmp/x failed: Authentication failed",
+  );
+  assert.equal(cb.url, "https://hook.example/cb");
+  const payload = JSON.parse(cb.body);
+  assert.equal(payload.taskId, "task_fail");
+  assert.equal(payload.status, "failed");
+  // 字面量,不是 redactCreds(raw)(r_a145da0e)。
+  assert.equal(
+    payload.error,
+    "git clone -- https://***@github.com/o/r.git /tmp/x failed: Authentication failed",
+  );
+  assert.ok(!cb.body.includes("ghs_SECRET123"), `凭证串出站了:${cb.body}`);
+});
+
+/**
+ * 出站口径上的「脱敏没有误伤」。语料是 branch-review.ts 里 engine 未启用时
+ * 真会抛的那条,外加一个不带凭证的 clone URL(最像凭证的那种文本)。
+ *
+ * ⚠️ 基线上也绿,现状锁定,不作本轮改动的判别证据(r_4f282970)。
+ */
+test("TaskService: a credential-free failure message goes out unchanged", async () => {
+  const raw =
+    "Engine 'x' is not enabled. Enabled: mock. see https://github.com/acme/demo.git";
+  const cb = await deliverBranchFailure(raw);
+  assert.equal(JSON.parse(cb.body).error, raw);
 });
