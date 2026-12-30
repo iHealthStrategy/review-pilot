@@ -124,7 +124,9 @@ test("premise: a healthy load really does paint the scan result", async (t) => {
 test("a 500 shows an error bar, and never that confident empty sentence", async (t) => {
   const gate = domGate(t);
   if (!gate) return;
-  const s = stageOf(await getRun(gate.chrome), "s1");
+  const r = await getRun(gate.chrome);
+  const before = stageOf(r, "s0");
+  const s = stageOf(r, "s1");
 
   assert.equal(s.bar, true, "a failed load has to say it failed");
   assert.equal(s.empty, false, `it must not claim the scan never ran: ${s.html}`);
@@ -132,6 +134,14 @@ test("a 500 shows an error bar, and never that confident empty sentence", async 
   assert.equal(s.barAria, "polite", "the bar announces itself to a screen reader");
   assert.equal(s.barText, TEXT_5XX);
   assert.equal(s.open, true, "the modal still opens — the reader pressed 查看");
+  // The title is the other half of what the reader sees, and it has to be put
+  // back. s0 left THIS scan's own name up there and the modal was then closed
+  // — closeModal only takes the `open` class off — so a failure that does not
+  // reset the title shows 「扫描结果 · probe-scan-a」 over a bar saying the
+  // load failed, i.e. a name belonging to a scan that is not the one that
+  // just failed to load.
+  assert.equal(before.title, TITLE_OK, "premise: s0 left a scan's name on the title");
+  assert.equal(s.title, TITLE_BLANK, `a stale scan name is still on the title: ${s.title}`);
   // rest-api.ts hands an unclassified exception's own text back on a 5xx,
   // which can carry a connection string's password or an internal hostname.
   assert.ok(!s.html.includes(C500), "the 503 body leaked into the modal");
@@ -173,7 +183,9 @@ test("a failed load and a scan that never ran no longer look the same", async (t
 test("a 404 says the scan is gone, and never echoes the id or the server's words", async (t) => {
   const gate = domGate(t);
   if (!gate) return;
-  const s = stageOf(await getRun(gate.chrome), "s3");
+  const r = await getRun(gate.chrome);
+  const before = stageOf(r, "s2");
+  const s = stageOf(r, "s3");
 
   assert.equal(s.bar, true, "premise: there is a bar to read");
   assert.equal(s.empty, false);
@@ -181,6 +193,10 @@ test("a 404 says the scan is gone, and never echoes the id or the server's words
   assert.ok(!s.html.includes("schedule not found"), `the server's wording reached the bar: ${s.html}`);
   assert.ok(!s.html.includes(ID_A), `the internal id reached the bar: ${s.html}`);
   assert.equal(s.probeEls, 0, "...and nothing out of it became an element");
+  // Same judgement as the 503's, and it has its own teeth here: s2 was a
+  // SUCCESSFUL load, so it put a name on the title immediately before this.
+  assert.equal(before.title, TITLE_OK, "premise: s2 left a scan's name on the title");
+  assert.equal(s.title, TITLE_BLANK, `a stale scan name is still on the title: ${s.title}`);
   assert.equal(s.schedTable, true);
   assert.equal(s.schedBar, false);
 });
@@ -198,6 +214,12 @@ test("a 4xx detail of the server's own making stops at the boundary", async (t) 
   assert.ok(!s.html.includes("BOOM403"), `the 403 detail reached the modal: ${s.html}`);
   assert.ok(!s.html.includes(C4XX), "the 403 detail reached the modal verbatim");
   assert.equal(s.probeEls, 0, "...and none of it became an element");
+  // No failure stage may carry a name. This one's discriminating power comes
+  // from the chain rather than from its own neighbour (s3 is itself a
+  // failure, so with the reset in place the title is already blank going in):
+  // drop the reset and every failure stage from s1 on keeps s0's name, so
+  // this goes red together with the 503's and the 404's. Control M6.
+  assert.equal(s.title, TITLE_BLANK, `a stale scan name is still on the title: ${s.title}`);
   assert.equal(s.schedTable, true);
   assert.equal(s.schedBar, false);
 });
@@ -212,6 +234,7 @@ test("a 2xx that is not JSON reads as a format problem, not a dead network", asy
   assert.equal(s.barText, TEXT_FMT, "the server answered; it just did not answer JSON");
   assert.ok(!s.html.includes(C200), "the non-JSON body leaked into the modal");
   assert.equal(s.empty, false);
+  assert.equal(s.title, TITLE_BLANK, `a stale scan name is still on the title: ${s.title}`);
   assert.equal(s.schedTable, true);
   assert.equal(s.schedBar, false);
 });
@@ -368,6 +391,21 @@ const M5 = {
     `document.getElementById("scan-detail-error-retry").onclick = ` +
     `() => showScanDetail(window.__rpStaleScanId);`,
 };
+// M6: the non-401 branch stops resetting the title, so the failed modal
+// keeps whatever name the last SUCCESSFUL load put there. One statement, and
+// nothing after it reads the title, so the page neither crashes nor changes
+// any other behaviour — the regression is exactly "a failure shows the wrong
+// scan's name" and nothing else (r_14890292, n_f1718bf3).
+//
+// The needle carries its indentation on purpose: the bare statement also
+// appears inside the 401 guard on one line, so the ten spaces are what makes
+// it the single occurrence mutate() requires.
+const M6 = {
+  file: (tree) => tree.buildMjs,
+  needle: `          title.textContent = "扫描结果";`,
+  replacement: `          /* M6: the reset is gone */`,
+};
+
 async function control(t, tag, m) {
   const gate = domGate(t);
   if (!gate) return null;
@@ -438,4 +476,22 @@ test("control M5: with a stale id captured, 重试 fetches the scan the reader l
     r.result.s7.clickedUrl.endsWith("/api/schedules/" + ID_A),
     `M5 did not strand the handler on the first scan: ${r.result.s7.clickedUrl}`,
   );
+});
+
+test("control M6: without the title reset, a failure wears the last scan's name", async (t) => {
+  const r = await control(t, "sd_m6", M6);
+  if (!r) return;
+  // Premise: the stages that feed this one are untouched — s0 still succeeds
+  // and still puts a name up, and the 503 still raises its bar. Without both,
+  // a red title assertion would be naming the harness, not the reset.
+  assert.equal(r.result.s0.title, TITLE_OK, "M6 disturbed the healthy load — it proves nothing");
+  assert.equal(r.result.s1.bar, true, "M6 disturbed the failure path — it proves nothing");
+  // The judgement, inverted: every failure stage now carries s0's name.
+  assert.equal(r.result.s1.title, TITLE_OK, "M6 did not strand the name on the 503");
+  assert.equal(r.result.s3.title, TITLE_OK, "M6 did not strand the name on the 404");
+  assert.equal(r.result.s4.title, TITLE_OK, "M6 did not strand the name on the 403");
+  assert.equal(r.result.s5.title, TITLE_OK, "M6 did not strand the name on the format error");
+  // And the 401 is NOT affected: its own clearing half is a separate
+  // statement, which is why M4 and M6 are two controls rather than one.
+  assert.equal(r.result.s9.title, TITLE_BLANK, "the 401 guard resets the title on its own");
 });
