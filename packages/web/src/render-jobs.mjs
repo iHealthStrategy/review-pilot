@@ -40,11 +40,14 @@ function escHtml(s) {
  * `jobLogsHtml`) and the scheduled-scan result modal (`scanBranchErrorHtml`).
  *
  * It does NOT cover the 16 places in build.mjs that put an exception's own
- * message on screen (9 `alert(e.message)`, 7 `out.textContent = "✗ " +
- * e.message`). That text is built by `api()`, not by this function, and is
- * handled on its own channel by `httpErrorMessage`: 5xx never interpolates the
- * server's detail at all, 4xx goes through `redactJobError` — so on the 5xx
- * path the three gaps listed below are moot, and on the 4xx path they are not.
+ * message on screen (6 `alert(e.message)`, 7 `out.textContent = "✗ " +
+ * e.message`, and 3 through `scheduleOpText` — #schedules' inline write
+ * buttons, which used to be `alert` too; the TOTAL is unchanged, only the
+ * shape of three of them). That text is built by `api()`, not by this
+ * function, and is handled on its own channel by `httpErrorMessage`: 5xx
+ * never interpolates the server's detail at all, 4xx goes through
+ * `redactJobError` — so on the 5xx path the three gaps listed below are moot,
+ * and on the 4xx path they are not.
  *
  * The regex and the replacement string are byte-identical to the server's
  * `packages/server/src/review/git-safety.ts` `redactCreds`, and
@@ -638,7 +641,8 @@ function skillUnavailableHtml() {
  * `send(500, { error: err.message })`, i.e. a downstream exception's own words:
  * a tokenised clone URL, a connection string, an internal hostname. That text
  * used to be concatenated into this message verbatim, and the page shows this
- * message in 16 places (9 `alert`, 7 `textContent`). Hence:
+ * message in 16 places (6 `alert`, 7 `textContent`, 3 through
+ * `scheduleOpText`). Hence:
  *
  *   5xx -> a fixed string. The detail is NOT interpolated at all, so what is
  *          or is not in `redactCreds`'s pattern stops mattering on this path.

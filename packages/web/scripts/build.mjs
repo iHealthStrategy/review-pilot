@@ -389,6 +389,7 @@ const html = `<!doctype html>
             <h3>定时任务</h3>
             <button id="open-schedule-modal">+ 新建定时扫描</button>
           </div>
+          <div class="muted" id="schedule-op-error" role="status" aria-live="polite"></div>
           <section id="schedules"><div data-loading>加载中…</div></section>
           <div class="sub-head">
             <h3>一次性任务</h3>
@@ -666,7 +667,8 @@ const html = `<!doctype html>
         // A 2xx whose body is not JSON: a reverse proxy, a WAF, a captive
         // portal. V8 puts the first ten characters of that body into the
         // SyntaxError's message, and 16 places in this file put e.message
-        // straight on screen (9 alert, 7 out.textContent) — so the parse
+        // straight on screen (6 alert, 7 out.textContent, and 3 through
+        // scheduleOpText — #schedules' inline write buttons) — so the parse
         // failure, not just the HTTP failure, is a channel the response body
         // can travel out on. A fixed string carrying no fragment of it, the
         // same discipline httpErrorMessage's 5xx branch follows. No status is
@@ -913,6 +915,27 @@ const html = `<!doctype html>
         finally { btn.disabled = false; btn.textContent = label; }
       };
 
+      // #schedules 行内写操作(立即运行 / 启用 / 停用 / 删除)失败时的提示。
+      //
+      // 节点在页面骨架里常驻,而且就在 #schedules 外面,所以 loadSchedules 每
+      // 5 秒整块重写 #schedules.innerHTML 碰不到它 ——「提示扛得住轮询」在这里
+      // 是结构上成立的,不靠任何「已经有了就别重建」的判断。那种判断(showJobsError
+      // 与 showSchedulesError 用的那种)只拦得住重建,拦不住被整块覆盖,放在
+      // #schedules 里面救不回来。
+      //
+      // 不判空、直接用:这个节点是静态骨架的一部分,不是任何一次渲染的产物;
+      // build.test.mjs 有一条断言钉住产物里这个 id 恰好出现一处(那条断言
+      // 按字面量搜,所以这里只提它、不复述那个字面量)。
+      //
+      // 写入一律 textContent:4xx 分支带的是服务端自己的文案。这条链路没有任何
+      // innerHTML 写入点 —— 提示条不带重试按钮,所以连骨架 HTML 都不需要。
+      function clearScheduleOpError() {
+        document.getElementById("schedule-op-error").textContent = "";
+      }
+      function showScheduleOpError(err, op) {
+        document.getElementById("schedule-op-error").textContent = scheduleOpText(err, op);
+      }
+
       function renderSchedules(schedules) {
         const rows = schedules.map((s) => {
           const branches = (s.branches && s.branches.length) ? s.branches.join(", ") : "(全部)";
@@ -942,27 +965,51 @@ const html = `<!doctype html>
         wrapTables(document.querySelector("#schedules"));
         document.querySelectorAll('#schedules [data-run]').forEach((b) => {
           b.onclick = async () => {
+            // 每次操作开头清掉上一次的提示。必须有:提示条在 #schedules 外面,
+            // 轮询永远不会替它收走,第一次失败、第二次成功之后它会一直挂着
+            // 「…失败」。这是把节点放到 #schedules 外面换来的代价。
+            clearScheduleOpError();
             b.disabled = true; b.textContent = "运行中…";
             try { await api("/api/schedules/" + b.getAttribute("data-run") + "/run", { method: "POST" }); await refresh(); }
-            catch (e) { alert(e.message); b.disabled = false; b.textContent = "立即运行"; }
+            catch (e) {
+              // 按钮态先回滚,再决定说不说话:无论哪种失败,按钮都不能停在
+              // disabled 的「运行中…」上。守卫只负责决定说不说话。
+              b.disabled = false; b.textContent = "立即运行";
+              if (e && e.message === "unauthorized") return;
+              showScheduleOpError(e, "run");
+            }
           };
         });
         document.querySelectorAll('#schedules [data-toggle]').forEach((b) => {
           b.onclick = async () => {
+            clearScheduleOpError();
+            // 一个具名常量,两处读:请求体里送的目标状态,和失败时说「启用」
+            // 还是「停用」,必须是同一个判断(r_a732985b)。各自内联一份
+            // getAttribute 的话,哪天有人改了其中一处,提示会说反。
+            const turningOn = b.getAttribute("data-enabled") !== "true";
             try {
               await api("/api/schedules/" + b.getAttribute("data-toggle"), {
                 method: "PUT", headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ enabled: b.getAttribute("data-enabled") !== "true" }),
+                body: JSON.stringify({ enabled: turningOn }),
               });
               await refresh();
-            } catch (e) { alert(e.message); }
+            } catch (e) {
+              if (e && e.message === "unauthorized") return;
+              showScheduleOpError(e, turningOn ? "enable" : "disable");
+            }
           };
         });
         document.querySelectorAll('#schedules [data-del]').forEach((b) => {
           b.onclick = async () => {
+            // 清提示排在确认框之后:按了「取消」什么都没发生,上一条失败提示
+            // 描述的仍是事实,不该被一次取消掉的操作抹掉。
             if (!confirm("确定删除该定时扫描?")) return;
+            clearScheduleOpError();
             try { await api("/api/schedules/" + b.getAttribute("data-del"), { method: "DELETE" }); await refresh(); }
-            catch (e) { alert(e.message); }
+            catch (e) {
+              if (e && e.message === "unauthorized") return;
+              showScheduleOpError(e, "del");
+            }
           };
         });
         document.querySelectorAll('#schedules [data-view-id]').forEach((b) => {

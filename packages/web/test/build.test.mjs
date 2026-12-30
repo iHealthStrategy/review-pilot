@@ -936,29 +936,56 @@ test("the 401 literal api() throws and its readers compare stays byte-identical"
   const thrown = 'throw new Error("unauthorized")';
   const compared = 'e.message === "unauthorized"';
   assert.equal(src.split(thrown).length - 1, 1, `exactly one ${thrown}`);
-  // Thirteen readers now: loadJobs, showJob, renderTokens, renderUsers,
-  // loadSchedules, FOUR inside renderRulesets — one per endpoint it reads
-  // (/api/project-rules and the three /api/rulesets scopes) — and FOUR inside
-  // renderUsage, one per endpoint it reads (/api/usage and the three
-  // /api/usage/skill* loads). All thirteen return before painting a bar, for
-  // the same reason — the login overlay is already covering the view, so an
-  // HTTP banner under it would only be misleading, and its retry button could
-  // earn nothing but another 401. In renderRulesets and renderUsage the return
-  // also stops the requests that come AFTER the one that 401'd: more empty
-  // states under a login gate would be more lies.
+  // Sixteen readers, in TWO classes with DIFFERENT reasons. They share this
+  // one literal and this one count; they do not share an argument, and the
+  // next person to touch a guard has to read their own class's half.
   //
-  // TWELVE of them are a bare `return;`. The thirteenth, showJob's, is the
+  // --- READ PATH, thirteen (renderX / loadX) ---
+  // loadJobs, showJob, renderTokens, renderUsers, loadSchedules, FOUR inside
+  // renderRulesets — one per endpoint it reads (/api/project-rules and the
+  // three /api/rulesets scopes) — and FOUR inside renderUsage, one per
+  // endpoint it reads (/api/usage and the three /api/usage/skill* loads). All
+  // thirteen return before painting a bar, for the same reason — the login
+  // overlay is already covering the view, so an HTTP banner under it would
+  // only be misleading, and its retry button could earn nothing but another
+  // 401. In renderRulesets and renderUsage the return also stops the requests
+  // that come AFTER the one that 401'd: more empty states under a login gate
+  // would be more lies.
+  //
+  // --- WRITE PATH, three (#schedules' inline [data-run] / [data-toggle] /
+  // [data-del] buttons) --- Added later, and NOT for the reason above. Four
+  // things make this class its own argument:
+  //   1. These three used to be `alert(e.message)`, and a native alert does
+  //      not take part in the page's stacking at all — it lands in the
+  //      reader's face, in English, whatever is on screen. That was the
+  //      symptom this guard's round removed; the read path never had it.
+  //   2. Now that they write into an inline notice, that notice IS covered
+  //      the way the read path's bars are: .auth-gate is z-index 200, inset:0,
+  //      and its --bg-grad background ends on the opaque #0a0d13. Painting
+  //      under it buys nobody anything.
+  //   3. The REAL reason the write failed is that the session expired, and
+  //      the login gate has already said so, in full. "定时扫描删除失败:
+  //      unauthorized" is the same thing said twice, the second time in
+  //      English.
+  //   4. The read path's "its retry button could only earn another 401" does
+  //      NOT apply here and must not be copied over: the write notice has no
+  //      retry button. Re-sending a POST …/run or a DELETE is a decision the
+  //      reader did not make, and the DELETE would go straight past its
+  //      confirm dialog. The reader's retry path is the button in the table
+  //      underneath, which still confirms.
+  //
+  // FIFTEEN of them are a bare `return;`. The sixteenth, showJob's, is the
   // variant `{ el.innerHTML = ""; return; }` — it empties #detail on the way
   // out, and it is the only one that has to: the others leave a list or a
   // table from the same session on screen, while #detail holds one specific
   // task's findings and logs, and the session that was allowed to read them
   // has just ended. Asserted below so the variant cannot quietly spread to
-  // the other twelve (where blanking a section under the login gate would be
+  // the other fifteen (where blanking a section under the login gate would be
   // a regression) or quietly lose its clearing half.
-  assert.equal(src.split(compared).length - 1, 13, `exactly thirteen ${compared}`);
+  assert.equal(src.split(compared).length - 1, 16, `exactly sixteen ${compared}`);
   const bare = 'if (e && e.message === "unauthorized") return;';
   const clearing = 'if (e && e.message === "unauthorized") { el.innerHTML = ""; return; }';
-  assert.equal(src.split(bare).length - 1, 12, `exactly twelve bare ${bare}`);
+  assert.equal(src.split(bare).length - 1, 15, `exactly fifteen bare ${bare}`);
   assert.equal(src.split(clearing).length - 1, 1, "exactly one clearing 401 guard");
   // ...and it is showJob's, not somebody else's. Anchored between showJob and
   // the function that follows it, with the end anchor asserted found so a
@@ -1008,13 +1035,22 @@ test("api() routes every non-ok response through httpErrorMessage, raw text to c
 /*
  * bl_1d13f29c（16 处 e.message 直接上屏可能回显明文凭证）—— 关单记录
  *
- * 范围（本记录写作时在当前检出上实测，口径 = 下面两条 grep）：
- *   grep -n 'alert(e.message)' scripts/build.mjs
- *     → 9 处：815 / 877 / 888 / 895 / 1074 / 1572 / 1577 / 1597 / 1944
- *   grep -n 'textContent = "✗ " + e.message' scripts/build.mjs
- *     → 7 处：842 / 956 / 1100 / 1280 / 1442 / 1894 / 1908
- *   合计 16，与 src/render-jobs.mjs:42-47 的注释逐字一致（书面依据直接引用该
- *   注释，不另写论证）。行号会随改动漂移，数目与两条 grep 命令不会。
+ * 范围（口径 = 下面三条 grep。本条自 bl_57e2793e-dbb 的 #schedules 切片起
+ * 由两条变成三条：#schedules 的三颗行内写按钮从 alert 换成了行内提示条，
+ * **总数仍是 16，形态变成 6 + 7 + 3**。那三处仍然把 api() 抛出的 message
+ * 送上屏幕，只是换了一条路；把它们从口径里划掉等于留下三个无人论证的
+ * sink，本记录就不再覆盖现状了）：
+ *   grep -n 'alert(e.message)' scripts/build.mjs                  → 6 处
+ *   grep -n 'textContent = "✗ " + e.message' scripts/build.mjs    → 7 处
+ *   grep -n 'showScheduleOpError(' scripts/build.mjs              → 3 处调用
+ *                                                （另有 1 处是函数定义）
+ *   合计 16，与 src/render-jobs.mjs 顶部 redactCreds 的 docstring 逐字一致
+ *   （书面依据直接引用该注释，不另写论证）。下面那条用例按三条口径逐一钉住。
+ *
+ *   新增那三处的安全论证与另外十三处同源，没有新面：读的仍是 api() 的同四种
+ *   message（401 固定串 / httpErrorMessage / 2xx 非 JSON 固定串 / fetch 自己的
+ *   TypeError），4xx 仍经 redactJobError 脱敏首行截断 200，5xx 仍是不插 detail
+ *   的固定串，写入仍是 textContent、这条链路一个 innerHTML 写入点都没有。
  *
  * 结论：在 redactJobError 现有脱敏规则覆盖范围内等价闭合。
  *   这 16 处显示的 e.message 全部由 api() 产出，而 api() 的三条出口都已收口：
@@ -1023,18 +1059,23 @@ test("api() routes every non-ok response through httpErrorMessage, raw text to c
  *     · 2xx 非 JSON 自本轮起抛固定串（api() 里 res.json() 外面那层 try）。
  *
  * 三条前提，任一变化即重开此条：
- *   1. 那 16 处只读 e.message、不读第二来源。已核：9 处全是 alert(e.message)，
- *      7 处全是 out.textContent = "✗ " + e.message，没有第二个取值点。
+ *   1. 那 16 处只读 e.message、不读第二来源。已核：6 处是 alert(e.message)，
+ *      7 处是 out.textContent = "✗ " + e.message，3 处把异常对象整个交给
+ *      showScheduleOpError(e, <闭表里的字面量>)、由 scheduleOpText 只读
+ *      err.message，没有第二个取值点。三种形态各有一条断言。
  *   2. e.message 里带着 api() 的 path。**设计稿说「只有一处 path 不是常量」，
- *      实测不成立** —— 16 处里有 8 处的 path 是拼出来的：
- *        815  /api/jobs/<id>/retry                   id 来自 data-job
- *        877  /api/schedules/<id>/run                data-run
- *        895  /api/schedules/<id>                    data-del
- *        1074 /api/tokens/<id>                       data-revoke
- *        1572 /api/rulesets/<id>                     data-del-rs
- *        1577 /api/rulesets/<id>/fork                data-fork-rs
- *        1944 /api/users/<id>/role                   data-role-for
- *        1907 /api/attest/policy?project=<proj>      row.dataset.proj（encodeURIComponent）
+ *      实测不成立** —— 16 处里有 8 处的 path 是拼出来的。按 r_161bb0ab 这张表
+ *      的定位口径已从行号改为 data-* 属性名：行号每轮都漂，属性名不漂。
+ *        /api/jobs/<id>/retry                   data-job
+ *        /api/schedules/<id>/run                data-run      ← 本轮三处之一
+ *        /api/schedules/<id>                    data-del      ← 本轮三处之一
+ *        /api/tokens/<id>                       data-revoke
+ *        /api/rulesets/<id>                     data-del-rs
+ *        /api/rulesets/<id>/fork                data-fork-rs
+ *        /api/users/<id>/role                   data-role-for
+ *        /api/attest/policy?project=<proj>      row.dataset.proj（encodeURIComponent）
+ *      （data-toggle 的 PUT /api/schedules/<id> 同样是拼的，与 data-del 同一条
+ *      路径形状；它本轮也改成了行内提示条。）
  *      插进去的全是**页面自己刚渲染出来的服务端行标识**（任务 / 排期 / 令牌行 /
  *      规则集 / 用户 / 项目名），不是凭证——令牌那条拼的是 tok_ 行 id，不是
  *      令牌明文。前提因此改写为：这些 data-* 属性里只能是行标识；哪天有谁把
@@ -1061,9 +1102,37 @@ test("the page opens exactly one fetch(), so api() is the only HTTP gate", async
 test("the 16 e.message sinks still read e.message and nothing else", async () => {
   // The count, not the line numbers: this is the premise the close-out record
   // above rests on, and it is the half that can be mechanically re-checked.
-  const src = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
-  assert.equal(src.split("alert(e.message)").length - 1, 9);
+  //
+  // Full-line comments are stripped first (r_9d038a56): the file's own prose
+  // names these three shapes, and the count must move when the CODE moves,
+  // not when somebody rewords a note about it.
+  const raw = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
+  const src = raw.split("\n").filter((l) => !l.trim().startsWith("//")).join("\n");
+  // 6 + 7 + 3 = 16. The total did not move: #schedules' three inline write
+  // buttons went from `alert(e.message)` to an inline notice built by
+  // scheduleOpText, which reads err.message and puts it on screen just the
+  // same. Striking them off this tally would leave three sinks nobody argues
+  // about, and the close-out record above would stop covering the page.
+  assert.equal(src.split("alert(e.message)").length - 1, 6);
   assert.equal(src.split('textContent = "✗ " + e.message').length - 1, 7);
+  // The third shape, as a LIST and not just a count: the op each call site
+  // passes is pinned too, in source order. All four are keys of
+  // scheduleOpText's closed table, and the ternary's two branches are both
+  // literals — nothing here is composed at the call site (r_a5edc6ee).
+  // The lookbehind drops the definition line, which this regex would
+  // otherwise report as a fourth "call site" passing (err, op).
+  assert.deepEqual(
+    [...src.matchAll(/(?<!function )showScheduleOpError\(([^)]*)\)/g)].map((m) => m[1]),
+    ['e, "run"', 'e, turningOn ? "enable" : "disable"', 'e, "del"'],
+  );
+  assert.equal(src.split("function showScheduleOpError(err, op)").length - 1, 1,
+    "defined exactly once, and the list above is of callers only");
+  // And the companion that clears the notice at the start of each operation:
+  // 3 call sites + 1 definition. Counting the definition in rather than
+  // excluding it keeps the regex a plain string search — if somebody deletes
+  // the function this goes to 3 and the test still goes red.
+  assert.equal(src.split("clearScheduleOpError()").length - 1, 4,
+    "3 call sites + 1 definition");
   // No sink reads a second property off the exception (e.stack, e.cause, …).
   assert.deepEqual(
     [...src.matchAll(/alert\(e\.(\w+)/g)].map((m) => m[1]).filter((k) => k !== "message"),
@@ -1072,6 +1141,84 @@ test("the 16 e.message sinks still read e.message and nothing else", async () =>
   assert.deepEqual(
     [...src.matchAll(/textContent = "✗ " \+ e\.(\w+)/g)].map((m) => m[1]).filter((k) => k !== "message"),
     [],
+  );
+  // scheduleOpText's own 4xx branch reads err.message and nothing else; that
+  // is asserted where the function lives (render-jobs.test.mjs). Here the
+  // third sink's shape is pinned at the CALL SITE: the exception object is
+  // handed over whole and nothing is picked off it first.
+  assert.deepEqual(
+    [...src.matchAll(/showScheduleOpError\(e\.(\w+)/g)].map((m) => m[1]),
+    [],
+  );
+});
+
+test("the three #schedules write buttons guard on 401 BEFORE they say anything", async () => {
+  // Order matters and a count cannot see it: a guard written after the notice
+  // leaves the English "unauthorized" on screen for the instant before the
+  // return, and in the [data-toggle] / [data-del] cases never removes it.
+  //
+  // The file is sliced on the three selectors. Each end anchor is asserted
+  // found: a missed anchor would silently slice to EOF, and every segment
+  // would then contain every guard (c_e0a89c8f).
+  const src = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
+  const guard = 'if (e && e.message === "unauthorized") return;';
+  const marks = [
+    ["'#schedules [data-run]'", "'#schedules [data-toggle]'"],
+    ["'#schedules [data-toggle]'", "'#schedules [data-del]'"],
+    ["'#schedules [data-del]'", "'#schedules [data-view-id]'"],
+  ];
+  for (const [from, to] of marks) {
+    const i = src.indexOf(from);
+    assert.ok(i >= 0, `${from} still exists`);
+    const j = src.indexOf(to, i);
+    assert.ok(j > i, `${to} must be found — a miss silently slices to EOF`);
+    const seg = src.slice(i, j);
+    const g = seg.indexOf(guard);
+    const n = seg.indexOf("showScheduleOpError(");
+    assert.ok(g >= 0, `${from}: the 401 guard is gone`);
+    assert.ok(n >= 0, `${from}: the inline notice is gone`);
+    assert.ok(g < n, `${from}: the 401 guard must come before the notice`);
+  }
+  // [data-run] additionally rolls the button back, and that comes before the
+  // guard: whichever way the request failed, the button must not be left
+  // disabled on 「运行中…」. The guard's only job is deciding whether to speak.
+  const i = src.indexOf("'#schedules [data-run]'");
+  const j = src.indexOf("'#schedules [data-toggle]'", i);
+  const runSeg = src.slice(i, j);
+  const rollback = 'b.disabled = false; b.textContent = "立即运行";';
+  assert.ok(runSeg.indexOf(rollback) >= 0, "the button-state rollback is gone");
+  assert.ok(
+    runSeg.indexOf(rollback) < runSeg.indexOf(guard),
+    "the rollback has to run on the 401 path too",
+  );
+});
+
+test("the write notice lives OUTSIDE #schedules, exactly once, and is only ever textContent", async () => {
+  const html = await readFile(resolve(root, "dist", "index.html"), "utf8");
+  // Exactly one. This is the premise clearScheduleOpError / showScheduleOpError
+  // rest on when they call getElementById without a null check: the node is
+  // part of the static skeleton, not the output of any render.
+  // Comment lines stripped first (r_9d038a56): the inline script's own notes
+  // talk about this node, and a note that quotes the id would make the count
+  // measure the prose instead of the page (c_e0a89c8f).
+  const page = html.split("\n").filter((l) => !l.trim().startsWith("//")).join("\n");
+  assert.equal(page.split('id="schedule-op-error"').length - 1, 1);
+  // BEFORE <section id="schedules">, and therefore outside it. Inside, every
+  // 5s poll would wipe it: renderSchedules assigns #schedules.innerHTML
+  // unconditionally, which no "don't rebuild it" guard can survive. The
+  // runtime proof is in dom-schedule-ops.test.mjs; this is the structural
+  // half, and it is the one that would go red first if somebody moved the
+  // node into the section.
+  const notice = page.indexOf('id="schedule-op-error"');
+  const section = page.indexOf('<section id="schedules">');
+  assert.ok(notice >= 0 && section > notice, "the notice must sit before #schedules");
+  // No innerHTML write anywhere on this path. The notice carries the server's
+  // own 4xx wording on one branch, so this is the whole injection story for
+  // the new channel: there is nothing to inject into.
+  const src = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
+  assert.deepEqual(
+    [...src.matchAll(/getElementById\("schedule-op-error"\)\.(\w+)/g)].map((m) => m[1]),
+    ["textContent", "textContent"],
   );
 });
 
