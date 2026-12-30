@@ -172,6 +172,81 @@ export async function makeTree(tag) {
   };
 }
 
+/** `function NAME(` / `async function NAME(` at the head of a line. */
+const FN_DECL = /^([ \t]*)(?:async[ \t]+)?function[ \t]+([A-Za-z0-9_$]+)[ \t]*\(/;
+
+/**
+ * Where the named function's text starts and ends inside `src`.
+ *
+ * This is NOT a parser, and it does not try to be one: build.mjs's page script
+ * is a template literal full of other template literals, regexes and HTML, so
+ * counting braces goes wrong on the first `<pre>`. It is a line-shaped rule,
+ * and the two facts it rests on were measured on this checkout rather than
+ * assumed: every declaration sits at its own indent with nothing nested deeper
+ * (build.mjs 54, render-jobs.mjs 23, zero nested), and every multi-line
+ * function closes with a line that is exactly that indent plus `}`
+ * (46/46 and 23/23).
+ *
+ * The obvious alternative — stop at the first line whose indent is <= the
+ * declaration's — is NOT equivalent and is wrong here: renderIntegrations
+ * prints a <pre> whose lines have to start in column zero, and that rule cuts
+ * the function off a third of the way in. Matching the closing line's SHAPE
+ * walks straight past them.
+ *
+ * The two ways this can be wrong are not equally bad. Stopping short can only
+ * ever produce a loud "0 occurrences" from the caller below. Running long is
+ * the dangerous one — a needle that lives in the NEXT function would be
+ * rewritten while the caller believes it named this one — so it is checked for
+ * explicitly instead of being left to luck.
+ */
+function locateFunction(src, name) {
+  const lines = src.split("\n");
+  const hits = [];
+  for (let i = 0; i < lines.length; i++) {
+    const m = FN_DECL.exec(lines[i]);
+    // Compare the captured name instead of building a regex out of `name`:
+    // `$` is a legal identifier character and a regex metacharacter, and a
+    // prefix like `load` must not match `loadSchedules`.
+    if (m && m[2] === name) hits.push({ i, pad: m[1] });
+  }
+  assert.equal(
+    hits.length,
+    1,
+    `作用域函数 ${name} 的声明必须恰好出现 1 次，实际 ${hits.length} 次`
+      + (hits.length ? `：${hits.map((h) => `第 ${h.i + 1} 行`).join(" / ")}` : ""),
+  );
+
+  const { i: start, pad } = hits[0];
+  const head = lines[start];
+  const close = pad + "}";
+  let end = start;
+
+  // A one-liner (`function token() { return …; }`) closes on its own line.
+  if (!(/\}[ \t]*$/.test(head) && !/\{[ \t]*$/.test(head))) {
+    end = -1;
+    for (let j = start + 1; j < lines.length; j++) {
+      if (lines[j] === close) { end = j; break; }
+    }
+    assert.notEqual(end, -1, `找不到函数 ${name} 的结束行（期望一行恰为 ${JSON.stringify(close)}）`);
+    for (let j = start + 1; j < end; j++) {
+      const m = FN_DECL.exec(lines[j]);
+      if (m && m[1].length <= pad.length) {
+        assert.fail(
+          `切片越过了函数 ${name} 的结尾：第 ${j + 1} 行是同级函数 ${m[2]} 的声明，`
+            + `说明 ${name} 的结束行不是 ${JSON.stringify(close)}`,
+        );
+      }
+    }
+  }
+
+  const offs = [];
+  let acc = 0;
+  for (const l of lines) { offs.push(acc); acc += l.length + 1; }
+  // `to` stops before the closing line's newline, so a needle that ends in \n
+  // still matches anywhere except on that last line itself.
+  return { from: offs[start], to: offs[end] + lines[end].length, firstLine: start + 1, lastLine: end + 1 };
+}
+
 /**
  * Edit one exact string in a copied file (negative controls only — never the
  * repo's own sources).
@@ -179,12 +254,38 @@ export async function makeTree(tag) {
  * The occurrence count is asserted rather than assumed: a mutation that landed
  * on a different line than intended, or on none at all, would make the control
  * prove nothing while still looking like it ran.
+ *
+ * `needle` may be a plain string (the whole file has to contain it exactly
+ * once) or `{ scope, needle }`, which narrows both the count and the rewrite to
+ * the body of the named function. The second form exists because the page
+ * script repeats itself on purpose: the 401 guard
+ * `if (e && e.message === "unauthorized") return;` is byte-identical in fifteen
+ * places, so without a scope every control that wants it has to drag the next
+ * line or two along just to be unique — and then a new section that copies the
+ * same catch silently breaks an unrelated control's anchor (r_ad8f9627).
  */
 export async function mutate(file, needle, replacement) {
+  const spec = typeof needle === "string" ? { scope: "", needle } : needle;
+  assert.equal(typeof spec.needle, "string", "mutate() 的锚点必须是字符串或 { scope, needle } 对象");
   const src = await readFile(file, "utf8");
-  const n = src.split(needle).length - 1;
-  assert.equal(n, 1, `变异锚点必须恰好出现 1 次，实际 ${n} 次：${needle}`);
-  await writeFile(file, src.replace(needle, replacement), "utf8");
+
+  if (!spec.scope) {
+    const n = src.split(spec.needle).length - 1;
+    assert.equal(n, 1, `变异锚点必须恰好出现 1 次，实际 ${n} 次：${spec.needle}`);
+    await writeFile(file, src.replace(spec.needle, replacement), "utf8");
+    return;
+  }
+
+  const at = locateFunction(src, spec.scope);
+  const body = src.slice(at.from, at.to);
+  const n = body.split(spec.needle).length - 1;
+  assert.equal(
+    n,
+    1,
+    `变异锚点在函数 ${spec.scope}（第 ${at.firstLine}–${at.lastLine} 行）内必须恰好出现 1 次，`
+      + `实际 ${n} 次：${spec.needle}`,
+  );
+  await writeFile(file, src.slice(0, at.from) + body.replace(spec.needle, replacement) + src.slice(at.to), "utf8");
 }
 
 /** Run the real build inside a tree; answers the path of its index.html. */
