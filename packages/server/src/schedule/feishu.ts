@@ -1,4 +1,5 @@
 import type { Severity } from "../domain/entities.js";
+import { redactErrorText } from "../review/git-safety.js";
 import type { ScanResult } from "./scan-service.js";
 
 /** Minimal HTTP POST seam returning the response (injectable; defaults to fetch). */
@@ -73,6 +74,17 @@ export function formatScanCard(result: ScanResult): unknown {
 }
 
 /**
+ * The one exit for a delivery failure. Every `{ ok: false }` leaves through
+ * here so the reason is redacted exactly once, on the layer that is reused: the
+ * scheduler splices this reason into the persisted `lastResult`, which the web
+ * side renders without a second redaction pass. Deciding per branch whether to
+ * wash would leave the unsafe side as the default for the next caller.
+ */
+function failed(reason: string): { ok: false; error: string } {
+  return { ok: false, error: redactErrorText(reason) };
+}
+
+/**
  * Deliver a scan result to a Feishu custom-bot incoming webhook. Best-effort:
  * never throws (a misconfigured webhook must not crash the scheduled run); the
  * outcome is returned for logging.
@@ -85,20 +97,20 @@ export async function deliverFeishu(
   try {
     const res = await send(webhookUrl, JSON.stringify(formatScanCard(result)));
     if (res.status < 200 || res.status >= 300) {
-      return { ok: false, error: `HTTP ${res.status}: ${res.text.slice(0, 200)}` };
+      return failed(`HTTP ${res.status}: ${res.text.slice(0, 200)}`);
     }
     // Feishu returns 200 even on rejection — the body's `code` is the real
     // status (0 = ok; e.g. 19007 "Bot Not Enabled", 19021 "sign match fail").
     try {
       const body = JSON.parse(res.text) as { code?: number; msg?: string };
       if (typeof body.code === "number" && body.code !== 0) {
-        return { ok: false, error: `feishu code ${body.code}: ${body.msg ?? ""}` };
+        return failed(`feishu code ${body.code}: ${body.msg ?? ""}`);
       }
     } catch {
       // Non-JSON 2xx body — treat as delivered.
     }
     return { ok: true };
   } catch (err) {
-    return { ok: false, error: (err as Error).message };
+    return failed((err as Error).message);
   }
 }
