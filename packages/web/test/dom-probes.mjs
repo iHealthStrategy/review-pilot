@@ -2230,3 +2230,214 @@ export const BOOT_PROBE = `
   document.title = "PROBE_DONE";
 })();
 `;
+
+/**
+ * #schedules 的三颗行内写按钮:失败时说什么、401 时说不说、轮询会不会把话
+ * 抹掉。
+ *
+ * 为什么必须有 preamble(这是本文件里第二个,与 BOOT_PREAMBLE 不同的理由):
+ * --headless=new 的 Chrome 碰到原生 alert / confirm 会**同步阻塞**,--dump-dom
+ * 永不返回(本机实测:只写一个 pre 的对照页 2 秒内返回,带 confirm 的页 120
+ * 秒被杀,带 alert 的 45 秒被杀;--virtual-time-budget 推不过去)。所以这两个
+ * stub 不是便利,是这一轮运行能不能结束的前提。探针脚本是追加在页面之后的,
+ * 装得上装不上要看它有没有先在别处抛掉;preamble 排在页面自己的内联脚本之前,
+ * 覆盖整个生命周期。
+ *
+ * 更要紧的是变异对照:把新写法换回 alert(e.message) 的那条对照,没有 alert
+ * stub 会**挂死而不是报红** —— 一条不能变红的对照什么也证明不了。所以 alert
+ * 被计到数里,不是被忽略掉。
+ */
+export const SCHEDULE_OPS_PREAMBLE = `
+(() => {
+  const rec = { alerts: 0, alertTexts: [], confirms: 0, schedGets: 0 };
+  window.__RP_OPS = rec;
+  window.alert = (m) => { rec.alerts++; rec.alertTexts.push(String(m)); };
+  // 恒 true。删除那颗按钮的确认框本轮不在改动范围内,「用户按取消」这条路径
+  // 因此**不被本探针覆盖** —— 写在这里而不是留给读者猜。
+  window.confirm = () => { rec.confirms++; return true; };
+
+  // GET /api/schedules 的次数,记在页面侧。服务端命中数 ≠ 页面 fetch 调用数
+  // (t_f2ce8e98:destroy 连接时 Chrome 会对幂等 GET 自动重试,服务端看见 4 次
+  // 而页面只失败 1 次),所以凡是要断言「页面问了几拍」的判定,计数必须在这
+  // 一侧。只数 GET:写操作走的是同一个路径前缀。
+  const real = window.fetch.bind(window);
+  window.fetch = (input, init) => {
+    const u = String(typeof input === "string" ? input : (input && input.url) || "");
+    const method = (init && init.method) || "GET";
+    if (u.indexOf("/api/schedules") >= 0 && method === "GET") rec.schedGets++;
+    return real(input, init);
+  };
+})();
+`;
+
+/**
+ * 判定在哪一段:
+ *
+ *   s1  非 401 失败(503)走行内条,三颗按钮各一次,连着做 —— 顺带证明第二次
+ *       开始前旧提示被清掉了(barBefore2 / barBefore3)。
+ *   s1b run 那次之后的按钮态:必须已经回滚成可点的「立即运行」。
+ *   s3  轮询两拍之后提示条还在、还是同一个节点、表格也确实重渲染过。
+ *   s2  401,排在最后 —— 401 之后再要成功响应的 stage 全废。
+ *
+ * 两种驱动方式混用,各有理由:
+ *   第一颗用 b.click() + until(文案非空),这样「按钮真的能被点」也被覆盖一次;
+ *   其余用 await b.onclick(),精确等到 catch 跑完,不靠轮询猜什么时候算完。
+ *
+ * 读文案一律从 #schedule-op-error 这个节点读,不对整页 dump 做 includes:
+ * dump 里含页面自己的内联脚本源码,"unauthorized" 这个串在里面必然出现,整页
+ * 搜索的断言会无条件为假(t_9fcf608c 的同型陷阱)。
+ */
+export const SCHEDULE_OPS_PROBE = `
+(async () => {
+  const out = {};
+  const until = async (pred, ms, what) => {
+    const t0 = Date.now();
+    for (;;) {
+      try { if (pred()) return; } catch (e) {}
+      if (Date.now() - t0 > ms) throw new Error("timeout waiting for " + what);
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  };
+  const ops = () => {
+    const r = window.__RP_OPS || {};
+    return { alerts: r.alerts, alertTexts: (r.alertTexts || []).slice(), confirms: r.confirms };
+  };
+  const barEl = () => document.getElementById("schedule-op-error");
+  const barText = () => { const b = barEl(); return b ? b.textContent : null; };
+  const btn = (sel) => document.querySelector("#schedules " + sel);
+  // 可见区域的文字,不是整页 dump。
+  const viewText = () => {
+    const v = document.getElementById("view-tasks");
+    return v ? v.textContent : "";
+  };
+
+  try {
+    await until(() => me !== null, 8000, "boot (me)");
+    out.booted = true;
+  } catch (e) { out.boot = String((e && e.message) || e); }
+
+  // 先等表格渲染出来:三颗按钮是后面每一段的前提,不是运气。
+  try {
+    await until(() => !!btn("[data-run]") && !!btn("[data-toggle]") && !!btn("[data-del]"),
+      12000, "the three write buttons");
+    out.ready = true;
+  } catch (e) { out.ready = String((e && e.message) || e); }
+
+  // ---- s1:stage 1 下三颗按钮依次失败(503)。
+  try {
+    await fetch("/__probe/stage?s=1");
+    const s = { found: true };
+
+    const run = btn("[data-run]");
+    s.barBefore1 = barText();
+    run.click();                                   // 真的点一下
+    await until(() => barText() !== "", 8000, "the run notice");
+    s.runText = barText();
+    // 按钮态回滚:V4。读在同一段里,因为它说的是同一次点击的后果。
+    s.runDisabled = run.disabled;
+    s.runLabel = run.textContent;
+
+    const tog = btn("[data-toggle]");
+    s.toggleEnabledAttr = tog.getAttribute("data-enabled");
+    s.toggleLabel = tog.textContent;
+    const p2 = tog.onclick();                      // 清提示是同步的第一句
+    s.barBefore2 = barText();                      // ……所以这里读到的必须是 ""
+    await p2;
+    s.toggleText = barText();
+
+    const del = btn("[data-del]");
+    const p3 = del.onclick();
+    s.barBefore3 = barText();
+    await p3;
+    s.delText = barText();
+
+    s.ops = ops();
+    // 503 响应体里的 canary 不该出现在可见文字里。
+    s.view = viewText();
+    out.s1 = s;
+  } catch (e) { out.s1 = { error: String((e && e.message) || e) }; }
+
+  // ---- s3:提示在屏的状态下,让真实的 5 秒 setInterval 跑满两拍。
+  // 不在生产代码里开测试注入口(r_963cbef6);Chrome 的虚拟时钟替我们快进。
+  try {
+    const before = barEl();
+    before.dataset.probeMark = "m1";
+    const s = { found: true, textBefore: barText() };
+    await fetch("/__probe/stage?s=9");             // 切回健康
+    const base = window.__RP_OPS.schedGets;
+    await until(() => window.__RP_OPS.schedGets >= base + 2, 30000, "two more polls");
+    const after = barEl();
+    s.pollsSeen = window.__RP_OPS.schedGets - base;
+    s.textAfter = barText();
+    // 「是同一个节点」的两读:节点身份,和探针写在它自己身上的标记。渲染出来
+    // 的字节两种情形下一模一样,快照比不出来(照 SCHEDULES_PROBE 的 retryMark)。
+    s.sameNode = after === before;
+    s.mark = after ? (after.dataset.probeMark || null) : null;
+    // 轮询真的跑过:表格重渲染出来了,不是卡住了。
+    s.tableBack = !!document.querySelector("#schedules table");
+    s.runBack = !!btn("[data-run]");
+    out.s3 = s;
+  } catch (e) { out.s3 = { error: String((e && e.message) || e) }; }
+
+  // ---- s3b:健康的空数组仍然说「暂无定时扫描」。V5 的常驻替代护栏之一。
+  try {
+    await fetch("/__probe/stage?s=10");
+    await loadSchedules();
+    out.s3b = {
+      found: true,
+      empty: document.querySelector("#schedules").textContent.indexOf("暂无定时扫描") >= 0,
+      table: !!document.querySelector("#schedules table"),
+    };
+  } catch (e) { out.s3b = { error: String((e && e.message) || e) }; }
+
+  // ---- s3c:健康的多行仍走表格分支,三颗写按钮都在。另一条常驻护栏。
+  try {
+    await fetch("/__probe/stage?s=11");
+    await loadSchedules();
+    const rows = document.querySelectorAll("#schedules tbody tr").length;
+    out.s3c = {
+      found: true,
+      rows: rows,
+      runs: document.querySelectorAll("#schedules [data-run]").length,
+      toggles: document.querySelectorAll("#schedules [data-toggle]").length,
+      dels: document.querySelectorAll("#schedules [data-del]").length,
+      empty: document.querySelector("#schedules").textContent.indexOf("暂无定时扫描") >= 0,
+    };
+  } catch (e) { out.s3c = { error: String((e && e.message) || e) }; }
+
+  // ---- s2:401,最后做。api() 清令牌、升登录门之后才 throw;applyMe 在 me
+  // 为空时只藏 #userbar,loadSchedules 401 时直接 return 不重写 #schedules ——
+  // 所以表格和三颗按钮原样留在页面上,第二、三颗照样驱动得了。
+  try {
+    await fetch("/__probe/stage?s=2");
+    const s = { found: true };
+    const a0 = window.__RP_OPS.alerts;
+
+    const run = btn("[data-run]");
+    await run.onclick();
+    s.afterRun = barText();
+    const tog = btn("[data-toggle]");
+    await tog.onclick();
+    s.afterToggle = barText();
+    const del = btn("[data-del]");
+    await del.onclick();
+    s.afterDel = barText();
+
+    s.alertsDelta = window.__RP_OPS.alerts - a0;
+    s.ops = ops();
+    s.view = viewText();
+    // 登录门确实升起来了:401 真的发生过,不是请求根本没发出去。
+    const g = document.getElementById("auth-gate");
+    s.gateOpen = !!g && g.classList.contains("open");
+    // 三颗按钮都还在(前提,不是结论):驱动得了才谈得上判定。
+    s.btnsAlive = !!btn("[data-run]") && !!btn("[data-toggle]") && !!btn("[data-del]");
+    out.s2 = s;
+  } catch (e) { out.s2 = { error: String((e && e.message) || e) }; }
+
+  const pre = document.createElement("pre");
+  pre.id = "rp-probe";
+  pre.textContent = encodeURIComponent(JSON.stringify(out));
+  document.body.appendChild(pre);
+  document.title = "PROBE_DONE";
+})();
+`;
