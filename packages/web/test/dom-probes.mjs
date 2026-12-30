@@ -770,7 +770,7 @@ export const RULESETS_SECTIONS_PROBE = `
       const el = kids[k];
       if (el.tagName === "H3" && el.textContent.indexOf(head) === 0) { i = k; break; }
     }
-    if (i < 0) return { head: false, bars: [], text: "", headText: null, tables: 0, probeEls: 0 };
+    if (i < 0) return { head: false, bars: [], text: "", headText: null, introText: null, tables: 0, probeEls: 0 };
     const els = [kids[i]];
     for (let k = i + 1; k < kids.length && kids[k].tagName !== "H3"; k++) els.push(kids[k]);
     let text = "";
@@ -786,11 +786,21 @@ export const RULESETS_SECTIONS_PROBE = `
       if (e.tagName === "TABLE" || e.querySelector("table")) tables++;
       probeEls += e.querySelectorAll("[data-probe]").length;
     });
+    // 这一节的说明段 = 这一片里第一个 <p>。三态都取得到:失败态是
+    // [h3, p(intro), div#...-error],真空态是 [h3, p(intro), p(空态句)],成功态是
+    // [h3, p(intro), input, div]。单独取出来,是因为「说明段里不许出现肯定句」
+    // 这条只管说明段:整节的 text 在真空态里本来就含那句空态句,对整节下词表
+    // 断言必然误报。
+    let introEl = null;
+    for (let k = 0; k < els.length; k++) {
+      if (els[k].tagName === "P") { introEl = els[k]; break; }
+    }
     const txtEl = bars.length ? document.getElementById(bars[0] + "-text") : null;
     return {
       head: true,
       headText: kids[i].textContent,
       text: text,
+      introText: introEl ? introEl.textContent : null,
       bars: bars,
       barText: txtEl ? txtEl.textContent : null,
       retry: bars.length ? !!document.getElementById(bars[0] + "-retry") : false,
