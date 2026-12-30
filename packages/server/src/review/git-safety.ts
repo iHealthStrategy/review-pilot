@@ -30,3 +30,16 @@ export function assertSafeCloneUrl(url: string): string {
 export function redactCreds(s: string): string {
   return String(s).replace(/\/\/[^/@\s]+@/g, "//***@");
 }
+
+/**
+ * Redact credentials in an error message that may not actually be one.
+ *
+ * `(err as Error).message` is typed `string` but is `undefined` at runtime when
+ * something non-Error was thrown. `redactCreds` calls `String()` first, so it
+ * would hand back the literal text "undefined" and turn an absent error into a
+ * junk one — the same trap `deliverCallback` guards against (./callback.ts).
+ * One regex, one pass; this only decides whether the pass applies at all.
+ */
+export function redactErrorText(message: string): string {
+  return (typeof message === "string" ? redactCreds(message) : message) as string;
+}
