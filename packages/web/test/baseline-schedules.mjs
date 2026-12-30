@@ -28,30 +28,44 @@
  * 默认给 <p> 的 margin: 1em 0 会在空态下顶出一条空隙。基线树上没有这个节点,
  * 所以高度那一项只在新版侧判。
  *
- * 版面那两条(schedTop / headTop)复跑曾经抖,修法主要在探针那边,这边
- * 另给 ≤2px 的容差兜底;noticeHeight 那两条维持严格相等。实测与理由:
+ * 版面那两条(schedTop / headTop)复跑曾经抖,成因**不是条目里记的亚像素
+ * 噪声**,实测如下,改回去之前先读完:
  *
- *   抖动有多大 —— 条目里记的是 1–2px(196!==197、197!==195)。本轮重测,
- *   幅度比那个大得多,形态也不同:schedTop 在 **191 和 197 两个值之间跳**
- *   (差 6px),五次跑里两次跳到 191,跳的是基线侧;同一批次里 innerHTML
- *   次次逐字节一致,headTop 始终 151。所以这不是亚像素噪声,是整整一行
- *   文字的度量在字体换上去前后差了一次 —— 也就是说,单靠放宽容差根本
- *   治不了它:要放到 6px 以上才不红,而那已经大到能放过真正的版面回归。
+ *   抖成什么样 —— 条目里记的是 1–2px(196!==197、197!==195),按那个前提做的
+ *   第一版修法(等 document.fonts.ready、等两帧 rAF、等测量连续三次一致,
+ *   外加 ≤2px 容差)**没治住**:在它上面连跑 12 次,5 次红,顶边在 191 和 197
+ *   之间跳,差 6px,基线侧新版侧都跳过,中途值 192 / 195 / 196 也都出现过。
  *
- *   真正的修法在探针里 —— dom-probes.mjs 的 SCHEDULES_BASELINE_PROBE 量之前
- *   先 await document.fonts.ready、再等两帧 rAF(跟超时赛跑,详见那边注释),
- *   最后**量到连续三次一致为止**。加了第三道之后连跑 6 次,12 个 stage
- *   全部是 schedTop=197 / headTop=151,两棵树逐次完全相等,一次没红。
+ *   真正的成因 —— scripts/build.mjs 的 .view 规则带 animation: fade .22s,
+ *   keyframe 的起手式是 transform: translateY(6px)。transform 是绘制期的事,
+ *   会算进 getBoundingClientRect()。无头 Chrome(--headless=new 加
+ *   --virtual-time-budget)没有合成器,这条动画常常停在起手式上不往前走 ——
+ *   实测 getComputedStyle(view-tasks).transform 一直是 matrix(1, 0, 0, 1, 0, 6),
+ *   document.getAnimations().length 一直是 2。于是量到的顶边是「真实版面 +
+ *   动画此刻走到哪」。所以 innerHTML 次次逐字节一致而版面数在跳:跳的从来
+ *   不是版面,是绘制。等字体、等帧、等测量稳定都没用 —— 那几道等的是布局。
  *
- *   那为什么还留 2px 容差 —— 对稳定等待兜底。它不是主力,也不应当被
- *   当成主力读:真实的版面错位(多出一个空 <p> 的 margin: 1em 0、容器塌陷、
- *   小节顺序颠倒)量级在十几到几十 px,远在 2px 之上,照样会红。
- *   noticeHeight 量的是「有没有多出一条空隙」,不是亚像素定位,所以不放宽 ——
- *   放宽反而会把 1–2px 的真空隙放过去。
+ *   现在的修法 —— 探针(dom-probes.mjs 的 SCHEDULES_BASELINE_PROBE)在量之前
+ *   往页面插一条 "*, *::before, *::after { animation: none !important;
+ *   transition: none !important; }",把动画整页关掉再量。只动 opacity /
+ *   transform / 颜色这些绘制期属性,一点布局都不动;两棵树跑同一份探针,
+ *   这一刀两边完全一样。fonts.ready 和「连续三次一致」留着,它们防的是字体
+ *   换上去改变文字度量那一类**真**布局变化。
  *
- *   不再守什么 —— 1–2px 的亚像素差。真有谁引入了恰好 ≤2px 的版面回归,
- *   这条断言看不出来;那一类只能靠上面那段 innerHTML 逐字节对拍和
- *   dom-schedule-ops.test.mjs 的常驻用例。
+ *   为什么回到严格相等 —— 条目原本要求的 ≤2px 容差,在 6px 的偏差面前本来
+ *   就不管用;根因切掉之后更不需要它了:关动画之后连跑 22 次,0 次红,
+ *   88 个读数(22 次 × many/empty × 基线/新版)**全部**是 schedTop=191 /
+ *   headTop=145,一个数都没动过。留着 ≤2px 反而会放过真正的 1–2px 版面回归
+ *   (上面多一条 1px 边框、某个 margin 改了 2px),而那正是这两条断言要抓的
+ *   东西。noticeHeight 那两条一直是严格相等,不变。
+ *
+ *   两个阴性对照 —— (1) 把探针里关动画那一刀去掉再跑 6 次,1 次红,顶边又
+ *   回到 197,证明稳下来的是那一刀,不是运气;(2) 在 #schedules 上方临时插
+ *   一个 <p>,顶边 191 → 235,断言照常变红,证明它还抓得住真的版面回归。
+ *
+ *   复跑还是红了怎么办 —— 先看报错里打出来的两个数差多少。差 6 的倍数,
+ *   多半是动画那一刀没生效(探针被改了,或者 build.mjs 又加了带 transform
+ *   的动画),去探针里查;差十几到几十 px,那是真的版面动了,按断言说的查。
  *
  * 故意**不是** *.test.mjs(r_1f58c26c (3)):
  *   - 它钉死一个字面 sha,那个提交被 gc 掉或历史被重写的那天它就恒红 ——
@@ -139,15 +153,16 @@ async function main() {
       const bs = base.result[stage];
       assert.equal(bs.noticeHeight, null, `前提:基线树上本来就没有这个节点(${stage})`);
       assert.equal(h.noticeHeight, 0, `${stage}: 空提示条占了 ${h.noticeHeight}px 版面`);
-      // 亚像素定位允许 2px 容差,理由见本文件头部的说明。
-      const near = (a, b) => Math.abs(a - b) <= 2;
-      assert.ok(
-        near(h.schedTop, bs.schedTop),
-        `${stage}: #schedules 的顶边动了(${bs.schedTop} → ${h.schedTop},容差 2px)`,
+      // 严格相等,不留容差 —— 理由与实测见本文件头部那段。
+      assert.equal(
+        h.schedTop,
+        bs.schedTop,
+        `${stage}: #schedules 的顶边动了(${bs.schedTop} → ${h.schedTop})`,
       );
-      assert.ok(
-        near(h.headTop, bs.headTop),
-        `${stage}: 上面那排小标题的位置动了(${bs.headTop} → ${h.headTop},容差 2px)`,
+      assert.equal(
+        h.headTop,
+        bs.headTop,
+        `${stage}: 上面那排小标题的位置动了(${bs.headTop} → ${h.headTop})`,
       );
       console.log(
         `${stage}: noticeHeight=${h.noticeHeight} schedTop=${h.schedTop}(base ${bs.schedTop}) ` +

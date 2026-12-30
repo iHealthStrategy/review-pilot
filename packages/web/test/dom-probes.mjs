@@ -2486,30 +2486,48 @@ export const SCHEDULES_BASELINE_PROBE = `
       await new Promise((r) => setTimeout(r, 25));
     }
   };
-  // 量 getBoundingClientRect 之前先等版面停下来。三道,缺一不可:
-  //   1 document.fonts.ready —— 字体换上去会改变文字度量。外面包 try 是
-  //     因为这条探针也在**基线树**上跑,不要因为一个环境差异把整条探针废掉。
-  //   2 两帧 rAF,**但必须跟一个超时赛跑**。实测 --headless=new +
-  //     --virtual-time-budget 没有合成器,requestAnimationFrame **永远不触发**;
-  //     光等两帧会把整条探针挂死,报成「probe did not finish」而不是某条
-  //     断言变红 —— 最难读的那种失败。真浏览器里 rAF 会先到。
-  //   3 量到连续三次一致为止。这一道才是真正管用的:实测 fonts.ready
-  //     兼两帧之后版面**还会再动一次**,没等到的那次比最终值小 6px,
-  //     而且时有时无 —— 固定时长的等待和小容差都挡不住。
-  const measure = () => {
-    const root = document.querySelector("#schedules");
-    const head = document.getElementById("open-schedule-modal");
-    return [
-      Math.round(root.getBoundingClientRect().top),
-      Math.round(head.getBoundingClientRect().top),
-    ];
+  // 量版面之前,先把整页的 CSS 动画与过渡关掉。这是真正管用的那一刀,
+  // 不要图省事去掉 —— 成因实测如下:
+  //   scripts/build.mjs 的 .view 规则带 animation: fade .22s,那条 keyframe
+  //   的起手式是 transform: translateY(6px)。transform 是绘制期的事,会算进
+  //   getBoundingClientRect()。而 --headless=new 加 --virtual-time-budget
+  //   没有合成器,这条动画**常常停在起手式上不往前走**(实测
+  //   getComputedStyle(view-tasks).transform 一直是 matrix(1, 0, 0, 1, 0, 6),
+  //   document.getAnimations().length 一直是 2),于是顶边时而 191(动画已
+  //   归位)、时而 197(停在 +6)、时而 192 / 195 / 196(正落在中途)。同一批次里
+  //   innerHTML 次次逐字节一致 —— 跳的从来不是版面,是绘制。
+  //   6px 的偏差小容差挡不住;等字体、等帧、等「连续三次测量一致」同样挡不住,
+  //   因为那几道等的是布局,而布局本来就没动。
+  //   也试过改量 offsetParent 链累加的 offsetTop(它对 transform 免疫):
+  //   仍然自己跳 1px —— 带 transform 的祖先在 Blink 里**会**当 offsetParent,
+  //   动画在与不在时链长不同(SECTION=108 < DIV#view-tasks=83 < BODY,对
+  //   SECTION=191 < BODY),每一节各自取整,两节之和比一节多 1。
+  //   也别改成等 document.getAnimations() 的 finished:这里它永远不会兑现。
+  //   关掉动画才是切到根上:它只动 opacity / transform / 颜色这些绘制期属性,
+  //   一点布局都不动,量到的就是版面停稳之后的样子。两棵树跑的是同一份探针,
+  //   所以这一刀对基线侧和新版侧完全一样。
+  const freezeAnimations = () => {
+    if (document.getElementById("rp-probe-no-anim")) return;
+    const st = document.createElement("style");
+    st.id = "rp-probe-no-anim";
+    st.textContent =
+      "*, *::before, *::after { animation: none !important; transition: none !important; }";
+    document.head.appendChild(st);
   };
+  const measure = () => [
+    Math.round(
+      document.querySelector("#schedules").getBoundingClientRect().top + window.scrollY,
+    ),
+    Math.round(
+      document.getElementById("open-schedule-modal").getBoundingClientRect().top + window.scrollY,
+    ),
+  ];
+  // 关掉动画之后仍然等一道版面稳定:字体换上去会改变文字度量,那是真能动
+  // 布局的。document.fonts.ready 外面包 try 是因为这条探针也在**基线树**上跑,
+  // 不要因为一个环境差异把整条探针废掉。然后轮询到连续三次测量一致为止。
   const settle = async () => {
+    freezeAnimations();
     try { await document.fonts.ready; } catch (e) {}
-    await Promise.race([
-      new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))),
-      new Promise((r) => setTimeout(r, 50)),
-    ]);
     let last = String(measure());
     let same = 1;
     const t0 = Date.now();
@@ -2524,15 +2542,14 @@ export const SCHEDULES_BASELINE_PROBE = `
     await settle();
     const root = document.querySelector("#schedules");
     const notice = document.getElementById("schedule-op-error");
+    const m = measure();
     return {
       found: true,
       html: root.innerHTML,
       // 版面:基线树上没有这个节点,noticeHeight 会是 null。
       noticeHeight: notice ? notice.offsetHeight : null,
-      schedTop: Math.round(root.getBoundingClientRect().top),
-      headTop: Math.round(
-        document.getElementById("open-schedule-modal").getBoundingClientRect().top,
-      ),
+      schedTop: m[0],
+      headTop: m[1],
     };
   };
 
