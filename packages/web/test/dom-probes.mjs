@@ -2790,3 +2790,69 @@ export const SCAN_DETAIL_PROBE = `
   document.title = "PROBE_DONE";
 })();
 `;
+
+/**
+ * The baseline-comparison twin of SCAN_DETAIL_PROBE, for
+ * test/baseline-scan-detail.mjs.
+ *
+ * SEPARATE from the resident probe on purpose: that one drives the FAILURE
+ * stages, and on the baseline tree the failure states are supposed to differ
+ * — comparing them would make the whole script red for the very reason the
+ * round exists. This one drives only the two SUCCESS shapes, which must come
+ * out byte for byte identical on both trees.
+ *
+ *   scanned  200 with lastScan: one normal branch and one b.error branch, so
+ *            scanBranchErrorHtml is rendered too
+ *   never    200 with no lastScan: the empty sentence, which this round
+ *            deliberately leaves exactly where it was
+ *
+ * Both the body's innerHTML AND the title's textContent are reported: the
+ * title write moved inside this round's rewrite, so "the success path did not
+ * change" has to cover it.
+ *
+ * No backtick and no dollar-brace anywhere in here (t_79bb71ba).
+ */
+export const SCAN_DETAIL_BASELINE_PROBE = `
+(async () => {
+  const out = {};
+  const until = async (pred, ms, what) => {
+    const t0 = Date.now();
+    for (;;) {
+      try { if (pred()) return; } catch (e) {}
+      if (Date.now() - t0 > ms) throw new Error("timeout waiting for " + what);
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  };
+
+  const CFG = window.__RP_PROBE_CFG__;
+
+  const shot = async (key, n) => {
+    try {
+      closeModal("scan-modal");
+      await fetch("/__probe/stage?s=" + n);
+      await showScanDetail(CFG.idA);
+      const body = document.getElementById("scan-modal-body");
+      out[key] = {
+        html: body.innerHTML,
+        title: document.getElementById("scan-modal-title").textContent,
+        open: document.getElementById("scan-modal").classList.contains("open"),
+        found: true,
+      };
+    } catch (e) { out[key] = { error: String((e && e.message) || e) }; }
+  };
+
+  try {
+    await until(() => me !== null, 8000, "boot (me)");
+    out.booted = true;
+  } catch (e) { out.boot = String((e && e.message) || e); }
+
+  await shot("scanned", 9);
+  await shot("never", 2);
+
+  const pre = document.createElement("pre");
+  pre.id = "rp-probe";
+  pre.textContent = encodeURIComponent(JSON.stringify(out));
+  document.body.appendChild(pre);
+  document.title = "PROBE_DONE";
+})();
+`;
