@@ -585,13 +585,17 @@ test("renderUsers no longer turns a failed /api/users into an empty user table",
     body.indexOf("} else {") < body.indexOf("users.map("),
     "users.map must sit inside the else branch",
   );
-  // The note is concatenated unconditionally and FIRST: it comes from
-  // /api/auth/me, a different request that succeeded, and its second sentence
-  // is still actionable with the table gone (r_81b26342 case 3).
+  // The note is concatenated FIRST, and its text does not come out of the bar.
+  // Its first sentence now has two tiers and the bar's presence (err) picks
+  // which — but the note is still assembled from rolesManagedExt plus two
+  // literals of its own, never from jobsErrorText's output, and it is still
+  // laid down above the bar. Those are the two facts these assertions pin.
+  // Neither of them is "the note ignores err", which stopped being true the
+  // round NOTE_HEAD_ERR was added.
   assert.match(body, /innerHTML = note \+ section;/);
   assert.ok(
     body.indexOf("const note = rolesManagedExt") > body.indexOf('jobsErrorBarHtml("users")'),
-    "the note is still built from rolesManagedExt, independent of the bar",
+    "the note is still assembled from rolesManagedExt, not from the bar",
   );
   // The 401 guard precedes everything that paints, same as renderTokens's.
   assert.ok(

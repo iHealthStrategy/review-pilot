@@ -2456,7 +2456,9 @@ curl \${o}/api/jobs      -H "Authorization: Bearer rpat_…"</pre>
         // /api/auth/me — a different request, one that succeeded — and its second
         // sentence ("请在 authentik 中调整用户所属的组") is still something the
         // reader can act on with the table missing, so it stays, and stays ABOVE
-        // the bar (r_81b26342 case 3).
+        // the bar (r_81b26342 case 3). Its FIRST sentence is the half of case 3
+        // that does not survive, and it now has two tiers — see NOTE_HEAD_OK /
+        // NOTE_HEAD_ERR below.
         let section;
         if (err) {
           section = jobsErrorBarHtml("users");
@@ -2466,8 +2468,16 @@ curl \${o}/api/jobs      -H "Authorization: Bearer rpat_…"</pre>
           ).join("");
           section = \`<table><thead><tr><th>名称</th><th>邮箱</th><th>角色</th><th>创建时间</th></tr></thead><tbody>\${rows}</tbody></table>\`;
         }
+        // 「此处只读」指的是表里那一列只读的角色单元格(roleCell)。表被错误条
+        // 整条替换掉之后它没有指代对象,所以失败态换成一句讲这个页面本身的话:
+        // 这个页面不接受改角色,这件事和表在不在无关,而且它和第 2 句接得上 ——
+        // 不在这改,去 authentik 改。第 2 句两态都成立,原文一个字不动。
+        // 两档的开头逐字相同,既因为那半句本来就是部署事实、与表无关,也因为
+        // dom-probes 的 USERS_PROBE 靠这个前缀在 #users 里认出这一段。
+        const NOTE_HEAD_OK = "角色由身份提供方(authentik)按用户组统一管理,此处只读。";
+        const NOTE_HEAD_ERR = "角色由身份提供方(authentik)按用户组统一管理,不在这个页面上改。";
         const note = rolesManagedExt
-          ? '<p class="muted">角色由身份提供方(authentik)按用户组统一管理,此处只读。请在 authentik 中调整用户所属的组。</p>'
+          ? '<p class="muted">' + (err ? NOTE_HEAD_ERR : NOTE_HEAD_OK) + '请在 authentik 中调整用户所属的组。</p>'
           : "";
         document.querySelector("#users").innerHTML = note + section;
         if (err) {

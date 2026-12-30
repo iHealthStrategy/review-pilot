@@ -1107,6 +1107,10 @@ export const USERS_PROBE = `
       barAria: bar ? bar.getAttribute("aria-live") : null,
       retry: !!root.querySelector("#users-error-retry"),
       note: !!note,
+      // textContent, not innerHTML: the two tiers of the first sentence are
+      // plain literals and the judgement is about which one got rendered, not
+      // about markup. note stays as the boolean the existing cases read.
+      noteText: note ? note.textContent : null,
       noteFirst: noteFirst,
       adminOnly: root.textContent.indexOf("仅管理员可见") >= 0,
       userA: root.textContent.indexOf("USERFAKE-A") >= 0,
