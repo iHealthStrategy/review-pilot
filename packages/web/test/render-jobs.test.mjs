@@ -17,6 +17,7 @@ import {
   jobsErrorText,
   jobsTableHtml,
   makeOnceCache,
+  scheduleOpText,
   redactCreds,
   redactJobError,
   redactJobLogs,
@@ -281,6 +282,94 @@ test("jobsErrorText: the non-JSON-2xx wording, both sections, before and after",
     jobsErrorText(new Error(thrown), "tokens"),
     "个人访问令牌加载失败:服务返回格式异常,点「重试」重新加载",
   );
+});
+
+// ---------------------------------------------------------------------------
+// scheduleOpText — #schedules 三颗行内写按钮失败时的文案。
+//
+// 期望值全部写在这一侧的字面量里,不拿 scheduleOpText 自己算:同源断言在被测
+// 函数整个重写之后照样全绿(r_a145da0e)。
+// ---------------------------------------------------------------------------
+
+test("scheduleOpText: 四个动作 × 四个分支,十六条文案逐字钉住", () => {
+  // 一张表,不是四次复制:谁改了 head 的拼法、改了某个动词、或者把某条分支的
+  // 固定串换了说法,红的是那一格,不是整段。
+  const want = {
+    run: "立即运行",
+    enable: "启用",
+    disable: "停用",
+    del: "删除",
+  };
+  for (const op of ["run", "enable", "disable", "del"]) {
+    const head = "定时扫描" + want[op] + "失败:";
+    // 5xx:服务端未分类异常的原文可能带连接串口令、内网主机名,一个字都不进。
+    assert.equal(scheduleOpText(new Error("HTTP 500: connect ECONNREFUSED mongodb://u:p@10.0.0.1"), op),
+      head + "服务暂时不可用");
+    assert.equal(scheduleOpText(new Error("HTTP 503: x"), op), head + "服务暂时不可用");
+    // 2xx 但不是 JSON(代理 / WAF / 门户劫持)。锚在 ^,理由同 jobsErrorText:
+    // 服务端把这句话回显在自己的 4xx 文案里,不能因此把自己的拒绝改写成我们的
+    // 格式问题。
+    assert.equal(scheduleOpText(new Error("响应格式异常:服务返回的内容不是合法 JSON"), op),
+      head + "服务返回格式异常");
+    // 其余:网络失败、裸 SyntaxError、没有 message 的错、根本没有 err。
+    assert.equal(scheduleOpText(new Error("Failed to fetch"), op), head + "网络连接失败");
+    assert.equal(scheduleOpText(new Error("Unexpected token < in JSON"), op), head + "网络连接失败");
+    assert.equal(scheduleOpText(new Error(""), op), head + "网络连接失败");
+    assert.equal(scheduleOpText(undefined, op), head + "网络连接失败");
+  }
+});
+
+test("scheduleOpText: 5xx 与网络失败必须读起来不一样", () => {
+  // 没有这一条,把四个分支塌回一个固定串仍然能让上面那条里的两格同时绿 ——
+  // 因为它们各自只断了自己那一格等于什么,没断彼此不等。
+  assert.notEqual(
+    scheduleOpText(new Error("HTTP 503: upstream gone"), "del"),
+    scheduleOpText(new Error("Failed to fetch"), "del"),
+  );
+});
+
+test("scheduleOpText: 4xx 带着服务端自己的文案,并且确实过了 redactJobError", () => {
+  const err = new Error("HTTP 403: clone failed https://u:ghp_realtokenvalue@github.com/a/b for /api/schedules/s1");
+  const text = scheduleOpText(err, "del");
+  assert.ok(text.startsWith("定时扫描删除失败:"), text);
+  assert.ok(text.includes("403"), text);
+  // 原串不在、替换串在:两半都要,只断前者的话一个什么都不做的截断函数也能过。
+  assert.doesNotMatch(text, /ghp_realtokenvalue/, "凭证原样上屏了");
+  assert.ok(text.includes("//***@"), text);
+  // 截到 200:与 jobsErrorText 的 4xx 分支同一个上限。
+  const long = new Error("HTTP 400: " + "x".repeat(500));
+  assert.ok(scheduleOpText(long, "run").length < "定时扫描立即运行失败:".length + 210,
+    "4xx 分支没有截断");
+});
+
+test("scheduleOpText: 闭表以外的 op 一律抛错,形状与原型键分别拦下", () => {
+  // 形状不合:正则这一道。
+  // toString / valueOf 带大写,正则这一道就拦住了 —— 它们进不到成员校验,所以
+  // 列在这里而不是下面那组。
+  for (const bad of ["Run", "", "run_now", "1run", "删除", "toString", "valueOf", null, undefined, 0, {}]) {
+    assert.throws(() => scheduleOpText(new Error("x"), bad), /schedule op must match/,
+      "形状校验放过了 " + String(bad));
+  }
+  // 形状合法但不在表里:成员校验这一道。constructor 是关键的一条 —— 它过得了
+  // 正则,而 table["constructor"] 答的是 Object 的构造函数,truthy、没有 verb,
+  // 真拼出来是「定时扫描undefined失败:」。errorBarKind 的同一道防线。
+  for (const bad of ["constructor", "hasownproperty", "toggle", "create", "enabled"]) {
+    assert.throws(() => scheduleOpText(new Error("x"), bad), /unknown schedule op/,
+      "成员校验放过了 " + bad);
+  }
+});
+
+test("scheduleOpText: 没有 tail,四个分支一个「重试」字样都不带", () => {
+  // jobsErrorText 的两种 tail 各自对应一个真实机制(轮询会再来 / 条上有按钮),
+  // 写操作条两个都没有。照抄一个过来就是一句假话,这条拦的是那次照抄。
+  for (const op of ["run", "enable", "disable", "del"]) {
+    for (const m of ["HTTP 500: x", "HTTP 403: x", "响应格式异常:服务返回的内容不是合法 JSON", "Failed to fetch"]) {
+      const t = scheduleOpText(new Error(m), op);
+      assert.doesNotMatch(t, /重试/, t);
+      assert.doesNotMatch(t, /稍后/, t);
+      assert.doesNotMatch(t, /加载失败/, t);
+    }
+  }
 });
 
 test("jobsErrorText: the 格式异常 branch is anchored, so a server cannot borrow it", () => {

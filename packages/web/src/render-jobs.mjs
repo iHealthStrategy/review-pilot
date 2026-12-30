@@ -296,6 +296,19 @@ function scanBranchErrorHtml(error) {
  * rendering their own data — ONE BAR PER DATA SOURCE, four times over, and
  * that decision is not reopened here. (#rulesets is the same shape and is
  * complete too: four loads, four rows, and no section can cover for another.)
+ *
+ * NOT every notice on the page comes through here, and one that does not is
+ * deliberate rather than an omission from this table: #schedules' three
+ * inline write buttons (立即运行 / 启用 / 停用 / 删除) report their failures
+ * through `scheduleOpText` into a node the page skeleton carries permanently,
+ * OUTSIDE #schedules. Two reasons it is not a row here. (1) This table cuts by
+ * DATA SOURCE — which feed paints which section — and a write failure is cut
+ * by ACTION: which button the reader just pressed. One kind cannot mean both.
+ * (2) The skeleton it would hand back carries a 重试 button, and a write
+ * notice must not have one — re-sending a POST …/run or a DELETE nobody
+ * pressed again, the latter straight past its confirm dialog. So that notice
+ * has no bar skeleton at all: an empty div in the page, written only through
+ * textContent.
  */
 function errorBarKind(kind) {
   if (typeof kind !== "string" || !/^[a-z][a-z-]*$/.test(kind)) {
@@ -404,6 +417,50 @@ function jobsErrorText(err, kind) {
   // 4xx branch goes without one does not apply here.
   if (/^响应格式异常:/.test(msg)) return k.subject + "加载失败:服务返回格式异常" + tail;
   return k.subject + "加载失败:网络连接失败" + tail;
+}
+
+/**
+ * #schedules 行内写操作(立即运行 / 启用 / 停用 / 删除)失败时的文案。
+ *
+ * 和 jobsErrorText 分开,不是重复:那一支的 subject 全是数据对象名、句式固定
+ * 为「<subject>加载失败」,errorBarKind 的闭表也是按「哪一个数据源喂的哪一节」
+ * 切的。写操作失败说「定时扫描列表加载失败」是假话 —— 失败的是用户刚按下的
+ * 那个动作,不是一次加载。两张表是两个维度,合成一张会让 errorBarKind 同时
+ * 承担「数据源」与「动作」两种含义。
+ *
+ * 没有 tail。jobsErrorText 的「稍后自动重试」/「点「重试」重新加载」各自对应
+ * 一个真实机制(轮询会再来、条上有按钮)。这里两个都不成立:提示条不带重试
+ * 按钮,也没有任何东西会替用户重发一次写请求。用户的重试路径是表格里那颗
+ * 按钮本身,它就在提示条下面 —— 删除那颗还会照常再弹一次确认框,语义完全
+ * 正确。写一句「请重试」是废话,写「稍后自动重试」是假话。
+ *
+ * 四个分支与 jobsErrorText 同源同序(5xx / 4xx / 非 JSON 的 2xx / 其余),因为
+ * 它们分的是 api() 抛出的同一组 message 形态;4xx 一样经 redactJobError 脱敏并
+ * 截到 200,一样只由调用方以 textContent 写上屏,永远不作 HTML。
+ *
+ * `new Error("unauthorized")` 到不了这里:三个调用点都在守卫后面 return,理由
+ * 与读路径那十三处不同,写在 build.test.mjs 的 401 计数用例注释里。
+ */
+function scheduleOpText(err, op) {
+  if (typeof op !== "string" || !/^[a-z][a-z-]*$/.test(op)) {
+    throw new Error("schedule op must match /^[a-z][a-z-]*$/: " + String(op));
+  }
+  const table = {
+    run: { verb: "立即运行" },
+    enable: { verb: "启用" },
+    disable: { verb: "停用" },
+    del: { verb: "删除" },
+  };
+  // 正则放得过 constructor 等原型键,所以成员校验不能省(同 errorBarKind)。
+  if (!Object.prototype.hasOwnProperty.call(table, op)) {
+    throw new Error("unknown schedule op: " + op);
+  }
+  const head = "定时扫描" + table[op].verb + "失败:";
+  const msg = err && err.message ? String(err.message) : "";
+  if (/^HTTP 5\d\d/.test(msg)) return head + "服务暂时不可用";
+  if (/^HTTP 4\d\d/.test(msg)) return head + redactJobError(msg, 200);
+  if (/^响应格式异常:/.test(msg)) return head + "服务返回格式异常";
+  return head + "网络连接失败";
 }
 
 /**
@@ -688,6 +745,7 @@ export const INLINE_RENDER_FNS = [
   scanBranchErrorHtml,
   jobsErrorBarHtml,
   jobsErrorText,
+  scheduleOpText,
   jobDetailErrorText,
   makeOnceCache,
   elideSecret,
@@ -712,6 +770,7 @@ export {
   scanBranchErrorHtml,
   jobsErrorBarHtml,
   jobsErrorText,
+  scheduleOpText,
   jobDetailErrorText,
   makeOnceCache,
   elideSecret,
