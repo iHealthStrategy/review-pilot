@@ -26,6 +26,7 @@ import {
   skillInstallCmd,
   skillUnavailableHtml,
 } from "../src/render-jobs.mjs";
+import { ERROR_BAR_KINDS, diffSets, parseClosedTable, registryKinds, subOnce, viaErrorTextKinds } from "./error-bar-registry.mjs";
 import {
   JOBS,
   JOB_WITH_CREDS,
@@ -565,32 +566,115 @@ test("errorBarKind: anything outside the closed table throws, and emits no HTML"
       assert.doesNotMatch(String(e.message), /<div id=/, `${String(k)} leaked a built bar`);
     }
   }
-  // ...while the fourteen real sections are accepted. (This list used to stop at
-  // two: #schedules had been added to the table without being added here.)
-  // Adding a row to errorBarKind's table without adding it here leaves this
-  // case green while covering nothing — which is the exact mistake the note
-  // above records, so #users was put in the same round the row was, the four
-  // #usage kinds in theirs, and the three #rulesets scopes in theirs,
-  // job-detail in its own, and scan-detail in its own.
-  for (const k of [
-    "jobs",
-    "job-detail",
-    "scan-detail",
-    "tokens",
-    "project-rules",
-    "users",
-    "schedules",
-    "usage-tokens",
-    "usage-skill",
-    "usage-projects",
-    "usage-runs",
-    "rulesets-mine",
-    "rulesets-public",
-    "rulesets-all",
-  ]) {
+  // ...while every REGISTERED section is accepted. The list is no longer spelled
+  // out here: it comes from ERROR_BAR_KINDS, so this loop can no longer drift
+  // out of step with the registry the way a hand-copied one did.
+  //
+  // What this loop does NOT cover, and must not be read as covering: whether
+  // the registry is COMPLETE. Drop a row from ERROR_BAR_KINDS and this case
+  // simply iterates one time less, still green. That half is held by the
+  // two-way cross-check below ("the registry and errorBarKind's closed table
+  // agree, both ways"), which reads the closed table out of the source text
+  // precisely so a row added to, or dropped from, one side only has nowhere to
+  // hide.
+  for (const { kind: k } of ERROR_BAR_KINDS) {
     assert.equal(errorBarKind(k).prefix, k);
     assert.ok(errorBarKind(k).subject.length > 0);
   }
+});
+
+// ---------------------------------------------------------------------------
+// The registry (test-side, hand-written) against errorBarKind's closed table
+// (production). Neither side is computed from the other — that is the whole
+// point — so an edit to one alone shows up as a difference.
+//
+// Reading the closed table needs the SOURCE TEXT, not the function: errorBarKind
+// only answers "do you know this kind", which can never enumerate the table. Ask
+// it the registry's fourteen and a fifteenth row nobody registered sails through.
+//
+// The six negative controls below each make ONE single edit, in memory, to a
+// string — the real render-jobs.mjs is never written to, and these cases are
+// therefore permanent residents rather than a one-off run somebody has to
+// remember to repeat.
+// ---------------------------------------------------------------------------
+
+// Two rows of the closed table, verbatim, used as mutation anchors. subOnce
+// throws if either stops matching exactly once, so a reshuffle upstream is a
+// loud failure here rather than a silently skipped mutation.
+const CLOSED_ROW_USERS = '    users: { subject: "用户列表", autoRetry: false },\n';
+
+const readRenderJobs = () => readFile(resolve(root, "src/render-jobs.mjs"), "utf8");
+
+test("the registry and errorBarKind's closed table agree, both ways", async () => {
+  const { keys, unparsed } = parseClosedTable(await readRenderJobs());
+  // Exhaustive, not best-effort: any row shape the parser does not recognise
+  // lands here instead of being skipped. A skipped row is a new kind hidden.
+  assert.deepEqual(unparsed, [], "every line of the closed table was parsed");
+  // Guard against the anchors matching but slicing something empty.
+  assert.ok(keys.length >= 1, "the closed table is not empty");
+  const d = diffSets(keys, registryKinds(ERROR_BAR_KINDS));
+  assert.deepEqual(d.onlyInFirst, [], "closed table has a kind the registry never registered");
+  assert.deepEqual(d.onlyInSecond, [], "registry has a kind the closed table does not define");
+});
+
+test("negative control: dropping a row from the closed table turns the cross-check red", async () => {
+  const bad = subOnce(await readRenderJobs(), CLOSED_ROW_USERS, "");
+  const { keys, unparsed } = parseClosedTable(bad);
+  assert.deepEqual(unparsed, [], "the edit left the rest of the table parseable");
+  const d = diffSets(keys, registryKinds(ERROR_BAR_KINDS));
+  assert.deepEqual(d.onlyInSecond, ["users"], "the registry side now has a row with no table row");
+});
+
+test("negative control: a new closed-table row nobody registered turns the cross-check red", async () => {
+  const bad = subOnce(
+    await readRenderJobs(),
+    CLOSED_ROW_USERS,
+    CLOSED_ROW_USERS + '    "brand-new": { subject: "新区块", autoRetry: false },\n',
+  );
+  const { keys, unparsed } = parseClosedTable(bad);
+  assert.deepEqual(unparsed, [], "the added row is a shape the parser reads");
+  const d = diffSets(keys, registryKinds(ERROR_BAR_KINDS));
+  assert.deepEqual(d.onlyInFirst, ["brand-new"], "the table side now has an unregistered kind");
+});
+
+test("negative control: a closed-table row the parser cannot read is not skipped", async () => {
+  // The discriminating case for the "exhaustive" claim above. A parser that
+  // scooped up what it recognised and walked past the rest would report the
+  // same fourteen keys here and stay green while the table grew.
+  const bad = subOnce(
+    await readRenderJobs(),
+    CLOSED_ROW_USERS,
+    CLOSED_ROW_USERS + "    ...extraRows,\n",
+  );
+  assert.deepEqual(parseClosedTable(bad).unparsed, ["...extraRows,"], "the odd row was reported");
+});
+
+test("negative control: dropping a row from the registry turns the cross-check red", async () => {
+  const { keys } = parseClosedTable(await readRenderJobs());
+  const shrunk = ERROR_BAR_KINDS.filter((r) => r.kind !== "users");
+  const d = diffSets(keys, registryKinds(shrunk));
+  assert.deepEqual(d.onlyInFirst, ["users"], "the table side now has an unregistered kind");
+});
+
+test("negative control: a registry row with no closed-table row turns the cross-check red", async () => {
+  const { keys } = parseClosedTable(await readRenderJobs());
+  const grown = ERROR_BAR_KINDS.concat([
+    { kind: "ghost", viaJobsErrorText: true, authGuard: "bare" },
+  ]);
+  const d = diffSets(keys, registryKinds(grown));
+  assert.deepEqual(d.onlyInSecond, ["ghost"], "the registry side now has a row with no table row");
+});
+
+test("negative control: flipping viaJobsErrorText moves the wording roster", () => {
+  // The other half of what the registry's second column buys. job-detail does
+  // NOT go through jobsErrorText; say that it does and the wording table's
+  // roster and its computed length both stop matching.
+  const flipped = ERROR_BAR_KINDS.map((r) =>
+    r.kind === "job-detail" ? { ...r, viaJobsErrorText: true } : r,
+  );
+  const moved = viaErrorTextKinds(flipped);
+  assert.notDeepEqual(moved, viaErrorTextKinds(ERROR_BAR_KINDS), "the roster changed");
+  assert.notEqual(moved.length * 4, 48, "the computed branch count no longer matches the table");
 });
 
 // ---------------------------------------------------------------------------
@@ -871,24 +955,33 @@ test("adding job-detail changed no other section's wording, all twelve, all four
     ["rulesets-all", "fmt", "全部用户规则集加载失败:服务返回格式异常,点「重试」重新加载"],
     ["rulesets-all", "net", "全部用户规则集加载失败:网络连接失败,点「重试」重新加载"],
   ];
-  // Still twelve and still 48 after scan-detail was added: like job-detail it
-  // answers the whole 4xx range from its own fixed strings (see
-  // scanDetailErrorText), so it is not one of the kinds whose wording this
-  // table describes. Both sentences below stay true as written.
-  assert.equal(table.length, 48, "twelve pre-existing kinds times four branches");
+  // job-detail and scan-detail are absent from the table above for one and the
+  // same reason: each answers the whole 4xx range from its own fixed strings
+  // (see jobDetailErrorText and scanDetailErrorText), so neither is a kind
+  // whose wording this table describes.
+  //
+  // The roster is no longer a second hand-written copy of that fact: it comes
+  // from the registry's viaJobsErrorText column, and the count below is
+  // computed from it. No number is spelled out in this block any more — a
+  // literal count here was exactly the kind of snapshot that goes stale
+  // quietly. The forty-eight wordings themselves stay hand-written and are the
+  // only independent expectation for subject and the autoRetry tail; deriving
+  // THOSE from the code under test would leave nothing guarded.
+  const roster = viaErrorTextKinds(ERROR_BAR_KINDS);
+  assert.equal(
+    table.length,
+    roster.length * 4,
+    "every kind the registry routes through jobsErrorText, four branches each",
+  );
   for (const [kind, branch, want] of table) {
     assert.equal(jobsErrorText(ERRS[branch], kind), want, `${kind}/${branch}`);
   }
   // The roster itself, so a kind cannot be dropped from the table above and
-  // from errorBarKind in the same edit without this noticing.
+  // from the registry in the same edit without this noticing.
   assert.deepEqual(
     [...new Set(table.map((r) => r[0]))].sort(),
-    [
-      "jobs", "project-rules", "rulesets-all", "rulesets-mine", "rulesets-public",
-      "schedules", "tokens", "usage-projects", "usage-runs", "usage-skill",
-      "usage-tokens", "users",
-    ],
-    "the twelve that existed before job-detail",
+    roster,
+    "the table covers exactly the kinds the registry routes through jobsErrorText",
   );
 });
 

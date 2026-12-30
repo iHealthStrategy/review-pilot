@@ -10,9 +10,56 @@ import { promisify } from "node:util";
 import * as RJ from "../src/render-jobs.mjs";
 // Only the tree helpers — no browser is involved in this file.
 import { buildTree, makeTree, mutate } from "./dom-harness.mjs";
+import {
+  ERROR_BAR_KINDS,
+  barCallArgs,
+  barCallKinds,
+  diffSets,
+  guardShape,
+  registryKinds,
+  subOnce,
+  textCallArgs,
+  textCallKinds,
+  viaErrorTextKinds,
+  writePathSlice,
+} from "./error-bar-registry.mjs";
 
 const run = promisify(execFile);
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
+
+// The two ordered rosters below used to sit inline in their assertions. They are
+// constants now only so the negative controls further down have the same thing
+// to compare against; every literal, and the order, is unchanged. The ORDER is
+// SOURCE order and it is the point of both assertions — it cannot be derived
+// from the registry, whose rows run in the closed table's definition order and
+// diverge from source order from the sixth entry on.
+const BAR_CALL_ORDER = [
+  '"jobs"',
+  '"job-detail"',
+  '"scan-detail"',
+  '"tokens"',
+  '"project-rules"',
+  '"rulesets-mine"',
+  '"rulesets-public"',
+  '"rulesets-all"',
+  '"usage-skill"',
+  '"usage-projects"',
+  '"usage-runs"',
+  '"usage-tokens"',
+  '"users"',
+  '"schedules"',
+];
+const TEXT_CALL_ORDER = [
+  'err, "jobs"',
+  'err, "tokens"',
+  'projectRulesErr, "project-rules"',
+  'mineErr, "rulesets-mine"',
+  'pubErr, "rulesets-public"',
+  'allErr, "rulesets-all"',
+  'err, kind',
+  'err, "users"',
+  'err, "schedules"',
+];
 
 test("web build emits a static index.html artifact", async () => {
   const dist = resolve(root, "dist");
@@ -782,25 +829,7 @@ test("every error-bar call site passes a literal kind", async () => {
   // in. For #rulesets that happens to be the same; for #usage it is not —
   // skillSection, projectSection and runsSection all sit above the tokenTables
   // ternary.
-  assert.deepEqual(
-    [...src.matchAll(/jobsErrorBarHtml\(([^)]*)\)/g)].map((m) => m[1]),
-    [
-      '"jobs"',
-      '"job-detail"',
-      '"scan-detail"',
-      '"tokens"',
-      '"project-rules"',
-      '"rulesets-mine"',
-      '"rulesets-public"',
-      '"rulesets-all"',
-      '"usage-skill"',
-      '"usage-projects"',
-      '"usage-runs"',
-      '"usage-tokens"',
-      '"users"',
-      '"schedules"',
-    ],
-  );
+  assert.deepEqual(barCallArgs(src), BAR_CALL_ORDER);
   // NINE, and the seventh is not a literal kind: #usage's four bars write
   // their wording through one helper, so this roster sees `err, kind` once
   // instead of four literals. That is a real loss of cover here, and the
@@ -810,20 +839,7 @@ test("every error-bar call site passes a literal kind", async () => {
   // would have taken four literals down to one `err, kind` here too, and
   // "every kind is bound to its OWN err" would then have had to be bought back
   // a second time, with a second roster. Four inline blocks keep it paid for.
-  assert.deepEqual(
-    [...src.matchAll(/jobsErrorText\(([^)]*)\)/g)].map((m) => m[1]),
-    [
-      'err, "jobs"',
-      'err, "tokens"',
-      'projectRulesErr, "project-rules"',
-      'mineErr, "rulesets-mine"',
-      'pubErr, "rulesets-public"',
-      'allErr, "rulesets-all"',
-      'err, kind',
-      'err, "users"',
-      'err, "schedules"',
-    ],
-  );
+  assert.deepEqual(textCallArgs(src), TEXT_CALL_ORDER);
 
   // The cover the roster above gave up, taken back one level out: each of the
   // four usage kinds is bound EXACTLY once, to ITS OWN err variable. A missing
@@ -852,6 +868,78 @@ test("every error-bar call site passes a literal kind", async () => {
   assert.equal(bb.split("jobsErrorText(err, kind)").length - 1, 1, "one wording write");
   assert.match(bb, /errorBarKind\(kind\)\.prefix/, "ids are derived, not spelled out");
   assert.doesNotMatch(bb, /innerHTML/, "textContent only: the 4xx branch is unescaped");
+});
+
+// ---------------------------------------------------------------------------
+// The two ordered rosters above, cross-checked against the registry at SET
+// level. The ordered lists stay hand-written — they are the only thing that
+// notices a brand new call site reusing an existing kind, which no set
+// comparison can see. These add the other direction: a call site naming a kind
+// nobody registered, or a registered kind with no call site at all.
+//
+// Each negative control makes ONE edit, in memory, to the source string.
+// scripts/build.mjs itself is never written to.
+// ---------------------------------------------------------------------------
+
+const readBuild = () => readFile(resolve(root, "scripts/build.mjs"), "utf8");
+
+test("every jobsErrorBarHtml call site names a registered kind, and every registered kind has one", async () => {
+  const { kinds, unrecognised } = barCallKinds(await readBuild());
+  assert.deepEqual(unrecognised, [], "every bar call site passes a plain literal kind");
+  const d = diffSets(kinds, registryKinds(ERROR_BAR_KINDS));
+  assert.deepEqual(d.onlyInFirst, [], "a bar is drawn for a kind nobody registered");
+  assert.deepEqual(d.onlyInSecond, [], "a registered kind has no bar call site");
+});
+
+test("negative control: swapping one bar's literal for another existing kind turns the ordered list red", async () => {
+  const bad = subOnce(await readBuild(), 'jobsErrorBarHtml("users")', 'jobsErrorBarHtml("jobs")');
+  assert.notDeepEqual(barCallArgs(bad), BAR_CALL_ORDER, "the ordered roster noticed the swap");
+});
+
+test("negative control: one extra bar call site turns the ordered list red", async () => {
+  // The case the whole "keep the ordered list hand-written" decision rests on.
+  // A new call site that reuses an existing kind leaves the SET untouched, so
+  // the cross-check above stays green; only the ordered roster sees it, and
+  // seeing it is what forces a person to decide about the new section.
+  const bad = subOnce(
+    await readBuild(),
+    'jobsErrorBarHtml("schedules")',
+    'jobsErrorBarHtml("schedules") + jobsErrorBarHtml("jobs")',
+  );
+  assert.equal(barCallArgs(bad).length, 15, "there is one more call site than before");
+  assert.notDeepEqual(barCallArgs(bad), BAR_CALL_ORDER, "the ordered roster noticed it");
+  // ...and, for the record, the set check alone would not have:
+  const d = diffSets(barCallKinds(bad).kinds, registryKinds(ERROR_BAR_KINDS));
+  assert.deepEqual([d.onlyInFirst, d.onlyInSecond], [[], []], "the set is blind to this one");
+});
+
+test("jobsErrorText's call sites cover exactly the kinds the registry says go through it", async () => {
+  const { kinds, unrecognised } = textCallKinds(await readBuild());
+  assert.deepEqual(unrecognised, [], "the only non-literal argument is bindUsageBar's fan-out");
+  const d = diffSets(kinds, viaErrorTextKinds(ERROR_BAR_KINDS));
+  assert.deepEqual(d.onlyInFirst, [], "a kind gets its wording here that the registry routes elsewhere");
+  assert.deepEqual(d.onlyInSecond, [], "a kind the registry routes here has no call site");
+});
+
+test("negative control: a second computed kind is not waved through", async () => {
+  // The fan-out special case recognises ONE spelling and nothing else. Were it
+  // loosened to "any non-literal is fine", a call site that started computing
+  // its kind would be swallowed in silence — and a call site computing its kind
+  // is precisely what the rosters exist to catch.
+  const bad = subOnce(
+    await readBuild(),
+    'jobsErrorText(err, "users")',
+    "jobsErrorText(err, someKind)",
+  );
+  assert.deepEqual(textCallKinds(bad).unrecognised, ["err, someKind"], "reported, not swallowed");
+});
+
+test("negative control: flipping viaJobsErrorText turns the jobsErrorText cross-check red", async () => {
+  const flipped = ERROR_BAR_KINDS.map((r) =>
+    r.kind === "job-detail" ? { ...r, viaJobsErrorText: true } : r,
+  );
+  const d = diffSets(textCallKinds(await readBuild()).kinds, viaErrorTextKinds(flipped));
+  assert.deepEqual(d.onlyInSecond, ["job-detail"], "the registry now claims a route that is not there");
 });
 
 test("renderUsage has exactly three call sites, all of them a person", async () => {
@@ -1103,6 +1191,69 @@ test("the 401 literal api() throws and its readers compare stays byte-identical"
     src.indexOf(thrown) < src.indexOf("httpErrorMessage(res.status"),
     "the 401 early throw still precedes the generic error message",
   );
+});
+
+// ---------------------------------------------------------------------------
+// The four counts above, tied to the registry. The counts and their argument
+// stay exactly as they are — this adds the relation that makes them mean
+// something: the READ-path guards are one per registered kind, in the shapes
+// the registry's authGuard column records. The three write-path guards are
+// subtracted out first; they are classified by ACTION, not by data source, and
+// belong to no kind.
+//
+// The four literals are re-declared here rather than shared with the test
+// above, deliberately: that test's text is pinned and exporting from it would
+// be a change to it.
+// ---------------------------------------------------------------------------
+
+test("the read-path 401 guards line up with the registry, shape by shape", async () => {
+  const src = await readBuild();
+  const compared = 'e.message === "unauthorized"';
+  const bare = 'if (e && e.message === "unauthorized") return;';
+  const clearing = 'if (e && e.message === "unauthorized") { el.innerHTML = ""; return; }';
+  const scanClearing =
+    'if (e && e.message === "unauthorized") { body.innerHTML = ""; title.textContent = "扫描结果"; return; }';
+  const n = (hay, needle) => hay.split(needle).length - 1;
+  const write = writePathSlice(src);
+  // The subtraction is only sound while the write path holds none of the two
+  // clearing shapes. Pin that, or a clearing guard appearing among the write
+  // buttons would quietly corrupt the read-path arithmetic.
+  assert.equal(n(write, clearing), 0, "no clearing guard on the write path");
+  assert.equal(n(write, scanClearing), 0, "no scan-detail clearing guard on the write path");
+  assert.deepEqual(
+    {
+      readTotal: n(src, compared) - n(write, compared),
+      readBare: n(src, bare) - n(write, bare),
+      clearing: n(src, clearing),
+      scanClearing: n(src, scanClearing),
+    },
+    guardShape(ERROR_BAR_KINDS),
+    "one read-path guard per registered kind, in the shape the registry records",
+  );
+});
+
+test("negative control: mislabelling a guard shape in the registry turns the above red", async () => {
+  const src = await readBuild();
+  const compared = 'e.message === "unauthorized"';
+  const bare = 'if (e && e.message === "unauthorized") return;';
+  const clearing = 'if (e && e.message === "unauthorized") { el.innerHTML = ""; return; }';
+  const scanClearing =
+    'if (e && e.message === "unauthorized") { body.innerHTML = ""; title.textContent = "扫描结果"; return; }';
+  const n = (hay, needle) => hay.split(needle).length - 1;
+  const write = writePathSlice(src);
+  const measured = {
+    readTotal: n(src, compared) - n(write, compared),
+    readBare: n(src, bare) - n(write, bare),
+    clearing: n(src, clearing),
+    scanClearing: n(src, scanClearing),
+  };
+  // Call job-detail's clearing guard a bare one: the totals still add up, but
+  // the shapes no longer do, which is the thing worth catching.
+  const mislabelled = ERROR_BAR_KINDS.map((r) =>
+    r.kind === "job-detail" ? { ...r, authGuard: "bare" } : r,
+  );
+  assert.equal(measured.readTotal, guardShape(mislabelled).readTotal, "the total is unmoved");
+  assert.notDeepEqual(measured, guardShape(mislabelled), "the shape breakdown is not");
 });
 
 test("api() routes every non-ok response through httpErrorMessage, raw text to console only", async () => {
