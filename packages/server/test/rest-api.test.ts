@@ -4,7 +4,11 @@ import { test } from "node:test";
 import { MemoryRepository } from "../src/persistence/memory-repository.js";
 import { startApiServer } from "../src/api/rest-api.js";
 import { fixedClock, seqIdGen } from "./repository-contract.js";
-import { JOBS_LIST_BASELINE, seedJobsList } from "./jobs-list-baseline.js";
+import {
+  JOBS_LIST_BASELINE,
+  JOBS_LIST_BEFORE_LOGS_REMOVAL,
+  seedJobsList,
+} from "./jobs-list-baseline.js";
 
 async function withApi(
   run: (base: string, repo: MemoryRepository) => Promise<void>,
@@ -279,7 +283,6 @@ test("REST: jobs list exposes exactly the whitelisted keys", async () => {
       "engine",
       "findingsCount",
       "id",
-      "logs",
       "progress",
       "pullRequest",
       "pullRequestId",
@@ -294,7 +297,6 @@ test("REST: jobs list exposes exactly the whitelisted keys", async () => {
       "findingsCount",
       "finishedAt",
       "id",
-      "logs",
       "progress",
       "pullRequest",
       "pullRequestId",
@@ -327,6 +329,7 @@ test("REST: jobs list leaks no repo or PR internals", async () => {
 test("REST: jobs list leaves every pre-existing ReviewJob field untouched", async () => {
   await withApi(async (base, repo) => {
     await seedJobsList(repo);
+    let sawNonEmptyLogs = false;
     for (const job of await listJobs(base, "?limit=50")) {
       const stored = (await repo.getReviewJob(job.id))!;
       const { pullRequest, findingsCount, ...rest } = job;
@@ -334,8 +337,56 @@ test("REST: jobs list leaves every pre-existing ReviewJob field untouched", asyn
       void findingsCount;
       // `stored` round-tripped through JSON drops its undefined-valued keys,
       // which is exactly what the wire format does too.
-      assert.deepEqual(rest, JSON.parse(JSON.stringify(stored)));
+      const { logs, ...storedOnTheWire } = JSON.parse(JSON.stringify(stored)) as Record<
+        string,
+        unknown
+      > & { logs: string[] };
+      if (logs.length > 0) sawNonEmptyLogs = true;
+      // Everything the stored job has except `logs` — and nothing else.
+      assert.deepEqual(rest, storedOnTheWire);
     }
+    // Without this, the loop would also pass if `logs` were never written at
+    // all: "the list omits logs" and "there are no logs" would be
+    // indistinguishable. seedJobsList gives the failed job one line ("cloning").
+    assert.ok(sawNonEmptyLogs, "at least one seeded job actually has logs to omit");
+  });
+});
+
+test("REST: the jobs list never ships `logs`, in any of its query shapes", async () => {
+  await withApi(async (base, repo) => {
+    const seeded = await seedJobsList(repo);
+    const shapes: Array<[string, number]> = [
+      ["", 3],
+      ["?limit=50", 3],
+      ["?status=failed", 1],
+      [`?pullRequestId=${seeded.pullRequestIds.withTwoJobs}`, 2],
+    ];
+    for (const [qs, expected] of shapes) {
+      const jobs = await listJobs(base, qs);
+      // Pinned non-empty on purpose: `every`/a for-loop over [] is vacuously true.
+      assert.equal(jobs.length, expected, `/api/jobs${qs} returns ${expected} rows`);
+      for (const job of jobs) {
+        assert.ok(!("logs" in job), `/api/jobs${qs}: ${job.id} ships no logs key`);
+      }
+      // And the content is gone too, not just the key — a rename would slip
+      // past the check above. "cloning" is the one seeded log line; the seeded
+      // error text ("clone failed: …") does not contain it.
+      const text = await (await fetch(`${base}/api/jobs${qs}`)).text();
+      assert.ok(!text.includes("cloning"), `/api/jobs${qs}: no log line in the body`);
+    }
+  });
+});
+
+test("REST: the single-job view still ships the full logs array", async () => {
+  await withApi(async (base, repo) => {
+    const seeded = await seedJobsList(repo);
+    const id = seeded.jobIds.failed;
+    const stored = (await repo.getReviewJob(id))!;
+    // Non-empty, otherwise the deepEqual below is [] === [] and a detail
+    // endpoint that had dropped logs too would sail through.
+    assert.ok(stored.logs.length > 0, "the fixture job actually has log lines");
+    const detail = (await (await fetch(`${base}/api/jobs/${id}`)).json()) as { logs: string[] };
+    assert.deepEqual(detail.logs, stored.logs, "detail logs are the stored ones, verbatim");
   });
 });
 
@@ -400,6 +451,32 @@ test("REST: without ?limit the response is byte-identical to the pre-change base
   });
 });
 
+test("REST: today's jobs-list baseline is the pre-removal capture minus `logs`, nothing else", () => {
+  // No server, no repo: this compares two literals. It is what makes
+  // JOBS_LIST_BASELINE auditable — it was not re-captured from the code under
+  // test (that would define the expectation as "whatever the handler emits"),
+  // it is the 06c7efc6 capture with one key deleted.
+  for (const key of ["plain", "byStatus", "byPr", "empty"] as const) {
+    const before = JSON.parse(JOBS_LIST_BEFORE_LOGS_REMOVAL[key]) as Record<string, unknown>[];
+    if (key !== "empty") {
+      // Anti-collapse: if the pre-removal string ever lost its `logs` keys the
+      // delete below would be a no-op and this test would pass proving nothing.
+      assert.ok(before.length > 0, `${key}: non-empty`);
+      assert.ok(
+        before.every((j) => Array.isArray(j.logs)),
+        `${key}: every pre-removal element still carries logs`,
+      );
+      assert.notEqual(
+        JOBS_LIST_BEFORE_LOGS_REMOVAL[key],
+        JOBS_LIST_BASELINE[key],
+        `${key}: the two strings must actually differ`,
+      );
+    }
+    for (const job of before) delete job.logs;
+    assert.equal(JSON.stringify(before), JOBS_LIST_BASELINE[key], `${key}: differs by logs only`);
+  }
+});
+
 test("REST: an empty ?status or ?limit is treated as absent", async () => {
   await withApi(async (base, repo) => {
     await seedJobsList(repo);
@@ -457,6 +534,16 @@ test("REST: jobs list timing at limit=50 (recorded, not asserted)", async () => 
         state: "open",
       });
       const job = await repo.createReviewJob({ pullRequestId: pr.id, engine: "mock" });
+      // The lines worker.ts actually appends on a clean run, so the recorded
+      // byte figures below are the shape of real traffic, not of an empty log.
+      for (const line of [
+        "review started",
+        "syncing repository and running engine",
+        "engine produced 2 finding(s)",
+        "delivered summary comment 999",
+      ]) {
+        await repo.appendJobLog(job.id, line);
+      }
       await repo.addFindings(
         job.id,
         Array.from({ length: 20 }, (_, k) => ({
@@ -471,9 +558,22 @@ test("REST: jobs list timing at limit=50 (recorded, not asserted)", async () => 
     const res = await fetch(`${base}/api/jobs?limit=50`);
     const elapsed = Date.now() - started;
     assert.equal(res.status, 200);
-    const jobs = (await res.json()) as ListedJob[];
+    const body = await res.text();
+    const jobs = JSON.parse(body) as ListedJob[];
     assert.equal(jobs.length, 50);
     assert.ok(jobs.every((j) => j.findingsCount === 20));
-    console.log(`[perf] GET /api/jobs?limit=50 over 50 jobs x 20 findings: ${elapsed}ms`);
+    // What `logs` would have added back, computed test-side from the stored
+    // jobs — never from the handler's own output. Recorded, never asserted:
+    // real deployments vary with engine and failure path.
+    let withheld = 0;
+    for (const j of jobs) {
+      const stored = (await repo.getReviewJob(j.id))!;
+      withheld += `,"logs":${JSON.stringify(stored.logs)}`.length;
+    }
+    console.log(
+      `[perf] GET /api/jobs?limit=50 over 50 jobs x 20 findings x 4 log lines: ` +
+        `${elapsed}ms, ${body.length} bytes on the wire ` +
+        `(+${withheld} bytes withheld as logs)`,
+    );
   });
 });

@@ -1591,11 +1591,11 @@ const ROUTES: Route[] = [
 
       // `?limit=N` means "the most recent N", the same semantics and the same
       // comparison as `mcp/mcp-server.ts`. Absent (or empty, matching how
-      // `status` above is treated) means no sort and no truncation, so the
-      // response stays byte-identical to before apart from the two fields
-      // appended below. Sorting/truncating deliberately does not sink into the
-      // repository: `worker/worker.ts` and `trigger/trigger-service.ts` rely on
-      // getting the full, unsorted list.
+      // `status` above is treated) means no sort and no truncation: the array's
+      // order and membership are what they have always been. The per-job
+      // payload is not — `logs` is dropped below. Sorting/truncating
+      // deliberately does not sink into the repository: `worker/worker.ts` and
+      // `trigger/trigger-service.ts` rely on getting the full, unsorted list.
       const rawLimit = query.get("limit");
       let page = jobs;
       if (rawLimit !== null && rawLimit !== "") {
@@ -1627,9 +1627,15 @@ const ROUTES: Route[] = [
           );
         }
         const findingsCount = (await repo.listFindings(job.id)).length;
-        // Appended last, so deleting the two keys restores the previous
-        // key order exactly.
-        out.push({ ...job, pullRequest: prCache.get(job.pullRequestId) ?? null, findingsCount });
+        // Drop the append-only execution log from the list; `GET /api/jobs/:id`
+        // returns it in full. Same treatment the schedules list below gives
+        // `lastScan`. Rest-destructuring keeps the surviving keys in their
+        // original relative order, so a row here is the pre-change row minus
+        // `logs` — `test/jobs-list-baseline.ts` pins exactly that equality.
+        const { logs: _omit, ...rest } = job;
+        // `pullRequest`/`findingsCount` appended last, so deleting those two
+        // keys gets the ReviewJob fields back in their original order.
+        out.push({ ...rest, pullRequest: prCache.get(job.pullRequestId) ?? null, findingsCount });
       }
       return ok(out);
     },
@@ -1879,9 +1885,10 @@ function readBody(req: IncomingMessage): Promise<string> {
 
 /**
  * REST API for the Jenkins-like Web UI. Read paths expose projects, repos,
- * jobs (with progress/logs) and findings; write paths configure projects and
- * repos. Platform credentials remain env-configured (see config layer), not
- * stored per-project, so nothing secret is returned here.
+ * jobs (the list carries progress; only the single-job view carries logs) and
+ * findings; write paths configure projects and repos. Platform credentials
+ * remain env-configured (see config layer), not stored per-project, so nothing
+ * secret is returned here.
  */
 export interface ApiOptions {
   /**

@@ -1,7 +1,8 @@
 /**
  * Jobs exactly as `GET /api/jobs` sends them: the `ReviewJob` fields from
- * `packages/server/src/domain/entities.ts` (and only those) plus the two
- * derived fields this round adds — `pullRequest` and `findingsCount`.
+ * `packages/server/src/domain/entities.ts` **minus `logs`** (the list stopped
+ * shipping it on 2026-12-30; `GET /api/jobs/:id` still does), plus the two
+ * derived fields `pullRequest` and `findingsCount`.
  *
  * Every entry has `findingsCount > 0` on purpose, so "the output never says
  * `0 个问题`" is an assertion that can actually fail.
@@ -16,7 +17,6 @@ export const JOBS = [
     status: "succeeded",
     attempts: 1,
     progress: 100,
-    logs: ["ok"],
     createdAt: "2026-01-01T11:57:00.000Z",
     startedAt: "2026-01-01T11:55:00.000Z",
     finishedAt: "2026-01-01T11:57:00.000Z",
@@ -30,7 +30,6 @@ export const JOBS = [
     status: "failed",
     attempts: 2,
     progress: 40,
-    logs: [],
     createdAt: "2026-01-01T09:00:00.000Z",
     error: "clone failed: https://user:ghp_SECRETTOKEN@github.com/a/b.git not found",
     pullRequest: { number: 7, title: "Refactor parser", url: "https://x/pr/7" },
@@ -44,7 +43,6 @@ export const JOBS = [
     status: "pending",
     attempts: 0,
     progress: 0,
-    logs: [],
     createdAt: "2026-01-01T11:59:30.000Z",
     pullRequest: null,
     findingsCount: 2,
@@ -55,6 +53,9 @@ export const JOBS = [
  * A failed job whose error AND logs both carry a tokenised clone URL — the
  * exact shape `git clone` leaves in stderr. Separate from `JOBS` on purpose:
  * `JOBS` is pinned by the "3/1/2 个问题" and "no job has zero findings" tests.
+ *
+ * Keeps its own `logs` on purpose even though the list no longer ships them:
+ * it feeds the *detail* renderers (`jobLogsHtml` / `redactJobLogs`).
  */
 export const JOB_WITH_CREDS = {
   ...JOBS[1],

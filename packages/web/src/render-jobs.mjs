@@ -115,8 +115,9 @@ function relTime(iso, now) {
 
 /**
  * Render the jobs table from the real `GET /api/jobs` DTO:
- * `ReviewJob` + the derived `pullRequest` ({number,title,url} | null) and
- * `findingsCount`. `opts` = { canWrite: boolean, now: number }.
+ * `ReviewJob` minus `logs` (the list does not ship it) plus the derived
+ * `pullRequest` ({number,title,url} | null) and `findingsCount`.
+ * `opts` = { canWrite: boolean, now: number }.
  */
 function jobsTableHtml(jobs, opts) {
   const o = opts || {};

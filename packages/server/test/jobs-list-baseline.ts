@@ -111,18 +111,43 @@ export async function seedJobsList(repo: MemoryRepository): Promise<{
 }
 
 /**
- * Responses captured on the unmodified handler (baseline 06c7efc6) before
- * `GET /api/jobs` gained `pullRequest` / `findingsCount`. Strip those two keys
- * from each element of a current response and it must still equal these
- * strings byte for byte — key order and array order included.
+ * Responses captured on the unmodified handler (baseline 06c7efc6) — before
+ * `GET /api/jobs` gained `pullRequest` / `findingsCount`, and before `logs`
+ * was dropped from the list.
+ *
+ * Kept verbatim, referenced by exactly one test: the one proving
+ * `JOBS_LIST_BASELINE` below is this, minus `logs`, and nothing else. Do NOT
+ * edit this to track handler changes — `JOBS_LIST_BASELINE` is for that. The
+ * whole point is that one of the two strings is frozen.
  */
-export const JOBS_LIST_BASELINE = {
+export const JOBS_LIST_BEFORE_LOGS_REMOVAL = {
   /** GET /api/jobs */
   plain: "[{\"id\":\"job_1\",\"pullRequestId\":\"pr_1\",\"engine\":\"mock\",\"status\":\"pending\",\"attempts\":0,\"progress\":0,\"logs\":[],\"createdAt\":\"2026-01-01T00:00:04.000Z\"},{\"id\":\"job_2\",\"pullRequestId\":\"pr_1\",\"engine\":\"codex\",\"status\":\"failed\",\"attempts\":1,\"progress\":40,\"logs\":[\"cloning\"],\"createdAt\":\"2026-01-01T00:00:05.000Z\",\"error\":\"clone failed: repository not found\",\"startedAt\":\"2026-01-01T00:00:06.000Z\",\"finishedAt\":\"2026-01-01T00:00:07.000Z\"},{\"id\":\"job_3\",\"pullRequestId\":\"pr_2\",\"engine\":\"claude-code\",\"status\":\"succeeded\",\"attempts\":1,\"progress\":100,\"logs\":[],\"createdAt\":\"2026-01-01T00:00:08.000Z\",\"startedAt\":\"2026-01-01T00:00:09.000Z\",\"finishedAt\":\"2026-01-01T00:00:10.000Z\"}]",
   /** GET /api/jobs?status=failed — a non-empty subset */
   byStatus: "[{\"id\":\"job_2\",\"pullRequestId\":\"pr_1\",\"engine\":\"codex\",\"status\":\"failed\",\"attempts\":1,\"progress\":40,\"logs\":[\"cloning\"],\"createdAt\":\"2026-01-01T00:00:05.000Z\",\"error\":\"clone failed: repository not found\",\"startedAt\":\"2026-01-01T00:00:06.000Z\",\"finishedAt\":\"2026-01-01T00:00:07.000Z\"}]",
   /** GET /api/jobs?pullRequestId=<pr with two jobs> */
   byPr: "[{\"id\":\"job_1\",\"pullRequestId\":\"pr_1\",\"engine\":\"mock\",\"status\":\"pending\",\"attempts\":0,\"progress\":0,\"logs\":[],\"createdAt\":\"2026-01-01T00:00:04.000Z\"},{\"id\":\"job_2\",\"pullRequestId\":\"pr_1\",\"engine\":\"codex\",\"status\":\"failed\",\"attempts\":1,\"progress\":40,\"logs\":[\"cloning\"],\"createdAt\":\"2026-01-01T00:00:05.000Z\",\"error\":\"clone failed: repository not found\",\"startedAt\":\"2026-01-01T00:00:06.000Z\",\"finishedAt\":\"2026-01-01T00:00:07.000Z\"}]",
+  /** GET /api/jobs?status=running — a genuinely empty result */
+  empty: "[]",
+};
+
+/**
+ * What `GET /api/jobs` must return today, with `pullRequest` / `findingsCount`
+ * stripped from each element: byte for byte, key order and array order
+ * included.
+ *
+ * Derived from `JOBS_LIST_BEFORE_LOGS_REMOVAL` by deleting each element's
+ * `logs` key and re-serialising — that is the only difference, and
+ * `rest-api.test.ts` proves the equation rather than asking you to trust it.
+ * `empty` is `"[]"` in both: nothing to strip.
+ */
+export const JOBS_LIST_BASELINE = {
+  /** GET /api/jobs */
+  plain: "[{\"id\":\"job_1\",\"pullRequestId\":\"pr_1\",\"engine\":\"mock\",\"status\":\"pending\",\"attempts\":0,\"progress\":0,\"createdAt\":\"2026-01-01T00:00:04.000Z\"},{\"id\":\"job_2\",\"pullRequestId\":\"pr_1\",\"engine\":\"codex\",\"status\":\"failed\",\"attempts\":1,\"progress\":40,\"createdAt\":\"2026-01-01T00:00:05.000Z\",\"error\":\"clone failed: repository not found\",\"startedAt\":\"2026-01-01T00:00:06.000Z\",\"finishedAt\":\"2026-01-01T00:00:07.000Z\"},{\"id\":\"job_3\",\"pullRequestId\":\"pr_2\",\"engine\":\"claude-code\",\"status\":\"succeeded\",\"attempts\":1,\"progress\":100,\"createdAt\":\"2026-01-01T00:00:08.000Z\",\"startedAt\":\"2026-01-01T00:00:09.000Z\",\"finishedAt\":\"2026-01-01T00:00:10.000Z\"}]",
+  /** GET /api/jobs?status=failed — a non-empty subset */
+  byStatus: "[{\"id\":\"job_2\",\"pullRequestId\":\"pr_1\",\"engine\":\"codex\",\"status\":\"failed\",\"attempts\":1,\"progress\":40,\"createdAt\":\"2026-01-01T00:00:05.000Z\",\"error\":\"clone failed: repository not found\",\"startedAt\":\"2026-01-01T00:00:06.000Z\",\"finishedAt\":\"2026-01-01T00:00:07.000Z\"}]",
+  /** GET /api/jobs?pullRequestId=<pr with two jobs> */
+  byPr: "[{\"id\":\"job_1\",\"pullRequestId\":\"pr_1\",\"engine\":\"mock\",\"status\":\"pending\",\"attempts\":0,\"progress\":0,\"createdAt\":\"2026-01-01T00:00:04.000Z\"},{\"id\":\"job_2\",\"pullRequestId\":\"pr_1\",\"engine\":\"codex\",\"status\":\"failed\",\"attempts\":1,\"progress\":40,\"createdAt\":\"2026-01-01T00:00:05.000Z\",\"error\":\"clone failed: repository not found\",\"startedAt\":\"2026-01-01T00:00:06.000Z\",\"finishedAt\":\"2026-01-01T00:00:07.000Z\"}]",
   /** GET /api/jobs?status=running — a genuinely empty result */
   empty: "[]",
 };

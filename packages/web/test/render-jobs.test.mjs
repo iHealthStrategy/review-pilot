@@ -924,6 +924,21 @@ test("the same job.error is redacted in the list AND in the detail panel", () =>
   }
 });
 
+test("the jobs list never renders a job's logs, even if the server sends them", () => {
+  // Locks in the premise the server-side change rests on: jobsTableHtml reads
+  // pullRequest / id / findingsCount / createdAt / engine / status / progress /
+  // error and nothing else.
+  //
+  // This is green on the pre-change code too — it is NOT evidence that the
+  // server stopped sending `logs` (A1 and the whitelist test in
+  // packages/server/test/rest-api.test.ts are). It is what stops the table
+  // from starting to read them.
+  const SENTINEL = "LOGS_ONLY_SENTINEL_7F3A";
+  const html = jobsTableHtml([{ ...JOBS[0], logs: [SENTINEL] }], { canWrite: true, now: NOW });
+  assert.ok(html.includes("<table>"), "the table did render");
+  assert.ok(!html.includes(SENTINEL), "a log line reached the list table");
+});
+
 test("the three detail renderers still HTML-escape", () => {
   const payload = '<img src=x onerror=alert(1)>"';
   const outs = {
