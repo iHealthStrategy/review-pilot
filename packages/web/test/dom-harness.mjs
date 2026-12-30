@@ -212,6 +212,34 @@ export function rawResponse(status, contentType, body) {
 }
 
 /**
+ * What each `cfg.mePlan` entry makes /api/auth/me answer.
+ *
+ * "net" is listed but never served: a rejected fetch cannot be produced from
+ * this side (t_f2ce8e98 — Chrome retries a reset idempotent GET by itself, so
+ * socket.destroy() may never reach the page's JS at all), so BOOT_PREAMBLE
+ * intercepts those attempts in the browser and this entry only exists so that
+ * a plan reads as a whole sequence. Reaching it means the interception missed,
+ * which is worth a loud failure rather than a quiet 200.
+ */
+const ME_STEPS = {
+  ok: () => ({
+    user: { id: "u_probe", handle: "probe-admin", name: "Probe Admin", role: "admin" },
+    rolesManagedExternally: false,
+  }),
+  401: () => rawResponse(401, "application/json", JSON.stringify({ error: "unauthorized" })),
+  403: () => rawResponse(403, "application/json", JSON.stringify({ error: "forbidden: requires 'viewer'" })),
+  404: () => rawResponse(404, "application/json", JSON.stringify({ error: "not found" })),
+  429: () => rawResponse(429, "application/json", JSON.stringify({ error: "slow down" })),
+  500: () => rawResponse(500, "application/json", JSON.stringify({ error: "down" })),
+  503: () => rawResponse(503, "application/json", JSON.stringify({ error: "down" })),
+  // A 2xx whose body is not JSON: a captive portal, a WAF, a proxy error page.
+  html: () => rawResponse(200, "text/html; charset=utf-8", "<!doctype html><title>proxy</title>"),
+  net: () => {
+    throw new Error("mePlan 的 net 必须由 BOOT_PREAMBLE 在页面侧截下,不该到达服务端");
+  },
+};
+
+/**
  * The stub API the page boots against. Every request the page can make needs
  * an answer: a missing one takes `api()` down its failure branch and paints an
  * error bar over the very DOM being judged.
@@ -224,10 +252,33 @@ export function rawResponse(status, contentType, body) {
 function defaultRoutes(cfg) {
   const skillTokens = cfg.skillTokens || [""];
   return {
-    "/api/auth/me": () => ({
-      user: { id: "u_probe", handle: "probe-admin", name: "Probe Admin", role: "admin" },
-      rolesManagedExternally: false,
-    }),
+    "/api/auth/me": (_req, state) => {
+      // A per-attempt script, written out by the CASE (cfg.mePlan) and
+      // consumed in order. This is NOT "advance a stage when the page asks
+      // again": what r_a8a24674 rules out is a server that INFERS the page's
+      // progress from a counter it keeps to itself, so that the test's intent
+      // lives in the stub and a slipped sequence passes quietly. Here the
+      // sequence is written beside the assertions that read it, /api/auth/me
+      // has exactly one consumer in the page (init(), measured), and how many
+      // times it asked is itself one of this round's assertions — so a
+      // sequence that slips turns a case RED rather than green.
+      //
+      // Past the end of the plan the last entry repeats, so a case that wants
+      // "503 forever" writes one entry rather than three.
+      const plan = cfg.mePlan || ["ok"];
+      const step = plan[Math.min(state.meSeen, plan.length - 1)];
+      state.meSeen++;
+      // A closed table with a membership check, not a free-form switch: an
+      // unknown step must be refused loudly rather than fall through to a
+      // default that silently makes the case test something else. The regex
+      // alone would let `constructor` and the other prototype keys through.
+      assert.ok(/^[a-z0-9]+$/.test(step), `mePlan step 形状非法: ${step}`);
+      assert.ok(
+        Object.prototype.hasOwnProperty.call(ME_STEPS, step),
+        `mePlan 里有不认识的 step: ${step}`,
+      );
+      return ME_STEPS[step]();
+    },
     "/api/jobs": () => cfg.jobs || [],
     "/api/schedules": () => [],
     "/api/auth/skill-token": (_req, state) => ({
@@ -271,12 +322,39 @@ export async function runProbe(opts) {
 
   // Config travels through `window.__RP_PROBE_CFG__` rather than being spliced
   // into the probe text, so the probe source stays a static string.
-  const page =
+  let page =
     html +
     `\n<script>window.__RP_PROBE_CFG__ = ${cfgJson};</script>\n` +
     `<script>\n${probe}\n</script>\n`;
 
-  const state = { stage: 1, unmatched: [] };
+  // `opts.preamble`: browser code that runs BEFORE the page's own inline
+  // script, with `opts.bootCfg` on window ahead of it.
+  //
+  // The probe <script> is appended after the page, which means init() has
+  // already fired its first /api/auth/me by the time a probe gets to run: a
+  // probe cannot wrap window.fetch in time and cannot watch a boot that is
+  // already under way, and /__probe/stage cannot move a stage for a request
+  // that has gone. A preamble goes in before </head>, ahead of everything the
+  // page does, which is the only place boot itself can be set up from.
+  //
+  // Seeding the SESSION does not need one: `hash: "#rp_session=…"` is read by
+  // consumeAuthFragment inside init(), which is how every other case here
+  // arrives logged in, and it keeps r_7b2f33ca's rule that the page's own load
+  // path is what reads the state.
+  if (opts.preamble) {
+    assert.ok(!/<\/script/i.test(opts.preamble), "preamble 源码不得含 '</script'");
+    const bootJson = JSON.stringify(opts.bootCfg || {});
+    assert.ok(!/<\/script/i.test(bootJson), "bootCfg JSON 不得含 '</script'");
+    const n = page.split("</head>").length - 1;
+    assert.equal(n, 1, `产物里 </head> 必须恰好 1 处,实际 ${n} 处`);
+    page = page.replace(
+      "</head>",
+      `<script>window.__RP_BOOT_CFG__ = ${bootJson};</script>\n` +
+        `<script>\n${opts.preamble}\n</script>\n</head>`,
+    );
+  }
+
+  const state = { stage: 1, meSeen: 0, unmatched: [] };
   const routes = { ...defaultRoutes(cfg), ...(opts.routes || {}) };
   const prefixes = Object.keys(routes).sort((a, b) => b.length - a.length);
 

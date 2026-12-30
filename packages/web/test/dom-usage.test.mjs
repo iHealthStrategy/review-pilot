@@ -736,13 +736,23 @@ test("each bar's retry re-asks its own endpoint, and a healthy one clears the pa
 /**
  * L1 — a STATUS-LOCKING case, with no discriminating power for this round.
  *
- * `init()` catches ANY failure of /api/auth/me with `catch { me = null; }` and
- * does not clear the token, and the hashchange listener is registered
- * unconditionally — `showAuth()` only puts a class on the gate, it does not
- * stop showView. So "a valid token + /api/auth/me failing with something that
- * is not a 401 + a navigation to #usage" is a reachable state, and in it
- * `isAdmin()` answers false because `me` is null. An administrator then reads
- * 我的评审用量 over a failed skill load.
+ * WHAT ITS PREMISE IS NOW. When this was written, "a valid token +
+ * /api/auth/me failing with something that is not a 401 + a navigation to
+ * #usage" was a state a READER could get into: init() caught any failure with
+ * `catch { me = null; }` and left the token alone, and showAuth() only puts a
+ * class on the gate — it did not stop showView. That route is closed:
+ * showView now returns before anything renders when there is no identity, and
+ * init() either retries or drops the token. dom-boot.test.mjs (A12) is where
+ * the navigation half is judged, and its M1 control is the one that fails if
+ * the guard goes.
+ *
+ * What this case still reaches, and why it is still worth running: the probe
+ * calls renderUsage() DIRECTLY, so it bypasses showView and exercises the
+ * function itself with `me === null`. That is now a DEFENSIVE property rather
+ * than a user-reachable one — renderUsage must not throw, and must still
+ * report a failed load, if it is ever called without an identity. The heading
+ * it picks in that state is recorded below, not endorsed, and it is no longer
+ * a symptom anyone can see.
  *
  * READ THIS BEFORE CITING THE CASE — its two halves have different strengths,
  * measured by running this exact probe against the a803731 build:
@@ -760,8 +770,10 @@ test("each bar's retry re-asks its own endpoint, and a healthy one clears the pa
  *   0 bars and skillEmpty=true here, because load() swallowed the 500. So a
  *   failure is now reported even on a page with no session loaded.
  *
- * The heading is deliberately recorded rather than endorsed: it is wrong, it
- * is just not this round's to fix.
+ * The heading is deliberately recorded rather than endorsed. It is still the
+ * wrong word for an administrator; what changed is that nothing on the page
+ * can navigate into the state that shows it, so it is now a property of a
+ * function called out of band rather than something a reader meets.
  */
 let meDownRun = null;
 const getMeDown = (chrome) =>
@@ -769,7 +781,7 @@ const getMeDown = (chrome) =>
     "/api/auth/me": () => rawResponse(500, "application/json", JSON.stringify({ error: "down" })),
   }));
 
-test("status quo: with me unloaded, an admin's failed skill load is headed 我的评审用量", async (t) => {
+test("defensive: renderUsage called with no identity still reports the failed load", async (t) => {
   const gate = domGate(t);
   if (!gate) return;
   const r = await getMeDown(gate.chrome);
@@ -786,7 +798,8 @@ test("status quo: with me unloaded, an admin's failed skill load is headed 我�
   // instead of the old 期内暂无 skill 评审记录.
   assert.equal(s.bars["usage-skill"].n, 1, "the failure is still reported");
   assert.equal(s.skillEmpty, false, "and not as an empty state");
-  // The part that is NOT: the heading. Recorded, not endorsed.
+  // The part that is NOT: the heading. Recorded, not endorsed — and no longer
+  // reachable by navigating, only by calling renderUsage directly as here.
   assert.equal(s.titleSelf, true, "status quo: isAdmin() is false while me is null");
   assert.equal(s.titleAll, false);
   // And the two admin-only sections are absent for the same reason (L2).

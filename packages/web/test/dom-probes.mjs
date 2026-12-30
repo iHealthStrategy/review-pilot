@@ -2026,3 +2026,180 @@ export const JOB_DETAIL_PROBE = `
   document.title = "PROBE_DONE";
 })();
 `;
+
+// ---------------------------------------------------------------------------
+// Boot. Unlike every probe above, these two run around init() rather than
+// after it, so the setup half has to be a PREAMBLE (dom-harness `opts.
+// preamble`), which the harness puts before the page's own inline script.
+// ---------------------------------------------------------------------------
+
+/**
+ * Runs before anything the page does. Three jobs, none of which a probe could
+ * still do by the time it runs:
+ *
+ *  1. Count /api/auth/me at the PAGE's fetch, not at the server. The two are
+ *     not the same number — Chrome retries a reset idempotent GET inside its
+ *     own HTTP stack (t_f2ce8e98) — and "how many times did the page ask" is
+ *     what this round asserts.
+ *  2. Produce the one failure the stub server cannot: a rejected fetch. The
+ *     plan entry "net" is served from here and never reaches the server.
+ *  3. Collect frames of the boot elements. init() has finished, or nearly, by
+ *     the time a probe's first line runs, so the mid-boot states have to be
+ *     recorded as they happen rather than sampled afterwards. Frames are
+ *     de-duplicated by value, so the body being parsed does not bury them.
+ *
+ * Seeding localStorage is job four, and optional: most cases arrive logged in
+ * through `hash: "#rp_session=…"`, which init() itself consumes. The seed is
+ * for the one shape that hash cannot make — a session already in storage WITH
+ * an #oidc_error fragment, since consumeAuthFragment reads one or the other.
+ * Either way the page's own load path is what reads the session (r_7b2f33ca);
+ * nothing here assigns to a page variable.
+ *
+ * Config arrives as `window.__RP_BOOT_CFG__`. Nothing is interpolated.
+ */
+export const BOOT_PREAMBLE = `
+(() => {
+  const CFG = window.__RP_BOOT_CFG__ || {};
+  const rec = { meCalls: 0, skillCalls: 0, frames: [] };
+  window.__RP_BOOT = rec;
+
+  if (CFG.token) localStorage.setItem("rp_session", CFG.token);
+
+  const real = window.fetch.bind(window);
+  window.fetch = (input, init) => {
+    const u = String(typeof input === "string" ? input : (input && input.url) || "");
+    const path = u.split("?")[0];
+    if (path.indexOf("/api/auth/me") >= 0) {
+      const plan = CFG.mePlan || [];
+      const step = plan.length ? plan[Math.min(rec.meCalls, plan.length - 1)] : null;
+      rec.meCalls++;
+      if (step === "net") return Promise.reject(new TypeError("Failed to fetch"));
+    } else if (path.indexOf("/api/usage/skill") >= 0) {
+      rec.skillCalls++;
+    }
+    return real(input, init);
+  };
+
+  const read = () => {
+    const txt = (id) => { const el = document.getElementById(id); return el ? el.textContent : null; };
+    const g = document.getElementById("auth-gate");
+    return {
+      status: txt("boot-status"),
+      fail: txt("boot-fail"),
+      gateOpen: g ? g.classList.contains("open") : null,
+    };
+  };
+  const push = () => {
+    const f = read();
+    const last = rec.frames[rec.frames.length - 1];
+    if (!last || last.status !== f.status || last.fail !== f.fail || last.gateOpen !== f.gateOpen) {
+      rec.frames.push(f);
+    }
+  };
+  new MutationObserver(push).observe(document, { subtree: true, childList: true, characterData: true });
+  document.addEventListener("DOMContentLoaded", push);
+})();
+`;
+
+/**
+ * Reads boot back once it has settled, then optionally does ONE follow-up and
+ * reads again. The follow-ups are a closed table keyed by `CFG.after`, so a
+ * case names a literal and an unknown one is refused rather than silently
+ * doing nothing (r_a5edc6ee).
+ *
+ * "Settled" is init() having REACHED one of its two endings — the gate up, or
+ * a view made active — with the notice cleared. Not a sleep, and not "the
+ * notice was seen": whether the notice appeared is one of the things being
+ * judged (a boot with no token must never write it), so it is reported as
+ * `sawNotice` and asserted per case rather than waited on.
+ */
+export const BOOT_PROBE = `
+(async () => {
+  const CFG = window.__RP_PROBE_CFG__ || {};
+  const REC = window.__RP_BOOT;
+  const NOTICE = "正在连接服务,重试中…";
+  const out = {};
+  const until = async (pred, ms) => {
+    const t0 = Date.now();
+    for (;;) {
+      try { if (pred()) return true; } catch (e) {}
+      if (Date.now() - t0 > ms) return false;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  };
+  const txt = (id) => { const el = document.getElementById(id); return el ? el.textContent : null; };
+  const snap = () => ({
+    bootStatus: txt("boot-status"),
+    bootFail: txt("boot-fail"),
+    authResult: txt("auth-result"),
+    gateOpen: document.getElementById("auth-gate").classList.contains("open"),
+    tokenKept: !!localStorage.getItem("rp_session"),
+    meCalls: REC.meCalls,
+    skillCalls: REC.skillCalls,
+    rpView: localStorage.getItem("rp_view"),
+    activeView: (() => {
+      const el = document.querySelector(".view.active");
+      return el ? el.id : null;
+    })(),
+    usageTitle: (() => {
+      const el = document.querySelector("#usage h3");
+      return el ? el.textContent : null;
+    })(),
+    navUsers: document.getElementById("nav-users").style.display,
+  });
+
+  out.rejections = [];
+  window.addEventListener("unhandledrejection", (e) => {
+    out.rejections.push(String((e && e.reason && e.reason.message) || (e && e.reason) || e));
+  });
+
+  try {
+    out.settled = await until(
+      () =>
+        txt("boot-status") === "" &&
+        (document.getElementById("auth-gate").classList.contains("open") ||
+          !!document.querySelector(".view.active")),
+      20000,
+    );
+    out.sawNotice = REC.frames.some((f) => f.status === NOTICE);
+    // The notice was never shown WITH the gate up: not opening the gate while
+    // retries are in flight is the judgement, and a frame is the only place it
+    // can be seen, since by the end the gate may legitimately be open.
+    out.noticeWithGate = REC.frames.some((f) => f.status === NOTICE && f.gateOpen === true);
+    out.frames = REC.frames;
+    out.boot = snap();
+  } catch (e) { out.boot = { error: String((e && e.message) || e) }; }
+
+  const ACTIONS = {
+    none: async () => null,
+    // Navigate to an admin-only view. With no identity, showView must return
+    // before any renderX, so #usage stays untouched and nothing is requested.
+    hashUsage: async () => {
+      location.hash = "#usage";
+      await new Promise((r) => setTimeout(r, 500));
+      return snap();
+    },
+    // Log out through the real control, then navigate. The gate is up and the
+    // view that was active must stay as it was.
+    logoutThenHash: async () => {
+      const before = snap();
+      document.getElementById("logout").click();
+      location.hash = "#usage";
+      await new Promise((r) => setTimeout(r, 500));
+      const after = snap();
+      return { before, after };
+    },
+  };
+  try {
+    const key = CFG.after || "none";
+    if (!Object.prototype.hasOwnProperty.call(ACTIONS, key)) throw new Error("unknown after: " + key);
+    out.after = await ACTIONS[key]();
+  } catch (e) { out.after = { error: String((e && e.message) || e) }; }
+
+  const pre = document.createElement("pre");
+  pre.id = "rp-probe";
+  pre.textContent = encodeURIComponent(JSON.stringify(out));
+  document.body.appendChild(pre);
+  document.title = "PROBE_DONE";
+})();
+`;
