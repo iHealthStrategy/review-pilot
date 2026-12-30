@@ -1,3 +1,4 @@
+import { redactErrorText } from "../review/git-safety.js";
 import { deliverFeishu, type FeishuSender } from "./feishu.js";
 import type { ScanResult, ScheduledScanService } from "./scan-service.js";
 import type { ScheduleConfig, ScheduleStore } from "./schedule.js";
@@ -104,7 +105,12 @@ export class Scheduler {
       this.log(`schedule ${config.id} (${config.repoFullName}) ${summary}`);
       return result;
     } catch (err) {
-      const msg = (err as Error).message;
+      // lastResult is persisted and put on screen, and — unlike job.error and
+      // branches[].error — the web side renders it without a second redaction
+      // pass, so this is the only chance to wash it. The log line below reads
+      // the same constant on purpose: a second read of the raw message would be
+      // two values for one judgement.
+      const msg = redactErrorText((err as Error).message);
       await this.deps.store.update(config.id, { running: false, lastResult: `error: ${msg}` });
       this.log(`schedule ${config.id} failed: ${msg}`);
       return null;
