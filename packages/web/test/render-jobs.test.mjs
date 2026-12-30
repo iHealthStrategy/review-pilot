@@ -31,6 +31,7 @@ import {
   LONG_ERROR,
   MULTILINE_ERROR,
   NOW,
+  REDACT_SHAPES,
   SPLIT_CRED_LOGS,
 } from "./jobs-fixture.mjs";
 
@@ -836,6 +837,114 @@ test("redactCreds uses the same regex literal as the server's git-safety.ts", as
     credLiteral(redactCreds.toString(), "web redactCreds"),
     credLiteral(text.slice(i), "server redactCreds"),
     "the two copies have drifted apart",
+  );
+});
+
+// ---------------------------------------------------------------------------
+// The coverage surface of that one pattern — bl_3f50dd6e-6d0.
+//
+// Three things hold for EVERY test below, stated once here rather than ten
+// times over:
+//
+//  1. They are green on the UNCHANGED code. They lock in what the single
+//     `//user@` pattern does and does not reach today; none of them is a pass
+//     mark, and none of them is evidence that this round changed anything
+//     (r_4f282970). The round's evidence is the mutation run in its report:
+//     every test here was reddened by one single-edit widening or narrowing
+//     of the regex, and each one went red on its own.
+//  2. None of them says whether a shape ever reaches a screen. The jobs list
+//     column and the 4xx wording keep the FIRST LINE only (`redactJobError`);
+//     the task-detail status line, the log pane and the scan modal render the
+//     whole text. "Not redacted" and "shown to a user" are different
+//     questions and only the first is asked here.
+//  3. Closing a gap — or narrowing the mis-fire — means editing the regex
+//     literal, which is byte-identical to the server's `git-safety.ts` copy
+//     and may not be changed from the front end alone (s_abfd696d). That is
+//     why these are locked in rather than fixed.
+//
+// The inputs live in jobs-fixture.mjs (`REDACT_SHAPES`).
+// ---------------------------------------------------------------------------
+
+test("known limitation: a bare ghp_ token with no //…@ around it is NOT redacted", () => {
+  // The residue of this shape is also pinned one level up, on the 4xx wording
+  // path, by "httpErrorMessage: which credential shapes 5xx and 4xx actually
+  // stop" (its corpus carries a bare rpat_ token). That one asks what survives
+  // httpErrorMessage; this one asks what the pass itself does. Neither
+  // replaces the other — do not delete one for the other's sake.
+  const s = REDACT_SHAPES.bareGhp;
+  assert.equal(redactCreds(s), s, "documented gap, see redactCreds's NOT-covered list");
+});
+
+test("known limitation: a bare rsk_ skill token is NOT redacted either", () => {
+  const s = REDACT_SHAPES.bareRsk;
+  assert.equal(redactCreds(s), s, "documented gap, see redactCreds's NOT-covered list");
+});
+
+test("known limitation: a bare JWT — three dot-separated segments — is NOT redacted", () => {
+  // The sample deliberately does not carry the word "Bearer": that keeps this
+  // test and the Authorization-header one below separately mutatable.
+  const s = REDACT_SHAPES.bareJwt;
+  assert.equal(redactCreds(s), s, "documented gap, see redactCreds's NOT-covered list");
+});
+
+test("known limitation: a token in a URL PATH segment is NOT redacted", () => {
+  // A path segment carries no `@`, so the pattern has nothing to anchor on.
+  const s = REDACT_SHAPES.pathToken;
+  assert.equal(redactCreds(s), s, "documented gap, see redactCreds's NOT-covered list");
+});
+
+test("known limitation: a token in a query string is NOT redacted", () => {
+  // Also pinned one level up by the httpErrorMessage shapes test; see the
+  // first test in this block for why both are kept.
+  const s = REDACT_SHAPES.queryToken;
+  assert.equal(redactCreds(s), s, "documented gap, see redactCreds's NOT-covered list");
+});
+
+test("known limitation: an echoed Authorization: Bearer header is NOT redacted", () => {
+  const s = REDACT_SHAPES.bearerHeader;
+  assert.equal(redactCreds(s), s, "documented gap, see redactCreds's NOT-covered list");
+});
+
+test("known limitation: a wholly percent-encoded URL is NOT redacted", () => {
+  // `//` and `@` are both encoded away (`%2F%2F`, `%40`), so no match is left
+  // to make. Contrast with the escaped-user-part test below, which IS covered:
+  // the two halves of "percent-encoding" answer differently, which is why this
+  // round reports them as two rows and not one.
+  const s = REDACT_SHAPES.encodedUrl;
+  assert.equal(redactCreds(s), s, "documented gap, see redactCreds's NOT-covered list");
+});
+
+test("a token or a JWT in the user position IS redacted — the prefix is irrelevant", () => {
+  // The counterpart to the gaps above: what the pattern keys on is `//…@`, not
+  // what the secret looks like. Locked in so a later round cannot justify
+  // widening the word list with "these were not covered either" — they are.
+  assert.equal(
+    redactCreds(REDACT_SHAPES.ghpInUrl),
+    "clone https://***@github.com/o/r.git failed",
+  );
+  assert.equal(
+    redactCreds(REDACT_SHAPES.jwtInUrl),
+    "https://***@git.example.com/r",
+  );
+});
+
+test("percent-escapes INSIDE the user part do not stop the redaction", () => {
+  // `%` is not excluded by `[^/@\s]`, so an escaped `@` in the password still
+  // matches. This is the half of "percent-encoding" that IS covered.
+  assert.equal(redactCreds(REDACT_SHAPES.encodedUser), "https://***@host/r.git");
+});
+
+test("known mis-fire: a bare address after // IS rewritten, credential or not", () => {
+  // Current behaviour, locked in, NOT endorsed: the pattern cannot tell a
+  // credential from an address, so a harmless profile URL comes back masked
+  // and whoever is reading the error is told a secret was there when none was.
+  // Not fixed this round — narrowing the literal is the same cross-package
+  // change as widening it; the backlog entry pairs the two. The plain-email
+  // case (no `//` in front) is untouched and stays pinned by "redactCreds does
+  // not hit plain emails or scoped package paths".
+  assert.equal(
+    redactCreds(REDACT_SHAPES.emailAfterSlashes),
+    "see https://***@example.com/profile",
   );
 });
 

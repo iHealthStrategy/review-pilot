@@ -35,9 +35,12 @@ function escHtml(s) {
  * redacting it, and both run `git clone` — a clone failure echoes the remote
  * URL, token and all, straight into stderr.
  *
- * This covers THREE places, and only three: the jobs list column
- * (`jobsTableHtml` via `redactJobError`), the task-detail panel (`jobErrorHtml`,
- * `jobLogsHtml`) and the scheduled-scan result modal (`scanBranchErrorHtml`).
+ * This covers THREE renderers of job/scan data, and only three: the jobs list
+ * column (`jobsTableHtml` via `redactJobError`), the task-detail panel
+ * (`jobErrorHtml`, `jobLogsHtml`) and the scheduled-scan result modal
+ * (`scanBranchErrorHtml`). The same pass is reached a second way, by the 4xx
+ * branches of `jobsErrorText`, `scheduleOpText` and `httpErrorMessage`, which
+ * call `redactJobError` on the server's own wording.
  *
  * It does NOT cover the 16 places in build.mjs that put an exception's own
  * message on screen (6 `alert(e.message)`, 7 `out.textContent = "✗ " +
@@ -46,7 +49,7 @@ function escHtml(s) {
  * shape of three of them). That text is built by `api()`, not by this
  * function, and is handled on its own channel by `httpErrorMessage`: 5xx
  * never interpolates the server's detail at all, 4xx goes through
- * `redactJobError` — so on the 5xx path the three gaps listed below are moot,
+ * `redactJobError` — so on the 5xx path the gaps listed below are moot,
  * and on the 4xx path they are not.
  *
  * The regex and the replacement string are byte-identical to the server's
@@ -64,7 +67,17 @@ function escHtml(s) {
  * of this round's scope:
  *   - `Authorization: Bearer <token>` echoed into an error message;
  *   - `?token=` / `?access_token=` query parameters;
- *   - bare token prefixes (`ghp_…`, `rsk_…`) with no `user:…@` URL around them;
+ *   - bare token prefixes (`ghp_…`, `rsk_…`, `rpat_…`) with no `user:…@` URL
+ *     around them — the pattern keys on the URL shape, never on the token;
+ *   - a JWT (three dot-separated segments) sitting in free text: same reason,
+ *     and the dot is not special to this pattern;
+ *   - a token in a URL PATH segment (`…/repos/<token>/status`): the match
+ *     needs an `@`, and a path segment has none;
+ *   - a URL that is itself percent-encoded
+ *     (`https%3A%2F%2Fuser%3A<token>%40host`): neither `//` nor `@` survives
+ *     the encoding. The opposite case IS covered — percent-escapes inside the
+ *     user part (`https://user:p%40ss@host`) still match, because `%` is not
+ *     excluded by the character class;
  *   - a credential split across two lines within ONE string: the character
  *     class `[^/@\s]` excludes `\s`, so the match stops at the newline — a
  *     credential whose `user:pass` and `@host` straddle a line break is never
@@ -73,6 +86,14 @@ function escHtml(s) {
  *     array line by line, so each line is matched on its own and a credential
  *     spanning two array elements is invisible to the regex by construction.
  *     Both are locked in by known-limitation tests.
+ *
+ * A MIS-FIRE in the other direction, same cause: anything shaped `//<text>@`
+ * is rewritten whether or not it is a credential, so a bare address in a URL
+ * (`https://ops@example.com/profile`) comes back masked and the reader is told
+ * a secret was there when none was. A plain email with no `//` in front is
+ * untouched. Narrowing the pattern is the same cross-package change as
+ * widening it, so this is locked in by a test rather than fixed; the backlog
+ * entry that widens the word list carries this corpus with it.
  */
 function redactCreds(s) {
   return String(s == null ? "" : s).replace(/\/\/[^/@\s]+@/g, "//***@");

@@ -81,3 +81,32 @@ export const MULTILINE_ERROR =
  * fixed — see `redactCreds`'s "NOT covered" list.
  */
 export const SPLIT_CRED_LOGS = ["cloning https://u:", "ghp_SPLIT@host/repo.git failed"];
+
+/**
+ * The redaction coverage corpus — one string per shape in the round's
+ * "covered / not covered" table (bl_3f50dd6e-6d0). Inputs only: what
+ * `redactCreds` currently does to each one is asserted in render-jobs.test.mjs,
+ * next to the note saying whether that is a gap, a mis-fire, or the intended
+ * behaviour.
+ *
+ * Kept here rather than inline in the tests so the NEXT round — the one that
+ * widens the word list, and which must weigh mis-fires at the same time — has
+ * one enumerable list to run both ways.
+ */
+export const REDACT_SHAPES = Object.freeze({
+  // Untouched today: there is no `//<something>@` anywhere in the string.
+  bareGhp: "fatal: authentication failed for ghp_AbC123xyz",
+  bareRsk: "skill token rsk_live_9f8e7d6c rejected",
+  // No "Bearer" in this one on purpose — see the test that uses it.
+  bareJwt: "jwt eyJhbGciOi.eyJzdWIiOjF9.SflKxwRJSM rejected",
+  pathToken: "GET /api/v1/repos/ghp_AbC123/status 403",
+  queryToken: "GET /api/jobs?token=ghp_AbC123&x=1 401",
+  bearerHeader: "Authorization: Bearer ghp_AbC123xyz",
+  encodedUrl: "redirect=https%3A%2F%2Fuser%3Aghp_AbC%40host%2Fr",
+  // Redacted today: there IS a `//<something>@` to match, whatever it holds.
+  ghpInUrl: "clone https://ghp_AbC123@github.com/o/r.git failed",
+  jwtInUrl: "https://eyJhbGciOi.eyJzdWIiOjF9.SflKx@git.example.com/r",
+  encodedUser: "https://user:p%40ss@host/r.git",
+  // Redacted today although nothing in it is a credential.
+  emailAfterSlashes: "see https://ops@example.com/profile",
+});
