@@ -221,3 +221,52 @@ export function subOnce(src, needle, replacement) {
   if (n !== 1) throw new Error("变异锚点必须恰好出现 1 次,实际 " + n + " 次:" + needle);
   return src.replace(needle, replacement);
 }
+
+/**
+ * 把整行注释滤掉,其余逐字不动。口径同 build.test.mjs 的 sliceArrow:行 trim 之
+ * 后以 // 开头的整行丢弃,行内尾注释一概不动(那种要真解析词法,本仓至今不需
+ * 要)。
+ *
+ * 为什么源码计数断言都要先过它(r_9d038a56):期望值只该反映代码里的真实定义点
+ * 和读者数。有人把一处守卫注释掉而不删,计数照旧成立,断言就从「守卫有几处」退
+ * 化成「这串字出现过几次」。
+ *
+ * 删掉整行后上下两行仍由 join("\n") 隔开,不会拼出新的匹配。
+ */
+export const stripLineComments = (src) =>
+  src
+    .split("\n")
+    .filter((l) => !l.trim().startsWith("//"))
+    .join("\n");
+
+/**
+ * 从 build.mjs 源码文本里量出读路径 401 守卫的实际形状,与 guardShape 对账。
+ *
+ * guardShape 读手写的登记表,这里读源码文本 —— 对账的两边数据来源互相独立,同
+ * 住一个文件不改变这一点,别把这个函数读成登记表的一部分(r_a145da0e)。
+ *
+ * 三个写路径守卫先减掉:它们在 renderSchedules 的行内写按钮里,按 ACTION 分类
+ * 而不按数据源分类,不属于任何 kind。
+ *
+ * 入参要先过 stripLineComments。不在函数内部替调用方滤,是为了让变异对照能用
+ * 「滤 / 不滤」同一份计算跑两次,证明滤这一步真的在起作用。
+ */
+export function measuredGuardShape(src) {
+  const compared = 'e.message === "unauthorized"';
+  const bare = 'if (e && e.message === "unauthorized") return;';
+  const clearing = 'if (e && e.message === "unauthorized") { el.innerHTML = ""; return; }';
+  const scanClearing =
+    'if (e && e.message === "unauthorized") { body.innerHTML = ""; title.textContent = "扫描结果"; return; }';
+  const n = (hay, needle) => hay.split(needle).length - 1;
+  const write = writePathSlice(src);
+  return {
+    readTotal: n(src, compared) - n(write, compared),
+    readBare: n(src, bare) - n(write, bare),
+    clearing: n(src, clearing),
+    scanClearing: n(src, scanClearing),
+    // 减法只在写路径里一个 clearing 形态都没有时成立。两个 0 是前提本身,由调用
+    // 方断言;混进 writePath 的 clearing 守卫会悄悄改掉上面的算术。
+    writeClearing: n(write, clearing),
+    writeScanClearing: n(write, scanClearing),
+  };
+}

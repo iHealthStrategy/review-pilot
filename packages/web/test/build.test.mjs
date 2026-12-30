@@ -16,12 +16,13 @@ import {
   barCallKinds,
   diffSets,
   guardShape,
+  measuredGuardShape,
   registryKinds,
+  stripLineComments,
   subOnce,
   textCallArgs,
   textCallKinds,
   viaErrorTextKinds,
-  writePathSlice,
 } from "./error-bar-registry.mjs";
 
 const run = promisify(execFile);
@@ -1201,59 +1202,91 @@ test("the 401 literal api() throws and its readers compare stays byte-identical"
 // subtracted out first; they are classified by ACTION, not by data source, and
 // belong to no kind.
 //
-// The four literals are re-declared here rather than shared with the test
-// above, deliberately: that test's text is pinned and exporting from it would
+// The four needles now live in measuredGuardShape, shared with the negative
+// controls below. They are NOT shared with the pinned absolute-count test
+// further up this file: that test's text is fixed and reaching into it would
 // be a change to it.
 // ---------------------------------------------------------------------------
 
+// measuredGuardShape hands back six numbers: the four read-path ones that the
+// registry has an opinion about, plus the two write-path clearing counts that
+// only exist to pin the subtraction's premise. This takes the four.
+const readShape = (m) => ({
+  readTotal: m.readTotal,
+  readBare: m.readBare,
+  clearing: m.clearing,
+  scanClearing: m.scanClearing,
+});
+
 test("the read-path 401 guards line up with the registry, shape by shape", async () => {
-  const src = await readBuild();
-  const compared = 'e.message === "unauthorized"';
-  const bare = 'if (e && e.message === "unauthorized") return;';
-  const clearing = 'if (e && e.message === "unauthorized") { el.innerHTML = ""; return; }';
-  const scanClearing =
-    'if (e && e.message === "unauthorized") { body.innerHTML = ""; title.textContent = "扫描结果"; return; }';
-  const n = (hay, needle) => hay.split(needle).length - 1;
-  const write = writePathSlice(src);
+  // 计数前先滤掉整行注释(r_9d038a56):注释掉而没删的守卫不该算进来。这一步在
+  // 今天的源码上不改变任何数字,它的判别力由下面第一条阴性对照给出。
+  const m = measuredGuardShape(stripLineComments(await readBuild()));
   // The subtraction is only sound while the write path holds none of the two
   // clearing shapes. Pin that, or a clearing guard appearing among the write
-  // buttons would quietly corrupt the read-path arithmetic.
-  assert.equal(n(write, clearing), 0, "no clearing guard on the write path");
-  assert.equal(n(write, scanClearing), 0, "no scan-detail clearing guard on the write path");
+  // buttons would quietly corrupt the read-path arithmetic. Two separate
+  // assertions, not folded into the deepEqual below: the premise failing and
+  // the shape failing are different news (r_5032e706).
+  assert.equal(m.writeClearing, 0, "no clearing guard on the write path");
+  assert.equal(m.writeScanClearing, 0, "no scan-detail clearing guard on the write path");
   assert.deepEqual(
-    {
-      readTotal: n(src, compared) - n(write, compared),
-      readBare: n(src, bare) - n(write, bare),
-      clearing: n(src, clearing),
-      scanClearing: n(src, scanClearing),
-    },
+    readShape(m),
     guardShape(ERROR_BAR_KINDS),
     "one read-path guard per registered kind, in the shape the registry records",
   );
 });
 
 test("negative control: mislabelling a guard shape in the registry turns the above red", async () => {
-  const src = await readBuild();
-  const compared = 'e.message === "unauthorized"';
-  const bare = 'if (e && e.message === "unauthorized") return;';
-  const clearing = 'if (e && e.message === "unauthorized") { el.innerHTML = ""; return; }';
-  const scanClearing =
-    'if (e && e.message === "unauthorized") { body.innerHTML = ""; title.textContent = "扫描结果"; return; }';
-  const n = (hay, needle) => hay.split(needle).length - 1;
-  const write = writePathSlice(src);
-  const measured = {
-    readTotal: n(src, compared) - n(write, compared),
-    readBare: n(src, bare) - n(write, bare),
-    clearing: n(src, clearing),
-    scanClearing: n(src, scanClearing),
-  };
+  const measured = readShape(measuredGuardShape(stripLineComments(await readBuild())));
   // Call job-detail's clearing guard a bare one: the totals still add up, but
-  // the shapes no longer do, which is the thing worth catching.
+  // the shapes no longer do, which is the thing worth catching. This flips the
+  // REGISTRY side only — the source side is flipped by the test after next.
   const mislabelled = ERROR_BAR_KINDS.map((r) =>
     r.kind === "job-detail" ? { ...r, authGuard: "bare" } : r,
   );
   assert.equal(measured.readTotal, guardShape(mislabelled).readTotal, "the total is unmoved");
   assert.notDeepEqual(measured, guardShape(mislabelled), "the shape breakdown is not");
+});
+
+// Filtering whole-line comments out before counting is a no-op on today's
+// build.mjs: not one of its 600-odd comment lines carries a guard needle. A
+// no-op proves nothing (r_91be44ee), so the discriminating power is made here
+// instead — insert a commented-out guard into the source string and the
+// stripped count must not move while the unstripped one must. Without this
+// test the strip would be unfalsifiable.
+//
+// The comment has to go on the READ path. Inserted inside renderSchedules'
+// write-path slice it is subtracted back out again and the mutation degrades
+// into a no-op.
+test("negative control: a commented-out 401 guard is not counted — and would be without the strip", async () => {
+  const src = await readBuild();
+  const bare = 'if (e && e.message === "unauthorized") return;';
+  const anchor = "async function loadJobs(";
+  const bad = subOnce(src, anchor, "  // " + bare + "\n  " + anchor);
+  assert.deepEqual(
+    measuredGuardShape(stripLineComments(bad)),
+    measuredGuardShape(stripLineComments(src)),
+    "the strip keeps a commented-out guard out of the count",
+  );
+  assert.notDeepEqual(
+    readShape(measuredGuardShape(bad)),
+    guardShape(ERROR_BAR_KINDS),
+    "without the strip the same comment would move the count — this is why the strip is there",
+  );
+});
+
+// The control above this one flips the registry, so it only shows guardShape
+// has teeth. This flips the other side: downgrade showJob's one clearing guard
+// to a bare one in the SOURCE — precisely the regression r_d1439c3a is there to
+// stop — and leave the registry alone. The total still adds up; the shape
+// does not. Mirror image of the registry-side control.
+test("negative control: downgrading showJob's clearing guard to a bare one turns the shape check red", async () => {
+  const clearing = 'if (e && e.message === "unauthorized") { el.innerHTML = ""; return; }';
+  const bare = 'if (e && e.message === "unauthorized") return;';
+  const bad = measuredGuardShape(stripLineComments(subOnce(await readBuild(), clearing, bare)));
+  const want = guardShape(ERROR_BAR_KINDS);
+  assert.equal(bad.readTotal, want.readTotal, "the total is unmoved");
+  assert.notDeepEqual(readShape(bad), want, "the shape breakdown is not");
 });
 
 test("api() routes every non-ok response through httpErrorMessage, raw text to console only", async () => {
