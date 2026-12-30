@@ -744,7 +744,10 @@ test("every error-bar call site passes a literal kind", async () => {
   // section is meant to be visible here. Reading down build.mjs: showJobsError,
   // showJob's catch (#detail, the open task's own panel — it sits between the
   // two because the jobs list and the task detail are both inside view-tasks
-  // and the detail is rendered right after the list), renderTokens, then
+  // and the detail is rendered right after the list), showScanDetail's catch
+  // (#scan-modal-body, one scheduled scan's own result — it comes third
+  // because showScanDetail is defined with the #schedules rendering code,
+  // which is above renderTokens), renderTokens, then
   // #rulesets' four (projectRulesSection builds the
   // project-rules bar; mineSection, pubSection and allSection each build their
   // own, all three defined just above the innerHTML write, and renderRulesets
@@ -764,6 +767,7 @@ test("every error-bar call site passes a literal kind", async () => {
     [
       '"jobs"',
       '"job-detail"',
+      '"scan-detail"',
       '"tokens"',
       '"project-rules"',
       '"rulesets-mine"',
@@ -929,6 +933,47 @@ test("#detail's bar is built once, and its wording goes in as text", async () =>
   assert.doesNotMatch(body, /load\("\/api\/jobs\//, "showJob must not go back through load()");
 });
 
+test("#scan-modal-body's wording goes in as text, and it is not built once", async () => {
+  // showScanDetail's catch, source-level. The runtime judgements are s1 / s8 /
+  // s9 in test/dom-scan-detail.test.mjs, with M1 / M2 / M3a / M5 as controls.
+  const src = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
+  const i = src.indexOf("async function showScanDetail(");
+  assert.ok(i >= 0, "showScanDetail still exists");
+  const end = src.indexOf('document.getElementById("schedule-form")', i);
+  assert.ok(end > i, "the end anchor must be found — a miss silently slices to EOF");
+  const body = src.slice(i, end);
+
+  // (1) The wording is textContent, never innerHTML. As it stands today
+  // scanDetailErrorText's 4xx branches carry no server bytes at all, so
+  // switching this one write to innerHTML would change nothing a test could
+  // SEE — which is exactly why it is pinned here as well as judged at
+  // runtime: the delegation to jobsErrorText is one edit away (that edit is
+  // control M3a), and this line is what keeps that edit harmless.
+  assert.match(
+    body,
+    /getElementById\("scan-detail-error-text"\)\.textContent = scanDetailErrorText\(e\)/,
+  );
+  assert.doesNotMatch(body, /scan-detail-error-text"\)\.innerHTML/);
+  // (2) NO build-once guard, unlike showJob's bar. showJob needs one because
+  // it sits on refresh()'s tick; showScanDetail is driven by one click and
+  // refresh() never calls it, so rebuilding takes no focus from anybody —
+  // and the handler must be rewritten so 重试 follows the reader to scan B.
+  assert.doesNotMatch(body, /if \(!document\.getElementById\("scan-detail-error"\)\)/);
+  assert.ok(
+    body.indexOf('getElementById("scan-detail-error-retry").onclick') >
+      body.indexOf('jobsErrorBarHtml("scan-detail")'),
+    "the handler is written after the bar exists",
+  );
+  // (3) And the scan detail path no longer swallows its error into a
+  // fallback: load() is what made a failure indistinguishable from a scan
+  // that has never run.
+  assert.doesNotMatch(
+    body,
+    /load\("\/api\/schedules\//,
+    "showScanDetail must not go back through load()",
+  );
+});
+
 test("the 401 literal api() throws and its readers compare stays byte-identical", async () => {
   // The halves are coupled by a bare string; a typo on either side turns
   // "the login gate is already up" into "render an HTTP banner over it".
@@ -936,21 +981,34 @@ test("the 401 literal api() throws and its readers compare stays byte-identical"
   const thrown = 'throw new Error("unauthorized")';
   const compared = 'e.message === "unauthorized"';
   assert.equal(src.split(thrown).length - 1, 1, `exactly one ${thrown}`);
-  // Sixteen readers, in TWO classes with DIFFERENT reasons. They share this
+  // Seventeen readers, in TWO classes with DIFFERENT reasons. They share this
   // one literal and this one count; they do not share an argument, and the
   // next person to touch a guard has to read their own class's half.
   //
-  // --- READ PATH, thirteen (renderX / loadX) ---
-  // loadJobs, showJob, renderTokens, renderUsers, loadSchedules, FOUR inside
-  // renderRulesets — one per endpoint it reads (/api/project-rules and the
-  // three /api/rulesets scopes) — and FOUR inside renderUsage, one per
-  // endpoint it reads (/api/usage and the three /api/usage/skill* loads). All
-  // thirteen return before painting a bar, for the same reason — the login
-  // overlay is already covering the view, so an HTTP banner under it would
-  // only be misleading, and its retry button could earn nothing but another
-  // 401. In renderRulesets and renderUsage the return also stops the requests
-  // that come AFTER the one that 401'd: more empty states under a login gate
-  // would be more lies.
+  // --- READ PATH, fourteen (renderX / loadX / showX) ---
+  // loadJobs, showJob, showScanDetail, renderTokens, renderUsers,
+  // loadSchedules, FOUR inside renderRulesets — one per endpoint it reads
+  // (/api/project-rules and the three /api/rulesets scopes) — and FOUR inside
+  // renderUsage, one per endpoint it reads (/api/usage and the three
+  // /api/usage/skill* loads). All fourteen return before painting a bar, for
+  // the same reason — the login overlay is already covering the view, so an
+  // HTTP banner under it would only be misleading, and its retry button could
+  // earn nothing but another 401. In renderRulesets and renderUsage the return
+  // also stops the requests that come AFTER the one that 401'd: more empty
+  // states under a login gate would be more lies.
+  //
+  // TWO of the fourteen also CLEAR on the way out, and showScanDetail (the
+  // newer one) has a reason the other thirteen do not share. #detail and
+  // #scan-modal-body both hold one specific thing's findings and logs, so
+  // leaving the previous session's on screen is what both guards prevent.
+  // But #scan-modal-body has a state #detail does not: closeModal only takes
+  // the `open` class off the overlay, it leaves the contents alone. So a scan
+  // the reader opened, read and CLOSED is still in the DOM, with its name
+  // still on #scan-modal-title, when the next click 401s. A bare `return;`
+  // here would write nothing at all and carry that across the session
+  // boundary. The two clear DIFFERENT things and therefore have different
+  // literals — showJob empties `el`, showScanDetail empties `body` AND resets
+  // the title — and each is counted on its own below.
   //
   // --- WRITE PATH, three (#schedules' inline [data-run] / [data-toggle] /
   // [data-del] buttons) --- Added later, and NOT for the reason above. Four
@@ -974,19 +1032,21 @@ test("the 401 literal api() throws and its readers compare stays byte-identical"
   //      confirm dialog. The reader's retry path is the button in the table
   //      underneath, which still confirms.
   //
-  // FIFTEEN of them are a bare `return;`. The sixteenth, showJob's, is the
-  // variant `{ el.innerHTML = ""; return; }` — it empties #detail on the way
-  // out, and it is the only one that has to: the others leave a list or a
-  // table from the same session on screen, while #detail holds one specific
-  // task's findings and logs, and the session that was allowed to read them
-  // has just ended. Asserted below so the variant cannot quietly spread to
-  // the other fifteen (where blanking a section under the login gate would be
-  // a regression) or quietly lose its clearing half.
-  assert.equal(src.split(compared).length - 1, 16, `exactly sixteen ${compared}`);
+  // FIFTEEN of them are a bare `return;`. The other two are the clearing
+  // variants described above, one each, and each is pinned separately so
+  // neither can quietly spread to the fifteen (where blanking a section under
+  // the login gate would be a regression) or quietly lose its clearing half.
+  // Adding a reader does NOT automatically move the bare count: a new reader
+  // that has to clear belongs to one of the variants instead, which is what
+  // the scan-detail round did.
+  assert.equal(src.split(compared).length - 1, 17, `exactly seventeen ${compared}`);
   const bare = 'if (e && e.message === "unauthorized") return;';
   const clearing = 'if (e && e.message === "unauthorized") { el.innerHTML = ""; return; }';
+  const scanClearing =
+    'if (e && e.message === "unauthorized") { body.innerHTML = ""; title.textContent = "扫描结果"; return; }';
   assert.equal(src.split(bare).length - 1, 15, `exactly fifteen bare ${bare}`);
   assert.equal(src.split(clearing).length - 1, 1, "exactly one clearing 401 guard");
+  assert.equal(src.split(scanClearing).length - 1, 1, "exactly one scan-detail clearing 401 guard");
   // ...and it is showJob's, not somebody else's. Anchored between showJob and
   // the function that follows it, with the end anchor asserted found so a
   // rename can never silently widen this to the rest of the file.
@@ -998,6 +1058,23 @@ test("the 401 literal api() throws and its readers compare stays byte-identical"
   assert.equal(sjBody.split(clearing).length - 1, 1, "the clearing guard is showJob's");
   assert.ok(
     sjBody.indexOf(clearing) < sjBody.indexOf('jobsErrorBarHtml("job-detail")'),
+    "the 401 guard comes before the bar is built",
+  );
+  // Same for the scan-detail variant, anchored inside showScanDetail with its
+  // end anchor asserted found — a miss would silently slice to EOF and the
+  // "it is showScanDetail's" half would stop meaning anything.
+  const ssd = src.indexOf("async function showScanDetail(");
+  assert.ok(ssd >= 0, "showScanDetail still exists");
+  const ssdEnd = src.indexOf('document.getElementById("schedule-form")', ssd);
+  assert.ok(ssdEnd > ssd, "the end anchor must be found — a miss silently slices to EOF");
+  const ssdBody = src.slice(ssd, ssdEnd);
+  assert.equal(
+    ssdBody.split(scanClearing).length - 1,
+    1,
+    "the scan-detail clearing guard is showScanDetail's",
+  );
+  assert.ok(
+    ssdBody.indexOf(scanClearing) < ssdBody.indexOf('jobsErrorBarHtml("scan-detail")'),
     "the 401 guard comes before the bar is built",
   );
   // And api()'s new message channel must not have swallowed the 401 path: the

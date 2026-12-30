@@ -345,6 +345,13 @@ function errorBarKind(kind) {
     // jobsErrorText below — see jobDetailErrorText for why this one endpoint
     // keeps its 4xx detail off the screen.
     "job-detail": { subject: "任务详情", autoRetry: true },
+    // #scan-modal-body, one scheduled scan's own result. Its wording does NOT
+    // come from jobsErrorText either -- see scanDetailErrorText. autoRetry is
+    // false here and true for job-detail above, and that is not an oversight:
+    // refresh() really does re-run showJob, and it does NOT call
+    // showScanDetail -- the only caller is the 查看 button in the #schedules
+    // table, so "稍后自动重试" would be a promise nothing keeps.
+    "scan-detail": { subject: "扫描结果", autoRetry: false },
     tokens: { subject: "个人访问令牌", autoRetry: false },
     "project-rules": { subject: "项目必选规则", autoRetry: false },
     users: { subject: "用户列表", autoRetry: false },
@@ -357,7 +364,7 @@ function errorBarKind(kind) {
     "rulesets-public": { subject: "社区规则集", autoRetry: false },
     "rulesets-all": { subject: "全部用户规则集", autoRetry: false },
   };
-  // Built fresh on every call, deliberately. Thirteen literal properties are not
+  // Built fresh on every call, deliberately. Fourteen literal properties are not
   // what this function costs, and hoisting it to module scope buys one shared
   // object every caller can rewrite -- the opposite of what a CLOSED table is
   // for. (A hoisted copy would have to be Object.freeze'd to stay closed, and
@@ -533,6 +540,67 @@ function jobDetailErrorText(err) {
     return subject + "加载失败:打不开这条任务,它可能已被删除,或链接里的任务 ID 不对";
   }
   return subject + "加载失败:请求被拒绝(HTTP " + m[1] + ")";
+}
+
+/**
+ * #scan-modal-body's wording — the OTHER section that does not pass a 4xx
+ * detail through to the reader.
+ *
+ * Two functions rather than one shared with `jobDetailErrorText`, because the
+ * two things they say are different: the subject is "扫描结果" rather than
+ * "任务详情", and the 404 sentence names a scheduled scan that is gone, not
+ * a task whose id might have been mistyped into a link. Folding them together
+ * would mean a `kind` parameter choosing between two 404 sentences, which is
+ * the same function twice with a switch in front of it.
+ *
+ * Why this endpoint ALSO keeps the 4xx detail off screen. `GET
+ * /api/schedules/:id` answers a miss with `schedule not found: <id>`
+ * (rest-api.ts), so the detail is an internal `sch_…` id. Two of
+ * `jobDetailErrorText`'s three reasons carry over and one does NOT:
+ *
+ *  - The reader learns nothing from it, MORE so than for #detail: there the
+ *    echoed id is the one in the reader's own address bar, here it is a
+ *    string they have never seen — they clicked a row listed by NAME. An
+ *    unfamiliar internal id on screen is noise.
+ *  - The status code says what the reader can act on, but by itself it does
+ *    not say THIS SCAN IS GONE, and `jobsErrorText`'s 4xx branch would only
+ *    manage "扫描结果加载失败:HTTP 404: schedule not found: sch_x". Hence
+ *    the 404 sentence below, which says it in words.
+ *  - NOT carried over: "an outsider can choose those bytes by handing someone
+ *    a link". That is true of #detail, whose id comes off location.hash; it
+ *    is NOT true here. This id comes from the `data-view-id` the page itself
+ *    rendered into the #schedules table, so there is no outside entry point.
+ *    Written down so nobody later repeats it as an established fact — the
+ *    decision rests on the two reasons above, not on this one.
+ *
+ * So the WHOLE 4xx range answers from fixed local strings and `err.message` is
+ * never interpolated; the only thing lifted out is the three-digit code, from
+ * the regex CAPTURE rather than a slice of the message.
+ *
+ * Everything that is not a 4xx falls through to `jobsErrorText(err,
+ * "scan-detail")` byte for byte: 5xx, a non-JSON 2xx and a network failure are
+ * already fixed strings with no server text in them.
+ *
+ * `new Error("unauthorized")` never gets here: showScanDetail returns on it
+ * before painting a bar, as every section does.
+ */
+function scanDetailErrorText(err) {
+  // Through the closed table, not a literal: deleting the row makes this
+  // throw rather than quietly print "undefined加载失败".
+  const subject = errorBarKind("scan-detail").subject;
+  const msg = err && err.message ? String(err.message) : "";
+  // `code` rather than `m`, and deliberately not shared with
+  // jobDetailErrorText's line above: that exact line is a mutation anchor in
+  // dom-job-detail.test.mjs and has to stay unique in this file. The name is
+  // also the better one here — what it captures IS the status code.
+  const code = /^HTTP (4\d\d)/.exec(msg);
+  if (!code) return jobsErrorText(err, "scan-detail");
+  // No "或链接里的 ID 不对" half, unlike #detail: this id was never in a
+  // link, so that advice would be a sentence the reader cannot act on.
+  if (code[1] === "404") {
+    return subject + "加载失败:这条定时扫描已经不在了,可能已被删除";
+  }
+  return subject + "加载失败:请求被拒绝(HTTP " + code[1] + ")";
 }
 
 /**
@@ -773,6 +841,7 @@ export const INLINE_RENDER_FNS = [
   jobsErrorText,
   scheduleOpText,
   jobDetailErrorText,
+  scanDetailErrorText,
   makeOnceCache,
   elideSecret,
   installBlockHtml,
@@ -798,6 +867,7 @@ export {
   jobsErrorText,
   scheduleOpText,
   jobDetailErrorText,
+  scanDetailErrorText,
   makeOnceCache,
   elideSecret,
   installBlockHtml,

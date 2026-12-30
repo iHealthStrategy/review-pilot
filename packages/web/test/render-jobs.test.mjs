@@ -22,6 +22,7 @@ import {
   redactJobError,
   redactJobLogs,
   scanBranchErrorHtml,
+  scanDetailErrorText,
   skillInstallCmd,
   skillUnavailableHtml,
 } from "../src/render-jobs.mjs";
@@ -564,16 +565,17 @@ test("errorBarKind: anything outside the closed table throws, and emits no HTML"
       assert.doesNotMatch(String(e.message), /<div id=/, `${String(k)} leaked a built bar`);
     }
   }
-  // ...while the thirteen real sections are accepted. (This list used to stop at
+  // ...while the fourteen real sections are accepted. (This list used to stop at
   // two: #schedules had been added to the table without being added here.)
   // Adding a row to errorBarKind's table without adding it here leaves this
   // case green while covering nothing — which is the exact mistake the note
   // above records, so #users was put in the same round the row was, the four
-  // #usage kinds in theirs, and the three #rulesets scopes in theirs, and
-  // job-detail in its own.
+  // #usage kinds in theirs, and the three #rulesets scopes in theirs,
+  // job-detail in its own, and scan-detail in its own.
   for (const k of [
     "jobs",
     "job-detail",
+    "scan-detail",
     "tokens",
     "project-rules",
     "users",
@@ -701,6 +703,111 @@ test("job-detail promises an automatic retry, because refresh() really re-runs s
   assert.doesNotMatch(jobDetailErrorText(new Error("HTTP 403: x for /p")), /重试$/);
 });
 
+// ---------------------------------------------------------------------------
+// scanDetailErrorText — #scan-modal-body's wording. The SECOND section that
+// does not pass a 4xx detail through, and not for all the same reasons as
+// #detail: GET /api/schedules/:id echoes an internal sch_ id the reader has
+// never seen, but — unlike #detail's — that id is not one an outsider can
+// choose, because it comes from the page's own data-view-id rather than from
+// location.hash. The runtime half is test/dom-scan-detail.test.mjs.
+// ---------------------------------------------------------------------------
+
+// What a real server sends: rest-api.ts answers a miss on GET
+// /api/schedules/:id with `schedule not found: ${params.id}`. The message
+// below is what api() builds out of that, via httpErrorMessage.
+const MISS_SCHED = "schedule not found: sch_no_such_1";
+const MISS_SCHED_PATH = "/api/schedules/sch_no_such_1";
+const SUBJ_SCAN = "扫描结果加载失败:";
+const TEXT_SCAN_404 = SUBJ_SCAN + "这条定时扫描已经不在了,可能已被删除";
+
+test("scanDetailErrorText: a 404 says the scan is gone, and does not echo the id", () => {
+  // Built by the real producer; the EXPECTED value is written out by hand,
+  // because computing it with the function under test would be green however
+  // badly that function broke (r_a145da0e).
+  const err = new Error(httpErrorMessage(404, MISS_SCHED, MISS_SCHED_PATH));
+  assert.equal(scanDetailErrorText(err), TEXT_SCAN_404);
+  const out = scanDetailErrorText(err);
+  assert.ok(!out.includes("schedule not found"), out);
+  assert.ok(!out.includes("sch_no_such_1"), out);
+  assert.ok(!out.includes("/api/schedules"), out);
+  // And it does NOT borrow #detail's second half. The id was never in a link
+  // here, so "或链接里的任务 ID 不对" would be advice the reader cannot act
+  // on — a sentence true of one endpoint pasted onto another.
+  assert.ok(!out.includes("链接"), out);
+  assert.notEqual(out, jobDetailErrorText(err), "the two sections say different things");
+});
+
+test("scanDetailErrorText: a 4xx detail of the server's own making stops here", () => {
+  // Not attacker-chosen on this endpoint — see the note above — but still
+  // bytes the responder picked: a proxy, a WAF, a validation message.
+  const nasty = '<img src=x onerror=alert(1)> rpat_SECRETTOKEN123 扫描<b>没了</b>';
+  const err = new Error(httpErrorMessage(400, nasty, MISS_SCHED_PATH));
+  const out = scanDetailErrorText(err);
+  assert.equal(out, SUBJ_SCAN + "请求被拒绝(HTTP 400)");
+  // Spelled out as well as compared: equality alone would still pass if the
+  // sentence were later changed to append the detail.
+  for (const piece of ["<img", "onerror", "SECRETTOKEN123", "<b>", "扫描<"]) {
+    assert.ok(!out.includes(piece), `${piece} reached the bar: ${out}`);
+  }
+});
+
+test("scanDetailErrorText: every other 4xx names only the code, from the capture", () => {
+  for (const code of [400, 401, 403, 409, 418, 429, 499]) {
+    const err = new Error(httpErrorMessage(code, "secret-detail-" + code, MISS_SCHED_PATH));
+    const out = scanDetailErrorText(err);
+    assert.equal(out, SUBJ_SCAN + "请求被拒绝(HTTP " + code + ")");
+    assert.ok(!out.includes("secret-detail"), out);
+  }
+  // The code comes off the regex CAPTURE (4\d\d), not a slice: a server that
+  // writes more digits straight after the code cannot make the bar say them.
+  assert.equal(
+    scanDetailErrorText(new Error("HTTP 403999: x for /p")),
+    SUBJ_SCAN + "请求被拒绝(HTTP 403)",
+  );
+  // And /^…/ is anchored: a 4xx-looking phrase in the MIDDLE of some other
+  // failure's message must not be promoted to a status code.
+  assert.equal(
+    scanDetailErrorText(new Error("Failed to fetch HTTP 404")),
+    jobsErrorText(new Error("Failed to fetch HTTP 404"), "scan-detail"),
+  );
+});
+
+test("scanDetailErrorText: everything that is not a 4xx is jobsErrorText, byte for byte", () => {
+  // Expectations written out by hand as well as compared, so "both sides
+  // broke together" cannot pass this.
+  const cases = [
+    [new Error("HTTP 500: boom for /api/schedules/x"), SUBJ_SCAN + "服务暂时不可用,点「重试」重新加载"],
+    [new Error("HTTP 503: boom for /api/schedules/x"), SUBJ_SCAN + "服务暂时不可用,点「重试」重新加载"],
+    [new Error("响应格式异常:不是 JSON"), SUBJ_SCAN + "服务返回格式异常,点「重试」重新加载"],
+    [new Error("Failed to fetch"), SUBJ_SCAN + "网络连接失败,点「重试」重新加载"],
+    [new Error(""), SUBJ_SCAN + "网络连接失败,点「重试」重新加载"],
+    [undefined, SUBJ_SCAN + "网络连接失败,点「重试」重新加载"],
+    [null, SUBJ_SCAN + "网络连接失败,点「重试」重新加载"],
+  ];
+  for (const [err, want] of cases) {
+    assert.equal(scanDetailErrorText(err), want, String(err && err.message));
+    assert.equal(scanDetailErrorText(err), jobsErrorText(err, "scan-detail"));
+  }
+  // The 5xx detail specifically: rest-api.ts hands an unclassified
+  // exception's own text back, which can carry a password.
+  assert.ok(!scanDetailErrorText(new Error("HTTP 500: pg://u:pw@h/db")).includes("pw@h"));
+});
+
+test("scan-detail promises NO automatic retry, because refresh() never re-runs it", () => {
+  // Not taste, and the one place this differs from job-detail: build.mjs's
+  // refresh() ends on loadSchedules() / loadJobs() / showJob(sub) and never
+  // calls showScanDetail — its only caller is the 查看 button in the
+  // #schedules table. So "稍后自动重试" would be a promise nothing keeps.
+  assert.equal(errorBarKind("scan-detail").autoRetry, false);
+  assert.equal(errorBarKind("scan-detail").subject, "扫描结果");
+  assert.notEqual(errorBarKind("scan-detail").autoRetry, errorBarKind("job-detail").autoRetry);
+  assert.match(scanDetailErrorText(new Error("Failed to fetch")), /,点「重试」重新加载$/);
+  // ...and the 4xx wordings deliberately carry no tail, like every other 4xx
+  // on the page: the button is right beside the words.
+  assert.doesNotMatch(scanDetailErrorText(new Error("HTTP 404: x for /p")), /重试$/);
+  assert.doesNotMatch(scanDetailErrorText(new Error("HTTP 403: x for /p")), /重试$/);
+});
+
 test("adding job-detail changed no other section's wording, all twelve, all four branches", () => {
   // Measured against the previous commit rather than asserted from memory:
   // the same 48 pairs were produced by HEAD's render-jobs.mjs and by this one
@@ -764,6 +871,10 @@ test("adding job-detail changed no other section's wording, all twelve, all four
     ["rulesets-all", "fmt", "全部用户规则集加载失败:服务返回格式异常,点「重试」重新加载"],
     ["rulesets-all", "net", "全部用户规则集加载失败:网络连接失败,点「重试」重新加载"],
   ];
+  // Still twelve and still 48 after scan-detail was added: like job-detail it
+  // answers the whole 4xx range from its own fixed strings (see
+  // scanDetailErrorText), so it is not one of the kinds whose wording this
+  // table describes. Both sentences below stay true as written.
   assert.equal(table.length, 48, "twelve pre-existing kinds times four branches");
   for (const [kind, branch, want] of table) {
     assert.equal(jobsErrorText(ERRS[branch], kind), want, `${kind}/${branch}`);

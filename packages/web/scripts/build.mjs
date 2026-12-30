@@ -1017,12 +1017,67 @@ const html = `<!doctype html>
         });
       }
 
+      // #scan-modal-body, one scheduled scan's own result.
+      //
+      // What this used to do: await load("/api/schedules/" + id, null), and
+      // load() hands its fallback back on ANY failure -- a 401, a 5xx, a body
+      // that is not JSON, the network being down. The guard below it then read
+      // "if (!s || !s.lastScan)" and said "尚无扫描结果（还没成功跑过
+      // 一次）" -- a positive, confident statement, and for a scan that has in
+      // fact been running every day it is a statement that is simply false.
+      // "the load failed" and "this scan really has never run" were one
+      // branch; telling them apart needs the exception object itself.
       async function showScanDetail(id) {
-        const s = await load("/api/schedules/" + id, null);
         const body = document.getElementById("scan-modal-body");
-        document.getElementById("scan-modal-title").textContent =
-          "扫描结果 · " + (s ? s.name : id);
-        if (!s || !s.lastScan) {
+        const title = document.getElementById("scan-modal-title");
+        let s;
+        try {
+          // No encodeURIComponent here, unlike showJob: that id comes off
+          // location.hash, this one comes from the data-view-id the page
+          // itself rendered into the #schedules table. If that source ever
+          // changes, this line has to be thought through again.
+          s = await api("/api/schedules/" + id);
+        } catch (e) {
+          // No bar on a 401: api() has already cleared the token and raised
+          // the login gate, and .auth-gate is z-index 200, inset:0 and opaque
+          // while .modal-overlay is only 100 -- a banner painted under it is
+          // one the reader cannot see, and its 重试 could earn nothing but a
+          // second 401.
+          //
+          // But this branch MUST clear, which a bare "return;" would not do:
+          // closeModal only removes the "open" class, it does not touch what
+          // is inside. So the previous scan's repo, its branches and every
+          // finding are still sitting in #scan-modal-body, with that scan's
+          // name still on the title -- and the session that was allowed to
+          // read them has just ended.
+          if (e && e.message === "unauthorized") { body.innerHTML = ""; title.textContent = "扫描结果"; return; }
+          // The name was not fetched this time, and the id is an internal
+          // string the reader has never seen; the bar below says which
+          // section failed.
+          title.textContent = "扫描结果";
+          body.innerHTML = jobsErrorBarHtml("scan-detail");
+          document.getElementById("scan-detail-error-text").textContent = scanDetailErrorText(e);
+          // Rebound on EVERY failure, because the id is this call's own: open
+          // A, fail, open B, fail -- 重试 has to ask for B, the scan the
+          // reader is looking at.
+          //
+          // No build-once "if (!document.getElementById(...))" guard like
+          // showJob's, and NOT because that guard is harmless here: showJob
+          // needs it because showJob sits on refresh()'s 5s tick, where
+          // rebuilding the bar every beat takes 重试 out from under a finger
+          // and out of a keyboard's reach. showScanDetail is driven by one
+          // click on the 查看 button in #schedules and refresh() never calls
+          // it, so two failures always have a human action between them and
+          // there is no focus to take away. Copying showJob's reasoning over
+          // would be writing down a reason that does not hold here.
+          document.getElementById("scan-detail-error-retry").onclick = () => showScanDetail(id);
+          openModal("scan-modal");
+          return;
+        }
+        title.textContent = "扫描结果 · " + s.name;
+        // One thing only now, and it is true: the load succeeded and this
+        // scan really has not run yet.
+        if (!s.lastScan) {
           body.innerHTML = '<p class="muted">尚无扫描结果（还没成功跑过一次）。</p>';
           openModal("scan-modal");
           return;
