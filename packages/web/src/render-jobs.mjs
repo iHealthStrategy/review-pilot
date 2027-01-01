@@ -229,6 +229,11 @@ function jobFindingsCell(status, raw) {
 function jobsTableHtml(jobs, opts) {
   const o = opts || {};
   const now = typeof o.now === "number" ? o.now : 0;
+  // 表脚那句话要说的条数 —— 调用方(renderJobs)传进来的是列表这次真的向服务端
+  // 要了多少条。Number.isInteger 一次挡掉非数字、NaN、Infinity 和小数,剩下只需
+  // 要再看一眼正负。回落 0 的意思是「调用方没说」:表脚整段不渲染,输出与加这
+  // 一段之前逐字节相同,所以老调用点一个都不必改。
+  const limit = Number.isInteger(o.limit) && o.limit > 0 ? o.limit : 0;
   const list = Array.isArray(jobs) ? jobs : [];
   if (!list.length) {
     return (
@@ -260,10 +265,25 @@ function jobsTableHtml(jobs, opts) {
       );
     })
     .join("");
+  // 表格下方那一句,是**表格外面的一个 <p class="muted">**,不是 <tfoot>:
+  //   - tfoot 里的 td 同样吃到页面的 `td { border-bottom: … }`,而让末行不画线的
+  //     `tbody tr:last-child td { border-bottom: none }` 管不到它 —— 末行与表脚之
+  //     间会丢一条分隔线、表脚下面反而多一条,非得为它新写一条 CSS 规则才看得过
+  //     去。表外的 p 直接用页面已有的 .muted,一行样式都不用加。
+  //   - 它也不在 wrapTables 包出来的 .table-wrap 里(那个函数只包 table 本身),
+  //     所以窄屏上表格横向滚动时,这句话始终留在视野内。
+  //
+  // 空列表走上面的早返回,到不了这里。这是有意的:屏幕上没有表格的时候,「最多
+  // 显示最近 N 条」没有指代对象,说了就是一句悬空的话。
+  //
+  // escHtml(limit) 在今天一个字节都不改:limit 已被上面那行收窄成正整数,转成字
+  // 符串只可能是数字,不可能带 HTML 元字符。留着它是为了和本文件其余每一处插值
+  // 保持同一形态 —— 哪天有人放宽上面那道收窄,这里不会顺带变成一个新的写入点。
   return (
     "<table><thead><tr><th>Pull Request</th><th>引擎</th><th>状态</th>" +
     "<th>进度</th><th>问题数</th><th>创建时间</th><th>错误</th></tr></thead>" +
-    "<tbody>" + rows + "</tbody></table>"
+    "<tbody>" + rows + "</tbody></table>" +
+    (limit > 0 ? '<p class="muted">最多显示最近 ' + escHtml(limit) + " 条</p>" : "")
   );
 }
 

@@ -799,9 +799,14 @@ const html = `<!doctype html>
       }
       window.addEventListener("hashchange", () => showView(location.hash.slice(1)));
 
+      // 任务列表一次最多取多少条。表脚那句「最多显示最近 N 条」说的就是它,所以
+      // 它必须和 loadJobs 里那条请求串上的数字一字不差。两处对不上,不靠人记得 ——
+      // build.test.mjs 里有一组断言专门盯着这两处的一致性。
+      const JOBS_LIMIT = 50;
+
       function renderJobs(jobs) {
         const host = document.querySelector("#jobs");
-        host.innerHTML = jobsTableHtml(jobs, { canWrite: canWrite(), now: Date.now() });
+        host.innerHTML = jobsTableHtml(jobs, { canWrite: canWrite(), now: Date.now(), limit: JOBS_LIMIT });
         wrapTables(host);
         document.querySelectorAll('#jobs tr[data-job]').forEach((tr) => {
           // Drive the hash so an open job detail is restored on refresh.
@@ -2550,6 +2555,9 @@ curl \${o}/api/jobs      -H "Authorization: Bearer rpat_…"</pre>
         if (Date.now() < jobsSkipUntil) return;   // still backing off; skip this tick
         let jobs;
         try {
+          // 这里的 50 必须和 JOBS_LIMIT 相同:页面表脚把它当成「最多显示最近多少
+          // 条」讲给用户听。保留成字面量是有意的 —— 测试里有一条绝对值断言直接盯
+          // 着这条请求串本身;双写之间的漂移由那组一致性断言守住。
           jobs = await api("/api/jobs?limit=50");
         } catch (e) {
           // api() already cleared the token and raised the login gate on a 401,

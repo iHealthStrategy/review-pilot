@@ -44,7 +44,7 @@ const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const count = (h, c) => h.split(c).length - 1;
 
 const render = (jobs = JOBS, opts = {}) =>
-  jobsTableHtml(jobs, { canWrite: true, now: NOW, ...opts });
+  jobsTableHtml(jobs, { canWrite: true, now: NOW, limit: 50, ...opts });
 
 test("jobs table renders the real ReviewJob DTO: PR summary and true finding counts", () => {
   const html = render();
@@ -298,11 +298,48 @@ test("PR titles are HTML-escaped", () => {
   // rendering a harmless title of the same length.
   const benign = jobsTableHtml(
     [{ ...JOBS[0], pullRequest: { number: 1, title: "x".repeat(payload.length), url: "#" } }],
-    { canWrite: true, now: NOW },
+    // 与 render() 同 opts:表脚给两侧各贡献同样的 2 个 `<` 和 2 个 `"`,下面两条
+    // 计数差值仍然只反映 payload 本身。
+    { canWrite: true, now: NOW, limit: 50 },
   );
   const count = (h, c) => h.split(c).length - 1;
   assert.equal(count(html, "<"), count(benign, "<"), "no extra tag opener");
   assert.equal(count(html, '"'), count(benign, '"'), "no extra attribute quote");
+});
+
+test("the footer says how many rows the list asked for, and adds nothing else", () => {
+  const bare = jobsTableHtml(JOBS, { canWrite: true, now: NOW });
+  // 一条等式把两件事一起钉住:表脚逐字节就是这一段,而它之前的每一个字节与
+  // 「调用方没说 limit」时完全相同 —— 老调用点一个都不必改。
+  assert.equal(render(), bare + '<p class="muted">最多显示最近 50 条</p>');
+});
+
+test("an empty list is byte-identical with or without a limit", () => {
+  // 没有表格的时候,「最多显示最近 N 条」没有指代对象。这条和上一条合起来说明:
+  // 表脚只跟着表格走,不是跟着 opts 走。
+  assert.equal(
+    jobsTableHtml([], { canWrite: true, now: NOW, limit: 50 }),
+    jobsTableHtml([], { canWrite: true, now: NOW }),
+  );
+});
+
+test("a limit that is not a positive integer renders no footer at all", () => {
+  const bare = jobsTableHtml(JOBS, { canWrite: true, now: NOW });
+  // 每一种都必须逐字节退回「调用方没说」的输出。注意断言的是「表脚整段不出现」
+  // 而不是「输出里没有注入」:收窄这一步才是真正起作用的那道门,escHtml 在它后
+  // 面一个字节都改不了(见 render-jobs.mjs 里 jobsTableHtml 返回值上方的注释)。
+  const bad = [
+    "50", 0, -1, 50.5, Infinity, NaN, null, undefined,
+    { valueOf: () => 50 },
+    '5"><img src=x onerror=alert(1)>',
+  ];
+  for (const limit of bad) {
+    assert.equal(
+      jobsTableHtml(JOBS, { canWrite: true, now: NOW, limit }),
+      bare,
+      `limit=${String(limit)} 应当整段不渲染表脚`,
+    );
+  }
 });
 
 test("the error column is HTML-escaped", () => {

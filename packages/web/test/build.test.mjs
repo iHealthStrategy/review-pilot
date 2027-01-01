@@ -909,6 +909,84 @@ test("every error-bar call site passes a literal kind", async () => {
 
 const readBuild = () => readFile(resolve(root, "scripts/build.mjs"), "utf8");
 
+// ---------------------------------------------------------------------------
+// 表脚那句「最多显示最近 N 条」和列表真的要了多少条,必须是同一个 N。
+//
+// 50 在生产代码里写了两份:loadJobs 请求串上的字面量(本文件上面那条
+// /\/api\/jobs\?limit=50/ 绝对值断言盯着它),和 JOBS_LIMIT(表脚文案的来源)。
+// 两份各自都对、彼此漂开时,页面会对用户说错话,而两边各自的绝对值断言谁也发
+// 现不了 —— 下面三条守的是两份之间的**关系**,不是它们的值。
+//
+// 三条拆成独立用例而不是一条用例里三条断言:node:test 在用例内遇到第一个失败
+// 断言就终止,合在一条里就只有第一条能被单独证伪(r_5032e706)。
+// ---------------------------------------------------------------------------
+
+// 从源码里读出所有形如 `const JOBS_LIMIT = <整数>;` 的声明值。故意不在这里断言
+// 「只有一处」:下面三条用例各自断言各自关心的那一件事,解析器一旦替它们中的
+// 一条先抛出来,另外两条就失去了「我只为我自己的变异变红」的性质(r_5032e706)。
+const JOBS_LIMIT_DECL = /^\s*const JOBS_LIMIT = (\d+);$/gm;
+const jobsLimitValues = (src) => [...src.matchAll(JOBS_LIMIT_DECL)].map((m) => Number(m[1]));
+// renderJobs 的调用点,整串:既钉住它传的是标识符而不是第二份数字,也钉住
+// canWrite / now 两个既有键没在这一轮被顺手动过。
+const JOBS_CALL =
+  "jobsTableHtml(jobs, { canWrite: canWrite(), now: Date.now(), limit: JOBS_LIMIT })";
+
+test("JOBS_LIMIT is declared exactly once, as a bare integer", async () => {
+  const src = stripLineComments(await readBuild());
+  // 解析不到就是失败,不静默跳过(r_b2dd4c5f):这个数字是下面两条的前提,
+  // 前提没了而断言照绿,比断言红更糟。
+  assert.equal(jobsLimitValues(src).length, 1, "`const JOBS_LIMIT = <整数>;` 必须恰好一处");
+});
+
+test("the jobs request asks for exactly JOBS_LIMIT rows", async () => {
+  const src = stripLineComments(await readBuild());
+  const [n] = jobsLimitValues(src);
+  assert.ok(n !== undefined, "读不出 JOBS_LIMIT,这一条无从判断");
+  assert.ok(
+    src.includes("/api/jobs?limit=" + n),
+    `表脚会说「最多显示最近 ${n} 条」,请求串却不是 limit=${n}`,
+  );
+});
+
+test("renderJobs hands the constant to the table, not a second copy of the number", async () => {
+  const src = stripLineComments(await readBuild());
+  assert.equal(
+    src.split(JOBS_CALL).length - 1,
+    1,
+    "调用点必须传 limit: JOBS_LIMIT 这个标识符 —— 写成数字字面量就又多了一份要对齐的 50",
+  );
+});
+
+// 三条常驻内存级阴性对照。它们不开浏览器、不建树,启动成本按毫秒计;守的是
+// 「上面那三条源码断言本身有没有判别力」,正是本文件既有内存级对照在做的同一
+// 件事。不常驻就等于把这组新断言的判别力只写在报告里,下一轮重构时没人拦得住
+// 它退化成恒绿。每条只做一种编辑,断言写成正向等式(不用 notDeepEqual,避开
+// r_a39133f0 的形状陷阱)。
+
+test("negative control: a second JOBS_LIMIT declaration is counted, not ignored", async () => {
+  const src = stripLineComments(await readBuild());
+  const bad = subOnce(
+    src,
+    "const JOBS_LIMIT = 50;",
+    "const JOBS_LIMIT = 50;\n      const JOBS_LIMIT = 50;",
+  );
+  assert.equal(jobsLimitValues(bad).length, 2, "多出来的一处声明必须被数到");
+});
+
+test("negative control: moving JOBS_LIMIT alone breaks the request/footer match", async () => {
+  const src = stripLineComments(await readBuild());
+  const bad = subOnce(src, "const JOBS_LIMIT = 50;", "const JOBS_LIMIT = 20;");
+  const [n] = jobsLimitValues(bad);
+  assert.equal(n, 20, "前提:变异确实落在声明上");
+  assert.equal(bad.includes("/api/jobs?limit=" + n), false, "一致性检查必须在这里判否");
+});
+
+test("negative control: a number literal at the call site is not the constant", async () => {
+  const src = stripLineComments(await readBuild());
+  const bad = subOnce(src, "limit: JOBS_LIMIT", "limit: 50");
+  assert.equal(bad.split(JOBS_CALL).length - 1, 0, "调用点改成数字字面量后必须判否");
+});
+
 test("every jobsErrorBarHtml call site names a registered kind, and every registered kind has one", async () => {
   const { kinds, unrecognised } = barCallKinds(await readBuild());
   assert.deepEqual(unrecognised, [], "every bar call site passes a plain literal kind");

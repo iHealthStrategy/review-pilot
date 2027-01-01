@@ -2916,3 +2916,67 @@ export const SCAN_DETAIL_BASELINE_PROBE = `
   document.title = "PROBE_DONE";
 })();
 `;
+
+/**
+ * 任务表下方那句「最多显示最近 50 条」。
+ *
+ * 两件事只有真浏览器说得清,所以必须在这里判,不能只靠单测:
+ *   1. wrapTables 会把每个 table 包进 .table-wrap(横向滚动容器)。这句话是表格
+ *      的**兄弟**而不是它的一部分,所以不该被包进去 —— 窄屏滚动时它要一直在。
+ *   2. 它是 jobsTableHtml 拼出来的 innerHTML 的一部分,真正上没上屏、以什么标签
+ *      上屏,只有解析完的 DOM 知道。
+ *
+ * f2 把 stub 切到空列表再走一次真实的 loadJobs(r_7b2f33ca:驱动走页面自己的
+ * 路径,不直接改页面变量),判的是反面:没有表格时这句话不该出现。
+ */
+export const JOBS_FOOTER_PROBE = `
+(async () => {
+  const out = { f1: {}, f2: {} };
+  const until = async (pred, ms, what) => {
+    const t0 = Date.now();
+    for (;;) {
+      try { if (pred()) return; } catch (e) {}
+      if (Date.now() - t0 > ms) throw new Error("timeout waiting for " + what);
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  };
+  const FOOT = "最多显示最近 50 条";
+
+  // ---- f1: 非空列表 —— 这句话在表格下面、滚动容器外面 ----
+  try {
+    await until(() => document.querySelector("#jobs table"), 8000, "jobs table");
+    const host = document.querySelector("#jobs");
+    const table = host.querySelector("table");
+    // 按文本找,不按选择器找:选择器会把「我要找的形状」写进判定,于是换成
+    // <tfoot><td> 之后它只会报「找不到」,说不出「跑到表格里面去了」。
+    const hit = Array.prototype.slice.call(host.querySelectorAll("*"))
+      .filter((el) => el.children.length === 0 && el.textContent === FOOT);
+    const p = hit[0] || null;
+    out.f1.hits = hit.length;
+    out.f1.tag = p ? p.tagName : null;
+    out.f1.cls = p ? p.className : null;
+    out.f1.parentIsHost = !!p && p.parentElement === host;
+    out.f1.inWrap = !!p && !!p.closest(".table-wrap");
+    out.f1.afterTable = !!p && !!(table.compareDocumentPosition(p) & 4);
+    out.f1.rows = host.querySelectorAll("tr[data-job]").length;
+    out.f1.found = true;
+  } catch (e) { out.f1.error = String((e && e.message) || e); }
+
+  // ---- f2: 空列表 —— 照旧说「暂无评审任务。」,不提条数上限 ----
+  try {
+    await fetch("/__probe/stage?s=2");   // stub 从这里起答 []
+    await loadJobs();
+    const host = document.querySelector("#jobs");
+    out.f2.table = !!host.querySelector("table");
+    out.f2.hasEmptyLine = host.textContent.indexOf("暂无评审任务。") >= 0;
+    out.f2.mentionsLimit = host.textContent.indexOf("最多显示最近") >= 0;
+    out.f2.found = true;
+  } catch (e) { out.f2.error = String((e && e.message) || e); }
+
+  const pre = document.createElement("pre");
+  pre.id = "rp-probe";
+  pre.textContent = encodeURIComponent(JSON.stringify(out));
+  document.body.appendChild(pre);
+  document.title = "PROBE_DONE";
+})();
+`;
