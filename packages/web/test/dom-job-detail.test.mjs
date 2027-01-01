@@ -38,6 +38,11 @@ const C200 = "CANARY200X";
 // written with innerHTML, and a quote would close the attribute early.
 const C4XX = "<b data-probe=x>BOOM403</b>";
 const NOT_JSON = " <!DOCTYPE html><html>proxy</html>";
+// A JobStatus the page has no label for. jobStatusLabel falls an unknown
+// status through unchanged, so unlike the four known ones this value really
+// does reach the summary line — which makes it the only way to judge the
+// escaping at that call site. No double quote, for the reason above.
+const STATUS_PAYLOAD = "<b data-probe=x>BOOMST</b>";
 
 const ID_OK = "job_probe_1";
 // Markup as an id. The real server interpolates the raw path segment into its
@@ -53,12 +58,12 @@ const SUBJ = "任务详情加载失败:";
 const TEXT_404 = SUBJ + "打不开这条任务,它可能已被删除,或链接里的任务 ID 不对";
 
 /** Obviously fake, and shaped like the real GET /api/jobs/:id body. */
-function fakeDetail(id) {
+function fakeDetail(id, status) {
   return {
     id,
     pullRequestId: "pr_probe",
     engine: "mock",
-    status: "succeeded",
+    status: status === undefined ? "succeeded" : status,
     attempts: 1,
     progress: 100,
     logs: ["probe log line"],
@@ -111,6 +116,10 @@ function jobRoutes() {
           return id === ID_HASH
             ? fakeDetail(id)
             : rawResponse(404, "application/json", JSON.stringify({ error: "job not found: " + raw }));
+        // A healthy 200 whose status is outside the four the page knows.
+        // Only the success path renders the summary line, so the escaping
+        // there cannot be reached through any of the failure stages.
+        case 8: return fakeDetail(id, STATUS_PAYLOAD);
         default: return fakeDetail(id);   // stage 6: healthy
       }
     },
@@ -134,8 +143,10 @@ async function runScenario(chrome, tag, mutation) {
     routes: jobRoutes(),
     cfg: { idOk: ID_OK, idNasty: ID_NASTY, idHash: ID_HASH, idA: ID_A, idB: ID_B },
     hash: "#rp_session=TOKA",
-    // Thirteen stages behind one boot. The default 8000 is sized for a
-    // single render.
+    // Every stage in this file runs behind ONE boot, and there are a good
+    // many of them. The default 8000 is sized for a single render. No count
+    // here on purpose: a stage gets added (this round added one) and a number
+    // in a comment goes stale without anything turning red.
     budget: 24000,
   });
 }
@@ -181,6 +192,24 @@ test("the detail panel names the status in Chinese, not in JobStatus", async (t)
   // the raw value is gone rather than printed beside it.
   assert.match(s.html, /状态 已完成/);
   assert.doesNotMatch(s.html, /状态 succeeded/);
+});
+
+test("a status the panel cannot name reaches it as text, not as markup", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const s = stageOf(await getRun(gate.chrome), "s0b");
+
+  // The four known statuses are replaced by local literals before they ever
+  // reach esc(), so they cannot judge the escaping. An unknown one is handed
+  // back unchanged and does — and this is the SUCCESS path, which none of the
+  // error-bar cases in this file can reach.
+  assert.equal(s.detail, true, `a 200 still paints the panel: ${s.html}`);
+  assert.equal(s.probeEls, 0, "the status must not have become an element in the panel");
+  // Escaped, it stays one text node, and innerHTML gives the entities back
+  // verbatim. Parsed, the browser would normalise the attribute to
+  // data-probe="x", so the escaped form is the string to compare on.
+  assert.ok(s.html.includes("&lt;b data-probe=x&gt;BOOMST&lt;/b&gt;"), `the status is escaped in place: ${s.html}`);
+  assert.ok(!s.html.includes("<b data-probe"), "...and never arrives as markup");
 });
 
 test("a 500 shows an error bar, and never the blank panel", async (t) => {
@@ -453,6 +482,16 @@ const M6 = {
     `document.getElementById("job-detail-error-retry").onclick = () => showJob(id);`,
 };
 
+// M21: the summary line drops its escaping. esc() is the page's own helper
+// (build.mjs never names escHtml — build.test.mjs asserts that), and this is
+// the one call site that prints a status, so this is a single edit against a
+// single half of one line.
+const M21 = {
+  file: (tree) => tree.buildMjs,
+  needle: "esc(jobStatusLabel(job.status))",
+  replacement: "jobStatusLabel(job.status)",
+};
+
 async function control(t, tag, m) {
   const gate = domGate(t);
   if (!gate) return null;
@@ -528,4 +567,23 @@ test("control M6: bound once, 重试 keeps fetching the task the reader left", a
     r.result.s7.clickedUrl.endsWith("/api/jobs/" + ID_A),
     `M6 did not strand the handler on the first task: ${r.result.s7.clickedUrl}`,
   );
+});
+
+test("control M21: without esc, an unnameable status becomes markup in the panel", async (t) => {
+  const r = await control(t, "jd_m21", M21);
+  if (!r) return;
+  assert.equal(r.result.s0b.detail, true, "premise: the mutated page still paints the panel");
+  assert.ok(r.result.s0b.probeEls >= 1, "M21 did not let the status become an element");
+  // The mirror of the judgement: the escaped form is GONE. Read back through
+  // innerHTML, not compared to the payload verbatim — the browser normalises
+  // a parsed attribute (data-probe=x comes back as data-probe="x"), so only
+  // the escaped form is a string both sides agree on.
+  assert.ok(
+    !r.result.s0b.html.includes("&lt;b data-probe"),
+    `the status is still escaped — the control proves nothing: ${r.result.s0b.html}`,
+  );
+  // The known-status case is untouched by this edit: jobStatusLabel replaces
+  // succeeded with a local literal that has nothing to escape. That is why
+  // s0's two assertions cannot stand in for this control.
+  assert.match(r.result.s0.html, /状态 已完成/);
 });

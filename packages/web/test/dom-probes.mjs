@@ -30,7 +30,7 @@
 export const MAIN_PROBE = `
 (async () => {
   const CFG = window.__RP_PROBE_CFG__;
-  const out = { j1: {}, j2: {}, j3: {}, j4: {} };
+  const out = { j1: {}, j2: {}, j3: {}, j4: {}, j5: {} };
   const until = async (pred, ms, what) => {
     const t0 = Date.now();
     for (;;) {
@@ -40,6 +40,7 @@ export const MAIN_PROBE = `
     }
   };
   const rowSel = '#jobs tr[data-job="' + CFG.jobId + '"]';
+  const nastyRowSel = '#jobs tr[data-job="' + CFG.nastyJobId + '"]';
 
   // ---- J1: a failed job's error text is rendered as text, not as markup ----
   try {
@@ -84,6 +85,25 @@ export const MAIN_PROBE = `
     out.j4.findingsTitle = fi.getAttribute("title");
     out.j4.found = true;
   } catch (e) { out.j4.error = String((e && e.message) || e); }
+
+  // ---- J5: a status the label table has no row for still arrives as TEXT ----
+  // jobStatusLabel falls an unknown status through unchanged, by design: the
+  // server owns that vocabulary and a task the page cannot name is still a
+  // task worth a row. That makes the raw value reach the cell body, so the
+  // escaping at the call site is what stands between the server's bytes and
+  // the DOM. The class half is escaped at its own call site; this reads the
+  // BODY, which is the half this round added.
+  //
+  // Scoped to the one row: the same payload is in this script's own source.
+  try {
+    await until(() => document.querySelector(nastyRowSel), 8000, "unknown-status jobs row");
+    const st = document.querySelector(nastyRowSel + " td:nth-child(3)");
+    if (!st) throw new Error("no status cell in the unknown-status jobs row");
+    out.j5.probeEls = st.querySelectorAll("[data-probe]").length;
+    out.j5.text = st.textContent;
+    out.j5.statusClass = st.firstElementChild ? st.firstElementChild.className : null;
+    out.j5.found = true;
+  } catch (e) { out.j5.error = String((e && e.message) || e); }
 
   // ---- J2: switching accounts drops the cached skill token ----
   try {
@@ -1933,6 +1953,14 @@ export const JOB_DETAIL_PROBE = `
   // nothing in here".
   try { out.s0 = await stage(6); }
   catch (e) { out.s0 = { error: String((e && e.message) || e) }; }
+
+  // ---- s0b: a status the page cannot name. jobStatusLabel hands an unknown
+  // status back unchanged (the server owns that vocabulary), so the raw value
+  // reaches the summary line and esc() at that call site is the only thing
+  // between the server's bytes and the DOM. A healthy 200, not an error: this
+  // is the success path, which no error-bar case can reach.
+  try { out.s0b = await stage(8); }
+  catch (e) { out.s0b = { error: String((e && e.message) || e) }; }
 
   // ---- s1: 500. The bar goes up and the panel is NOT blanked.
   try { out.s1 = await stage(1); }

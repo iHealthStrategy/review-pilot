@@ -202,6 +202,14 @@ function jobFindingsCell(status, raw) {
   let cell = { text: "—", title: "问题数未知" };
   if (n > 0) cell = { text: n + " 个问题", title: "" };
   else if (counted && Object.prototype.hasOwnProperty.call(zero, status)) cell = zero[status];
+  // Both escHtml calls are identities TODAY and no test can see them: every
+  // value `cell` can hold is either a literal out of the table above or
+  // `n + " 个问题"`, and none of those carry <>&"'. They are here because the
+  // table is the kind of thing a later round edits -- one apostrophe or one
+  // quote in a tooltip and the attribute would close early. Do not "simplify"
+  // them away, and do not try to write a test for them as they stand: the
+  // judgement that has teeth is that nothing UNCONTROLLED reaches this td,
+  // which is what "the raw field never reaches the cell" holds.
   return (
     "<td" + (cell.title ? ' title="' + escHtml(cell.title) + '"' : "") +
     ">" + escHtml(cell.text) + "</td>"

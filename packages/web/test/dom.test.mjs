@@ -109,8 +109,18 @@ test("a raw-response route answers verbatim and is not recorded as a stub hole",
  */
 const PAYLOAD = "<b data-probe=x>BOOM</b>";
 
+/**
+ * The same shape of payload, in a JobStatus. jobStatusLabel hands an unknown
+ * status back unchanged — `status` is the server's vocabulary, not this
+ * file's closed one — so the raw value really does reach the cell body, and
+ * the escaping at that call site is the only thing between it and the DOM.
+ * Its own marker text so a failure names which cell leaked.
+ */
+const STATUS_PAYLOAD = "<b data-probe=x>BOOMST</b>";
+
 const MAIN_CFG = {
   jobId: "job_probe_1",
+  nastyJobId: "job_probe_2",
   tokenB: "TOKB",
   // Both under 28 characters, so `elideSecret` leaves them whole, and the same
   // length as each other, so length itself carries no signal.
@@ -136,6 +146,24 @@ const MAIN_CFG = {
       findingsCount: 0,
       error: PAYLOAD,
     },
+    {
+      // A status outside the four the page knows. Everything else on this row
+      // is deliberately boring: the judgement is about the status cell, and a
+      // second payload elsewhere would let one leak hide behind another.
+      id: "job_probe_2",
+      pullRequestId: null,
+      engine: "mock",
+      status: STATUS_PAYLOAD,
+      attempts: 1,
+      progress: 0,
+      logs: [],
+      createdAt: "2026-01-01T11:56:00.000Z",
+      pullRequest: { number: 8, title: "plain title", url: "https://example.invalid/pr/8" },
+      // A real zero: it keeps this row on the findings cell's default branch
+      // (an unknown status claims nothing) instead of the n > 0 one.
+      findingsCount: 0,
+      error: null,
+    },
   ],
 };
 
@@ -153,6 +181,17 @@ const M5 = {
   file: (tree) => tree.renderJobs,
   needle: "escHtml(pr.title)",
   replacement: "pr.title",
+};
+
+/**
+ * Mutation M16: drop the escaping at the ONE call site that renders the
+ * status label. The class half beside it keeps its own escHtml, so this is a
+ * single edit against a single half of one cell.
+ */
+const M16 = {
+  file: (tree) => tree.renderJobs,
+  needle: "escHtml(jobStatusLabel(j.status))",
+  replacement: "jobStatusLabel(j.status)",
 };
 
 /** Mutation M2: drop the cache invalidation setToken does on account switch. */
@@ -185,9 +224,10 @@ async function runScenario(chrome, tag, mutation) {
   });
 }
 
-// J1 and J2 come out of ONE boot of the unmutated page: closer to what a real
-// session does, one Chrome start instead of two, and the probe's per-judgement
-// try/catch keeps a failure on one side from hiding the other.
+// Every judgement against the unmutated page comes out of ONE boot: closer to
+// what a real session does, one Chrome start instead of one per judgement, and
+// the probe's per-judgement try/catch keeps a failure on one side from hiding
+// the others.
 let mainRun = null;
 const getMainRun = (chrome) => (mainRun ??= runScenario(chrome, "main", null));
 
@@ -222,7 +262,7 @@ test("the status and findings cells read as Chinese in a real browser", async (t
   assert.equal(j4.error, undefined, `J4 threw in the browser: ${j4.error}`);
   assert.equal(j4.found, true);
 
-  // MAIN_CFG's one job is failed with findingsCount: 0 — the cell that used
+  // MAIN_CFG's first job is failed with findingsCount: 0 — the cell that used
   // to claim "0 个问题" about code that was never reviewed. Expectations are
   // hand-written, not taken from jobStatusLabel / jobFindingsCell.
   assert.equal(j4.statusText, "失败");
@@ -230,11 +270,40 @@ test("the status and findings cells read as Chinese in a real browser", async (t
   assert.equal(j4.findingsText, "—");
   assert.equal(j4.findingsTitle, "任务失败,未产出问题清单");
 
-  // Reaching any of the four lines above at all is the evidence that both new
+  // Reaching the assertions above at all is the evidence that both new
   // functions are in INLINE_RENDER_FNS: drop either registration and
   // jobsTableHtml is a ReferenceError in the browser, no row renders, and J4
   // reports a timeout instead. The source-level scan in build.test.mjs cannot
   // show this (t_2c073f8b).
+});
+
+test("a status the page cannot name is rendered as text, not as markup", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await getMainRun(gate.chrome);
+
+  assert.equal(r.done, true, `probe did not finish (title=${r.title}, error=${r.error})`);
+  assert.deepEqual(r.unmatched, [], "the page asked for a route the stub server does not serve");
+  const j5 = r.result.j5;
+  assert.equal(j5.error, undefined, `J5 threw in the browser: ${j5.error}`);
+  assert.equal(j5.found, true);
+
+  // jobStatusLabel's fall-through is what makes this reachable: an unknown
+  // status is handed back unchanged, so the server's bytes land in the cell
+  // body and only escHtml at that call site keeps them inert. The four known
+  // statuses cannot show this — they are replaced by local literals before
+  // they ever reach escHtml.
+  //
+  // A pair, not one assertion twice: the first alone would also pass on a
+  // cell that rendered nothing, the second alone on a payload rendered BOTH
+  // as text and as an element.
+  assert.equal(j5.probeEls, 0, "the status must not have become an element in the cell");
+  assert.ok(j5.text.includes("<b"), "the raw status must be visible as text");
+  assert.equal(j5.text, STATUS_PAYLOAD);
+  // The class half is escaped at its own call site and is read back decoded,
+  // so this says the raw value went into the attribute rather than into
+  // markup that closed it early.
+  assert.equal(j5.statusClass, "status " + STATUS_PAYLOAD);
 });
 
 test("a PR title that is markup is rendered as text, not as markup", async (t) => {
@@ -329,4 +398,24 @@ test("negative control: dropping escHtml at the pr.title call site turns J3 red"
   assert.equal(j3.found, true, "the mutated page must still render the row");
   assert.ok(j3.probeEls >= 1, "without escHtml the title must really become an element");
   assert.ok(!j3.text.includes("<b"), "...and must stop being visible as text");
+});
+
+test("negative control: dropping escHtml at the status call site turns J5 red", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await runScenario(gate.chrome, "m16", M16);
+
+  assert.equal(r.done, true, `the control's own run must finish too (title=${r.title}, error=${r.error})`);
+  const j5 = r.result.j5;
+  assert.equal(j5.error, undefined, `J5 threw in the browser: ${j5.error}`);
+  assert.equal(j5.found, true, "the mutated page must still render the row");
+  assert.ok(j5.probeEls >= 1, "without escHtml the status must really become an element");
+  assert.ok(!j5.text.includes("<b"), "...and must stop being visible as text");
+
+  // The other cells on the row are untouched by this one edit, so a red J5
+  // really is about the status cell and not about a page that stopped
+  // rendering. J4 reads the FIRST row, whose status is a known one.
+  const j4 = r.result.j4;
+  assert.equal(j4.error, undefined, `J4 threw in the browser: ${j4.error}`);
+  assert.equal(j4.statusText, "失败", "a known status is a local literal and is unaffected");
 });

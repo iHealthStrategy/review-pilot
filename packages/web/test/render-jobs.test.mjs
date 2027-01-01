@@ -147,6 +147,24 @@ test("jobFindingsCell: the whole matrix, four statuses plus an unknown one", () 
   );
 });
 
+test("jobFindingsCell: a prototype key is not a row in the zero table", () => {
+  // The membership check is hasOwnProperty.call, not a bare `zero[status]`.
+  // With a bare subscript these four answer TRUTHY off the prototype chain,
+  // the cell becomes Object.prototype (or a function), and `escHtml(undefined)`
+  // prints `<td>undefined</td>` — a word no status table ever held. The matrix
+  // above cannot see this: its unknown status is "queued", which is undefined
+  // on the prototype as well and so falls through either way. Swap the lookup
+  // for a bare subscript and this test goes red while every other one stays
+  // green.
+  const protoKeys = ["constructor", "toString", "__proto__", "hasOwnProperty"];
+  assert.deepEqual(
+    protoKeys.map((st) => jobFindingsCell(st, 0)),
+    protoKeys.map(() => '<td title="问题数未知">—</td>'),
+  );
+  // And the count still wins over the key, exactly as it does for "queued".
+  assert.equal(jobFindingsCell("constructor", 2), "<td>2 个问题</td>");
+});
+
 test("jobFindingsCell: a failed job with real findings still shows them", () => {
   // The red line. The branch is `n > 0`, never `status !== "succeeded"`:
   // job_8 in the fixture is a failed job that did produce one finding, and
