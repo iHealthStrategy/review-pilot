@@ -1189,7 +1189,12 @@ test("#scan-modal-body's wording goes in as text, and it is not built once", asy
 test("the 401 literal api() throws and its readers compare stays byte-identical", async () => {
   // The halves are coupled by a bare string; a typo on either side turns
   // "the login gate is already up" into "render an HTTP banner over it".
-  const src = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
+  //
+  // 计数前先滤掉整行注释(r_9d038a56):把一处守卫注释掉而不删,计数照旧成立,
+  // 下面这些断言就从「守卫有几处」退化成「这串字出现过几次」。这一步在今天的源
+  // 码上不改变任何一个数字(滤前滤后都是 1 / 17 / 15 / 1 / 1),它的判别力由本文
+  // 件下面那条插注释的反向对照给出。
+  const src = stripLineComments(await readBuild());
   const thrown = 'throw new Error("unauthorized")';
   const compared = 'e.message === "unauthorized"';
   assert.equal(src.split(thrown).length - 1, 1, `exactly one ${thrown}`);
@@ -1295,6 +1300,25 @@ test("the 401 literal api() throws and its readers compare stays byte-identical"
     src.indexOf(thrown) < src.indexOf("httpErrorMessage(res.status"),
     "the 401 early throw still precedes the generic error message",
   );
+});
+
+// 上一条用例滤整行注释这一步的判别力证明。不滤的话,把一处守卫注释掉而不删,
+// 上面那几个计数照旧成立 —— 断言就从「守卫有几处」退化成「这串字出现过几次」。
+//
+// 两条断言是前提 + 结论的一对:第一条证明变异真的落地了(不滤会多数一处),
+// 第二条才是要说的话(滤掉之后回到真实的守卫数)。第二条没有属于它自己的单独
+// 证伪变异,它和第一条说的是同一个事实的两面(r_5032e706)。
+test("negative control: a commented-out 401 guard is not counted", async () => {
+  const bare = 'if (e && e.message === "unauthorized") return;';
+  const src = await readBuild();
+  // 往一个与 401 无关的位置插一行形如守卫的注释。不写生产文件:整件事在内存里。
+  const bad = subOnce(
+    src,
+    "function showJobsError(err) {",
+    "function showJobsError(err) {\n        // " + bare,
+  );
+  assert.equal(bad.split(bare).length - 1, 16, "前提:注释确实插进去了,不滤就会多数一处");
+  assert.equal(stripLineComments(bad).split(bare).length - 1, 15, "滤掉之后回到真实的守卫数");
 });
 
 // ---------------------------------------------------------------------------
