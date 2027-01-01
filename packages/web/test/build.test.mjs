@@ -930,6 +930,10 @@ const jobsLimitValues = (src) => [...src.matchAll(JOBS_LIMIT_DECL)].map((m) => N
 // canWrite / now 两个既有键没在这一轮被顺手动过。
 const JOBS_CALL =
   "jobsTableHtml(jobs, { canWrite: canWrite(), now: Date.now(), limit: JOBS_LIMIT })";
+// 声明那一行的原文,按读出来的值拼。下面两条对照的变异锚点用它而不是写死 50:
+// 哪天这个上限真的改成别的数,对照跟着走,而不是丢一句「变异锚点必须恰好出现
+// 1 次」——那种失败读起来像设施坏了,不像「有人动了上限」。
+const jobsLimitDecl = (v) => "const JOBS_LIMIT = " + v + ";";
 
 test("JOBS_LIMIT is declared exactly once, as a bare integer", async () => {
   const src = stripLineComments(await readBuild());
@@ -965,20 +969,20 @@ test("renderJobs hands the constant to the table, not a second copy of the numbe
 
 test("negative control: a second JOBS_LIMIT declaration is counted, not ignored", async () => {
   const src = stripLineComments(await readBuild());
-  const bad = subOnce(
-    src,
-    "const JOBS_LIMIT = 50;",
-    "const JOBS_LIMIT = 50;\n      const JOBS_LIMIT = 50;",
-  );
+  const [n] = jobsLimitValues(src);
+  const bad = subOnce(src, jobsLimitDecl(n), jobsLimitDecl(n) + "\n      " + jobsLimitDecl(n));
   assert.equal(jobsLimitValues(bad).length, 2, "多出来的一处声明必须被数到");
 });
 
 test("negative control: moving JOBS_LIMIT alone breaks the request/footer match", async () => {
   const src = stripLineComments(await readBuild());
-  const bad = subOnce(src, "const JOBS_LIMIT = 50;", "const JOBS_LIMIT = 20;");
-  const [n] = jobsLimitValues(bad);
-  assert.equal(n, 20, "前提:变异确实落在声明上");
-  assert.equal(bad.includes("/api/jobs?limit=" + n), false, "一致性检查必须在这里判否");
+  const [n] = jobsLimitValues(src);
+  // 挪成 n + 1,保证这一步真的改了值(写死一个具体数字的话,哪天上限正好等于
+  // 它,这条变异就成了 no-op 而照样全绿)。
+  const bad = subOnce(src, jobsLimitDecl(n), jobsLimitDecl(n + 1));
+  const [m] = jobsLimitValues(bad);
+  assert.equal(m, n + 1, "前提:变异确实落在声明上");
+  assert.equal(bad.includes("/api/jobs?limit=" + m), false, "一致性检查必须在这里判否");
 });
 
 test("negative control: a number literal at the call site is not the constant", async () => {
