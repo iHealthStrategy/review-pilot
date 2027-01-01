@@ -135,10 +135,88 @@ function relTime(iso, now) {
 }
 
 /**
+ * The four JobStatus values as the page says them.
+ *
+ * The keys are exactly the four status badge rules in build.mjs's stylesheet
+ * (`.succeeded` / `.running` / `.failed` / `.pending`, in the block under
+ * "Badges: status / role / severity"); the CSS class is still the raw English
+ * value, so this table only changes what the reader sees, never what is
+ * styled.
+ *
+ * `running` is worded to the byte the way the #schedules table beside it
+ * words the same state (renderSchedules, the `s.running ?` arm) -- the two
+ * tables show the same `.status running` pill in one view, and said two
+ * different things until this round. build.test.mjs holds the two literals
+ * together.
+ *
+ * Unknown values fall through unchanged rather than throwing the way
+ * errorBarKind does: `kind` there is this file's own closed vocabulary, while
+ * `status` is whatever the server sent, and a task the page cannot name is
+ * still a task the reader should see a row for. hasOwnProperty.call, not
+ * `table[s] || s`: "constructor" and "toString" would otherwise pick a
+ * function off the prototype, and escHtml(fn) puts a screenful of source on
+ * the page rather than a word.
+ */
+function jobStatusLabel(s) {
+  const table = {
+    pending: "排队中",
+    running: "⏳ 运行中",
+    succeeded: "已完成",
+    failed: "失败",
+  };
+  return Object.prototype.hasOwnProperty.call(table, s) ? table[s] : s;
+}
+
+/**
+ * The findings cell, whole, tooltip included.
+ *
+ * This is the one cell on the row that says something about the reviewed CODE
+ * rather than about the job, so it only says it when both inputs support it.
+ * Before this round the cell read `Number(findingsCount) || 0` and printed
+ * "0 个问题" unconditionally: a queued task, a running one, and a succeeded
+ * one whose count field never arrived all claimed the code was clean.
+ *
+ * text and title come out of ONE table and are assembled at ONE place, so a
+ * new status is a row here rather than a literal somewhere in the row
+ * template.
+ */
+function jobFindingsCell(status, raw) {
+  // The list's original coercion, verbatim, so every n > 0 cell renders the
+  // bytes it rendered before this function existed.
+  const n = Number(raw) || 0;
+  // A zero is only worth a sentence when it is really a count. Number("") /
+  // Number(null) / Number([]) are all a finite 0, so
+  // Number.isFinite(Number(raw)) here would accept exactly what it is meant
+  // to reject.
+  const counted = typeof raw === "number" && Number.isFinite(raw);
+  const zero = {
+    pending: { text: "—", title: "任务尚未完成,问题数待统计" },
+    running: { text: "—", title: "任务尚未完成,问题数待统计" },
+    succeeded: { text: "无问题", title: "" },
+    failed: { text: "—", title: "任务失败,未产出问题清单" },
+  };
+  // The default is the one that claims nothing, and both ways of not knowing
+  // land on it: a count that is not a count, and a status this table has no
+  // row for. "任务尚未完成" would be a guess in either case -- a missing
+  // count field arrives on succeeded jobs too.
+  let cell = { text: "—", title: "问题数未知" };
+  if (n > 0) cell = { text: n + " 个问题", title: "" };
+  else if (counted && Object.prototype.hasOwnProperty.call(zero, status)) cell = zero[status];
+  return (
+    "<td" + (cell.title ? ' title="' + escHtml(cell.title) + '"' : "") +
+    ">" + escHtml(cell.text) + "</td>"
+  );
+}
+
+/**
  * Render the jobs table from the real `GET /api/jobs` DTO:
  * `ReviewJob` minus `logs` (the list does not ship it) plus the derived
  * `pullRequest` ({number,title,url} | null) and `findingsCount`.
  * `opts` = { canWrite: boolean, now: number }.
+ *
+ * The status and findings cells get their wording from jobStatusLabel and
+ * jobFindingsCell: the row template below holds no status or findings
+ * literal of its own.
  */
 function jobsTableHtml(jobs, opts) {
   const o = opts || {};
@@ -157,7 +235,6 @@ function jobsTableHtml(jobs, opts) {
       // to the job id rather than rendering "#undefined" / "#?".
       const pr = j.pullRequest;
       const prText = pr ? "#" + escHtml(pr.number) + " " + escHtml(pr.title) : escHtml(j.id);
-      const n = Number(j.findingsCount) || 0;
       const created = escHtml(relTime(j.createdAt, now));
       const createdTitle = escHtml(j.createdAt == null ? "" : j.createdAt);
       const errText =
@@ -166,9 +243,9 @@ function jobsTableHtml(jobs, opts) {
         '<tr class="clickable" data-job="' + escHtml(j.id) + '">' +
         '<td class="clip" title="' + prText + '">' + prText + "</td>" +
         "<td>" + escHtml(j.engine) + "</td>" +
-        '<td><span class="status ' + escHtml(j.status) + '">' + escHtml(j.status) + "</span></td>" +
+        '<td><span class="status ' + escHtml(j.status) + '">' + escHtml(jobStatusLabel(j.status)) + "</span></td>" +
         '<td><div class="bar"><i style="width:' + (Number(j.progress) || 0) + '%"></i></div></td>' +
-        "<td>" + n + " 个问题</td>" +
+        jobFindingsCell(j.status, j.findingsCount) +
         '<td class="muted" title="' + createdTitle + '">' + created + "</td>" +
         '<td class="clip muted" title="' + errText + '">' + errText + "</td>" +
         "</tr>"
@@ -833,6 +910,8 @@ export const INLINE_RENDER_FNS = [
   redactJobError,
   redactJobLogs,
   relTime,
+  jobStatusLabel,
+  jobFindingsCell,
   jobsTableHtml,
   jobErrorHtml,
   jobLogsHtml,
@@ -859,6 +938,8 @@ export {
   redactJobError,
   redactJobLogs,
   relTime,
+  jobStatusLabel,
+  jobFindingsCell,
   jobsTableHtml,
   jobErrorHtml,
   jobLogsHtml,

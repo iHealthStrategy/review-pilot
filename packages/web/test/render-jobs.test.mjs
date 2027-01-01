@@ -13,6 +13,8 @@ import {
   jobsBackoffMs,
   errorBarKind,
   jobDetailErrorText,
+  jobFindingsCell,
+  jobStatusLabel,
   jobsErrorBarHtml,
   jobsErrorText,
   jobsTableHtml,
@@ -29,6 +31,7 @@ import {
 import { ERROR_BAR_KINDS, diffSets, parseClosedTable, registryKinds, subOnce, viaErrorTextKinds } from "./error-bar-registry.mjs";
 import {
   JOBS,
+  JOBS_EDGE,
   JOB_WITH_CREDS,
   LONG_ERROR,
   MULTILINE_ERROR,
@@ -56,6 +59,167 @@ test("jobs table renders the real ReviewJob DTO: PR summary and true finding cou
   assert.doesNotMatch(html, /0 个问题/, "no job in the fixture has zero findings");
   assert.doesNotMatch(html, /#\?/, "never renders the '#?' placeholder");
   assert.doesNotMatch(html, /#undefined/, "never renders '#undefined'");
+});
+
+// ---------------------------------------------------------------------------
+// jobStatusLabel / jobFindingsCell — the two cells this round reworded.
+// ---------------------------------------------------------------------------
+
+test("jobStatusLabel: the four JobStatus values, and the class stays English", () => {
+  // Hand-written, not derived from the table under test.
+  assert.equal(jobStatusLabel("pending"), "排队中");
+  assert.equal(jobStatusLabel("running"), "⏳ 运行中");
+  assert.equal(jobStatusLabel("succeeded"), "已完成");
+  assert.equal(jobStatusLabel("failed"), "失败");
+
+  // Only `running` carries an icon: it is worded to the byte the way the
+  // #schedules table beside it words the same state. The other three do not.
+  assert.ok(jobStatusLabel("running").startsWith("⏳"));
+  for (const s of ["pending", "succeeded", "failed"]) {
+    assert.doesNotMatch(jobStatusLabel(s), /⏳/, s + " carries no icon");
+  }
+
+  // The pill's class is what the stylesheet selects on, so it must stay the
+  // raw English value; only the text the reader sees is translated.
+  const html = render();
+  assert.ok(html.includes('<span class="status succeeded">已完成</span>'));
+  assert.ok(html.includes('<span class="status failed">失败</span>'));
+  assert.ok(html.includes('<span class="status pending">排队中</span>'));
+  assert.doesNotMatch(html, /class="status 已完成"/, "the class is never translated");
+});
+
+test("jobStatusLabel: a prototype key is a value, not a function off the prototype", () => {
+  // hasOwnProperty.call, not `table[s] || s`: with a bare subscript these two
+  // would pick Object.prototype.constructor / .toString, and escHtml(fn) puts
+  // a screenful of source in the cell. Swap the lookup for `table[s] || s`
+  // and this test goes red.
+  assert.equal(jobStatusLabel("constructor"), "constructor");
+  assert.equal(jobStatusLabel("toString"), "toString");
+  assert.equal(jobStatusLabel("queued"), "queued", "an unknown status falls through");
+  const html = render([{ ...JOBS[0], status: "constructor" }]);
+  assert.ok(html.includes('<span class="status constructor">constructor</span>'));
+  assert.doesNotMatch(html, /native code/);
+  assert.doesNotMatch(html, /Object\.prototype/);
+});
+
+test("jobFindingsCell: the whole matrix, four statuses plus an unknown one", () => {
+  // One deepEqual rather than fourteen assert.equal: node:test stops a test at
+  // its first failing assertion, so a sequence of fourteen would only ever
+  // prove the first one discriminates. Here every cell is evaluated and every
+  // mismatch shows up in the diff. Expectations are hand-written.
+  const cases = [
+    ["pending", 2],
+    ["pending", 0],
+    ["pending", undefined],
+    ["running", 2],
+    ["running", 0],
+    ["running", undefined],
+    ["succeeded", 2],
+    ["succeeded", 0],
+    ["succeeded", undefined],
+    ["failed", 2],
+    ["failed", 0],
+    ["failed", undefined],
+    // A status the table has no row for: a trustworthy zero still claims
+    // nothing, and a real count still wins over the unknown status.
+    ["queued", 0],
+    ["queued", 2],
+  ];
+  const want = [
+    ["pending", 2, "<td>2 个问题</td>"],
+    ["pending", 0, '<td title="任务尚未完成,问题数待统计">—</td>'],
+    ["pending", undefined, '<td title="问题数未知">—</td>'],
+    ["running", 2, "<td>2 个问题</td>"],
+    ["running", 0, '<td title="任务尚未完成,问题数待统计">—</td>'],
+    ["running", undefined, '<td title="问题数未知">—</td>'],
+    ["succeeded", 2, "<td>2 个问题</td>"],
+    ["succeeded", 0, "<td>无问题</td>"],
+    ["succeeded", undefined, '<td title="问题数未知">—</td>'],
+    ["failed", 2, "<td>2 个问题</td>"],
+    ["failed", 0, '<td title="任务失败,未产出问题清单">—</td>'],
+    ["failed", undefined, '<td title="问题数未知">—</td>'],
+    ["queued", 0, '<td title="问题数未知">—</td>'],
+    ["queued", 2, "<td>2 个问题</td>"],
+  ];
+  assert.deepEqual(
+    cases.map(([st, raw]) => [st, raw, jobFindingsCell(st, raw)]),
+    want,
+  );
+});
+
+test("jobFindingsCell: a failed job with real findings still shows them", () => {
+  // The red line. The branch is `n > 0`, never `status !== "succeeded"`:
+  // job_8 in the fixture is a failed job that did produce one finding, and
+  // the status-based version would swallow it.
+  assert.equal(JOBS[1].status, "failed", "premise: the fixture's job_8 failed");
+  assert.equal(JOBS[1].findingsCount, 1, "premise: and it still found one thing");
+  const html = render([JOBS[1]]);
+  assert.ok(html.includes("<td>1 个问题</td>"), "the partial result survives");
+  assert.doesNotMatch(html, /—/);
+});
+
+test("jobFindingsCell: every way of not being a count lands on 问题数未知", () => {
+  // Number("") / Number(null) / Number([]) / Number(false) are all a finite 0,
+  // so `Number.isFinite(Number(raw))` would accept exactly what this is meant
+  // to reject — swap the check for that and this test goes red.
+  const notCounts = ["0", null, NaN, [], false, "", undefined];
+  assert.deepEqual(
+    notCounts.map((raw) => jobFindingsCell("succeeded", raw)),
+    notCounts.map(() => '<td title="问题数未知">—</td>'),
+  );
+  // A real zero on the same status is a different sentence — this is what
+  // makes the line above an assertion about trust, not about the status.
+  assert.equal(jobFindingsCell("succeeded", 0), "<td>无问题</td>");
+});
+
+test("jobFindingsCell: the raw field never reaches the cell", () => {
+  const html = render([{ ...JOBS[0], findingsCount: '<img src=x onerror=alert(1)>' }]);
+  assert.ok(html.includes('<td title="问题数未知">—</td>'));
+  assert.doesNotMatch(html, /<img/, "the raw value is not what gets printed");
+  assert.doesNotMatch(html, /onerror/);
+});
+
+test("the jobs row wires jobFindingsCell's two arguments the right way round", () => {
+  // Calling it as (findingsCount, status) would read a count off the status
+  // string and a status off the number; both land on 问题数未知, so the direct
+  // tests above cannot see it. Only a render can.
+  const html = render([{ ...JOBS[0], status: "succeeded", findingsCount: 0 }]);
+  assert.ok(html.includes("<td>无问题</td>"), "succeeded + a real zero reads 无问题");
+});
+
+test("the rewording is byte-for-byte invertible back to the pre-change table", async () => {
+  // 这条对拍是 A 的守护,不是 B 的。
+  //
+  // A 这一侧是双射:S1-S4 每条 needle 都把 class 和可见文本绑在一起,label 换了
+  // 或 class 跟着中文化了,needle 就一次都命不中,计数断言当场红。
+  //
+  // B 这一侧不是:F1/F2/F3/F4 四条都还原成同一个 <td>0 个问题</td>,所以把 B 的
+  // 四个零计数分支互相对调,逆变换之后的字节完全相同,这条用例一声不吭。B 的守护
+  // 是上面那条 14 格矩阵用例,别把这一条读成 B 的。
+  //
+  // (F2=2 而 F3=F4=1,所以某些对调碰巧会让计数对不上——那是这批语料的巧合,不是
+  //  这条检查的性质,换一批语料就没了。不要依赖它。)
+  const before = await readFile(resolve(root, "test/fixtures/jobs-table-before.html"), "utf8");
+  const opts = { canWrite: true, now: NOW };
+  const after =
+    jobsTableHtml([], opts) + "\n" + jobsTableHtml([...JOBS, ...JOBS_EDGE], opts) + "\n";
+  // [needle in the new output, what it was before, how many times it occurs]
+  const rules = [
+    ['<td><span class="status pending">排队中</span></td>', '<td><span class="status pending">pending</span></td>', 2],
+    ['<td><span class="status running">⏳ 运行中</span></td>', '<td><span class="status running">running</span></td>', 2],
+    ['<td><span class="status succeeded">已完成</span></td>', '<td><span class="status succeeded">succeeded</span></td>', 3],
+    ['<td><span class="status failed">失败</span></td>', '<td><span class="status failed">failed</span></td>', 2],
+    ["<td>无问题</td>", "<td>0 个问题</td>", 1],
+    ['<td title="任务尚未完成,问题数待统计">—</td>', "<td>0 个问题</td>", 2],
+    ['<td title="任务失败,未产出问题清单">—</td>', "<td>0 个问题</td>", 1],
+    ['<td title="问题数未知">—</td>', "<td>0 个问题</td>", 1],
+  ];
+  let inverted = after;
+  for (const [needle, was, times] of rules) {
+    assert.equal(count(inverted, needle), times, "occurrences of " + needle);
+    inverted = inverted.replaceAll(needle, was);
+  }
+  assert.equal(inverted, before, "everything outside the two cells is untouched");
 });
 
 test("a job whose PR is gone falls back to the job id", () => {

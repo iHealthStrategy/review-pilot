@@ -30,7 +30,7 @@
 export const MAIN_PROBE = `
 (async () => {
   const CFG = window.__RP_PROBE_CFG__;
-  const out = { j1: {}, j2: {}, j3: {} };
+  const out = { j1: {}, j2: {}, j3: {}, j4: {} };
   const until = async (pred, ms, what) => {
     const t0 = Date.now();
     for (;;) {
@@ -66,6 +66,24 @@ export const MAIN_PROBE = `
     out.j3.titleAttr = cell.getAttribute("title");
     out.j3.found = true;
   } catch (e) { out.j3.error = String((e && e.message) || e); }
+
+  // ---- J4: the two cells this round reworded, in a real browser ----
+  // Scoped to the row, never the document: "个问题" also appears in the scan
+  // result modal and in two places under #usage. This is also the only place
+  // that can show jobStatusLabel / jobFindingsCell really are inlined: miss
+  // either registration and jobsTableHtml throws a ReferenceError here, the
+  // table never renders, and the wait below times out.
+  try {
+    await until(() => document.querySelector(rowSel), 8000, "jobs row");
+    const st = document.querySelector(rowSel + " td:nth-child(3)");
+    const fi = document.querySelector(rowSel + " td:nth-child(5)");
+    if (!st || !fi) throw new Error("no status/findings cell in the jobs row");
+    out.j4.statusText = st.textContent;
+    out.j4.statusClass = st.firstElementChild ? st.firstElementChild.className : null;
+    out.j4.findingsText = fi.textContent;
+    out.j4.findingsTitle = fi.getAttribute("title");
+    out.j4.found = true;
+  } catch (e) { out.j4.error = String((e && e.message) || e); }
 
   // ---- J2: switching accounts drops the cached skill token ----
   try {

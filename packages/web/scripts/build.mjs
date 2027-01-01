@@ -878,7 +878,7 @@ const html = `<!doctype html>
         const retry = (job.status === "failed" && canWrite()) ? \`<button id="retry">重试任务</button>\` : "";
         el.innerHTML =
           \`<h2>任务 \${esc(job.id)} \${retry}</h2>\` +
-          \`<p class="muted">引擎 \${esc(job.engine)} · 状态 \${esc(job.status)} · 进度 \${Number(job.progress)||0}%\${jobErrorHtml(job.error)}</p>\` +
+          \`<p class="muted">引擎 \${esc(job.engine)} · 状态 \${esc(jobStatusLabel(job.status))} · 进度 \${Number(job.progress)||0}%\${jobErrorHtml(job.error)}</p>\` +
           \`<h3>问题(\${(job.findings||[]).length})</h3><ul>\${findings || "<li class='muted'>无</li>"}</ul>\` +
           \`<h3>日志</h3><pre>\${jobLogsHtml(job.logs)}</pre>\`;
         const rb = document.getElementById("retry");

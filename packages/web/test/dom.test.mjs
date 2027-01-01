@@ -211,6 +211,32 @@ test("a failed job's error text is rendered as text, not as markup", async (t) =
   assert.equal(j1.titleAttr, PAYLOAD, "and the tooltip carries the same text, unparsed");
 });
 
+test("the status and findings cells read as Chinese in a real browser", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await getMainRun(gate.chrome);
+
+  assert.equal(r.done, true, `probe did not finish (title=${r.title}, error=${r.error})`);
+  assert.deepEqual(r.unmatched, [], "the page asked for a route the stub server does not serve");
+  const j4 = r.result.j4;
+  assert.equal(j4.error, undefined, `J4 threw in the browser: ${j4.error}`);
+  assert.equal(j4.found, true);
+
+  // MAIN_CFG's one job is failed with findingsCount: 0 — the cell that used
+  // to claim "0 个问题" about code that was never reviewed. Expectations are
+  // hand-written, not taken from jobStatusLabel / jobFindingsCell.
+  assert.equal(j4.statusText, "失败");
+  assert.equal(j4.statusClass, "status failed", "the class stays the raw English status");
+  assert.equal(j4.findingsText, "—");
+  assert.equal(j4.findingsTitle, "任务失败,未产出问题清单");
+
+  // Reaching any of the four lines above at all is the evidence that both new
+  // functions are in INLINE_RENDER_FNS: drop either registration and
+  // jobsTableHtml is a ReferenceError in the browser, no row renders, and J4
+  // reports a timeout instead. The source-level scan in build.test.mjs cannot
+  // show this (t_2c073f8b).
+});
+
 test("a PR title that is markup is rendered as text, not as markup", async (t) => {
   const gate = domGate(t);
   if (!gate) return;

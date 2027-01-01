@@ -238,12 +238,15 @@ test("the embedded app script is syntactically valid JS", async () => {
  * `node --check` syntax test nor the verbatim-inlining loop above can see
  * (that loop only walks the registered ones — it cannot miss what is missing).
  *
- * Two rules, and both are needed. Rule one alone would not catch the most
- * likely slip: build.mjs names jobsTableHtml / jobsErrorBarHtml /
- * jobsErrorText and nothing else, so escHtml, redactCreds, redactJobError,
- * redactJobLogs, relTime and errorBarKind are reached only indirectly —
- * errorBarKind does not appear in build.mjs at all, it is called from the
- * bodies of the two builders.
+ * Two rules, and both are needed, but not in the proportion this comment
+ * used to claim. Measured on this checkout rather than recalled: build.mjs
+ * writes down MOST of the registered names itself — errorBarKind among them,
+ * which the control below says in so many words — and only escHtml,
+ * redactCreds, redactJobError, redactJobLogs, relTime and jobFindingsCell are
+ * reached purely through the body of something already inlined. Those six are
+ * what rule two exists for; rule one cannot see any of them. Recompute rather
+ * than trusting this list, it drifts:
+ *   for (const fn of RJ.INLINE_RENDER_FNS) new RegExp(`\\b${fn.name}\\b`).test(buildSrc)
  *
  * Lifted out of the case below so a mutated copy of the tree can be put
  * through the SAME scan; see the two controls after it. Test-side only — no
@@ -345,6 +348,28 @@ test("negative control: rule two catches a name only another inlined body calls"
   assert.deepEqual(
     await scanMutatedTree("scan_r2", "INLINE_RENDER_FNS = [\n  escHtml,\n", "INLINE_RENDER_FNS = [\n"),
     ["escHtml"],
+  );
+});
+
+test("the two tables that show a running job word it the same", async () => {
+  const buildSrc = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
+  // #schedules renders its own pill from a BOOLEAN (renderSchedules, the
+  // `s.running ?` arm), so it cannot share jobStatusLabel's table -- the input
+  // is not a JobStatus at all. What CAN be held is that the two literals
+  // agree: the two sections are adjacent in one view and the pill carries the
+  // same `.status running` class in both, so one of them drifting is a
+  // visible inconsistency.
+  //
+  // jobStatusLabel("running") on the left is not a same-source expectation:
+  // the thing under test is build.mjs's fixed literal. Drop the hourglass
+  // from the table and this count goes to 0. That the table itself says
+  // "⏳ 运行中" is pinned separately, by a hand-written literal in
+  // render-jobs.test.mjs.
+  const want = '<span class="status running">' + RJ.jobStatusLabel("running") + "</span>";
+  assert.equal(
+    buildSrc.split(want).length - 1,
+    1,
+    "#schedules words ⏳ 运行中 the way jobStatusLabel does",
   );
 });
 

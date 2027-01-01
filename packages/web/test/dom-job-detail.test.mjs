@@ -170,6 +170,19 @@ test("premise: a healthy load really does paint the task panel", async (t) => {
   assert.equal(s.bar, false);
 });
 
+test("the detail panel names the status in Chinese, not in JobStatus", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const s = stageOf(await getRun(gate.chrome), "s0");
+
+  // fakeDetail() is a succeeded job, so the summary line under the title is
+  // the one build.mjs builds with esc(jobStatusLabel(job.status)). Both
+  // halves matter: the first says the new wording arrived, the second says
+  // the raw value is gone rather than printed beside it.
+  assert.match(s.html, /状态 已完成/);
+  assert.doesNotMatch(s.html, /状态 succeeded/);
+});
+
 test("a 500 shows an error bar, and never the blank panel", async (t) => {
   const gate = domGate(t);
   if (!gate) return;
