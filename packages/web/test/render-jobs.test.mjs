@@ -1056,70 +1056,83 @@ test("scan-detail promises NO automatic retry, because refresh() never re-runs i
   assert.doesNotMatch(scanDetailErrorText(new Error("HTTP 403: x for /p")), /重试$/);
 });
 
+/**
+ * The 48 wordings and the four error shapes that produce them.
+ *
+ * Measured against the previous commit rather than asserted from memory: the
+ * same 48 pairs were produced by that commit's render-jobs.mjs and by this
+ * one in a single node process, and all 48 matched. That comparison cannot
+ * live in the suite (it needs a git archive), so its RESULT is pinned here as
+ * a literal table. Hand-written values, not computed ones — jobsErrorText
+ * computing its own expectations would be green whatever it did.
+ *
+ * At module scope, not inside the case below, so the negative control after
+ * it can take the table apart without re-typing all 48 rows. The literals and
+ * their order are exactly what that case used to hold inline; `table` was too
+ * generic a name to live out here.
+ */
+const ERR_TEXT_ERRS = {
+  "5xx": new Error("HTTP 503: x for /api/p"),
+  "4xx": new Error("HTTP 403: forbidden for /api/p"),
+  fmt: new Error("响应格式异常:服务返回的不是 JSON"),
+  net: new Error("Failed to fetch"),
+};
+const ERR_TEXT_TABLE = [
+  ["jobs", "5xx", "任务列表加载失败:服务暂时不可用,稍后自动重试"],
+  ["jobs", "4xx", "任务列表加载失败:HTTP 403: forbidden for /api/p"],
+  ["jobs", "fmt", "任务列表加载失败:服务返回格式异常,稍后自动重试"],
+  ["jobs", "net", "任务列表加载失败:网络连接失败,稍后自动重试"],
+  ["tokens", "5xx", "个人访问令牌加载失败:服务暂时不可用,点「重试」重新加载"],
+  ["tokens", "4xx", "个人访问令牌加载失败:HTTP 403: forbidden for /api/p"],
+  ["tokens", "fmt", "个人访问令牌加载失败:服务返回格式异常,点「重试」重新加载"],
+  ["tokens", "net", "个人访问令牌加载失败:网络连接失败,点「重试」重新加载"],
+  ["project-rules", "5xx", "项目必选规则加载失败:服务暂时不可用,点「重试」重新加载"],
+  ["project-rules", "4xx", "项目必选规则加载失败:HTTP 403: forbidden for /api/p"],
+  ["project-rules", "fmt", "项目必选规则加载失败:服务返回格式异常,点「重试」重新加载"],
+  ["project-rules", "net", "项目必选规则加载失败:网络连接失败,点「重试」重新加载"],
+  ["users", "5xx", "用户列表加载失败:服务暂时不可用,点「重试」重新加载"],
+  ["users", "4xx", "用户列表加载失败:HTTP 403: forbidden for /api/p"],
+  ["users", "fmt", "用户列表加载失败:服务返回格式异常,点「重试」重新加载"],
+  ["users", "net", "用户列表加载失败:网络连接失败,点「重试」重新加载"],
+  ["schedules", "5xx", "定时扫描列表加载失败:服务暂时不可用,稍后自动重试"],
+  ["schedules", "4xx", "定时扫描列表加载失败:HTTP 403: forbidden for /api/p"],
+  ["schedules", "fmt", "定时扫描列表加载失败:服务返回格式异常,稍后自动重试"],
+  ["schedules", "net", "定时扫描列表加载失败:网络连接失败,稍后自动重试"],
+  ["usage-tokens", "5xx", "服务端任务 Token 消耗加载失败:服务暂时不可用,点「重试」重新加载"],
+  ["usage-tokens", "4xx", "服务端任务 Token 消耗加载失败:HTTP 403: forbidden for /api/p"],
+  ["usage-tokens", "fmt", "服务端任务 Token 消耗加载失败:服务返回格式异常,点「重试」重新加载"],
+  ["usage-tokens", "net", "服务端任务 Token 消耗加载失败:网络连接失败,点「重试」重新加载"],
+  ["usage-skill", "5xx", "评审用量加载失败:服务暂时不可用,点「重试」重新加载"],
+  ["usage-skill", "4xx", "评审用量加载失败:HTTP 403: forbidden for /api/p"],
+  ["usage-skill", "fmt", "评审用量加载失败:服务返回格式异常,点「重试」重新加载"],
+  ["usage-skill", "net", "评审用量加载失败:网络连接失败,点「重试」重新加载"],
+  ["usage-projects", "5xx", "项目问题汇总加载失败:服务暂时不可用,点「重试」重新加载"],
+  ["usage-projects", "4xx", "项目问题汇总加载失败:HTTP 403: forbidden for /api/p"],
+  ["usage-projects", "fmt", "项目问题汇总加载失败:服务返回格式异常,点「重试」重新加载"],
+  ["usage-projects", "net", "项目问题汇总加载失败:网络连接失败,点「重试」重新加载"],
+  ["usage-runs", "5xx", "运行明细加载失败:服务暂时不可用,点「重试」重新加载"],
+  ["usage-runs", "4xx", "运行明细加载失败:HTTP 403: forbidden for /api/p"],
+  ["usage-runs", "fmt", "运行明细加载失败:服务返回格式异常,点「重试」重新加载"],
+  ["usage-runs", "net", "运行明细加载失败:网络连接失败,点「重试」重新加载"],
+  ["rulesets-mine", "5xx", "我的规则集加载失败:服务暂时不可用,点「重试」重新加载"],
+  ["rulesets-mine", "4xx", "我的规则集加载失败:HTTP 403: forbidden for /api/p"],
+  ["rulesets-mine", "fmt", "我的规则集加载失败:服务返回格式异常,点「重试」重新加载"],
+  ["rulesets-mine", "net", "我的规则集加载失败:网络连接失败,点「重试」重新加载"],
+  ["rulesets-public", "5xx", "社区规则集加载失败:服务暂时不可用,点「重试」重新加载"],
+  ["rulesets-public", "4xx", "社区规则集加载失败:HTTP 403: forbidden for /api/p"],
+  ["rulesets-public", "fmt", "社区规则集加载失败:服务返回格式异常,点「重试」重新加载"],
+  ["rulesets-public", "net", "社区规则集加载失败:网络连接失败,点「重试」重新加载"],
+  ["rulesets-all", "5xx", "全部用户规则集加载失败:服务暂时不可用,点「重试」重新加载"],
+  ["rulesets-all", "4xx", "全部用户规则集加载失败:HTTP 403: forbidden for /api/p"],
+  ["rulesets-all", "fmt", "全部用户规则集加载失败:服务返回格式异常,点「重试」重新加载"],
+  ["rulesets-all", "net", "全部用户规则集加载失败:网络连接失败,点「重试」重新加载"],
+];
+
 test("adding job-detail changed no other section's wording, all twelve, all four branches", () => {
-  // Measured against the previous commit rather than asserted from memory:
-  // the same 48 pairs were produced by HEAD's render-jobs.mjs and by this one
-  // in a single node process, and all 48 matched. That comparison cannot live
-  // in the suite (it needs a git archive), so its RESULT is pinned here as a
-  // literal table. Hand-written values, not computed ones — jobsErrorText
-  // computing its own expectations would be green whatever it did.
-  const ERRS = {
-    "5xx": new Error("HTTP 503: x for /api/p"),
-    "4xx": new Error("HTTP 403: forbidden for /api/p"),
-    fmt: new Error("响应格式异常:服务返回的不是 JSON"),
-    net: new Error("Failed to fetch"),
-  };
-  const table = [
-    ["jobs", "5xx", "任务列表加载失败:服务暂时不可用,稍后自动重试"],
-    ["jobs", "4xx", "任务列表加载失败:HTTP 403: forbidden for /api/p"],
-    ["jobs", "fmt", "任务列表加载失败:服务返回格式异常,稍后自动重试"],
-    ["jobs", "net", "任务列表加载失败:网络连接失败,稍后自动重试"],
-    ["tokens", "5xx", "个人访问令牌加载失败:服务暂时不可用,点「重试」重新加载"],
-    ["tokens", "4xx", "个人访问令牌加载失败:HTTP 403: forbidden for /api/p"],
-    ["tokens", "fmt", "个人访问令牌加载失败:服务返回格式异常,点「重试」重新加载"],
-    ["tokens", "net", "个人访问令牌加载失败:网络连接失败,点「重试」重新加载"],
-    ["project-rules", "5xx", "项目必选规则加载失败:服务暂时不可用,点「重试」重新加载"],
-    ["project-rules", "4xx", "项目必选规则加载失败:HTTP 403: forbidden for /api/p"],
-    ["project-rules", "fmt", "项目必选规则加载失败:服务返回格式异常,点「重试」重新加载"],
-    ["project-rules", "net", "项目必选规则加载失败:网络连接失败,点「重试」重新加载"],
-    ["users", "5xx", "用户列表加载失败:服务暂时不可用,点「重试」重新加载"],
-    ["users", "4xx", "用户列表加载失败:HTTP 403: forbidden for /api/p"],
-    ["users", "fmt", "用户列表加载失败:服务返回格式异常,点「重试」重新加载"],
-    ["users", "net", "用户列表加载失败:网络连接失败,点「重试」重新加载"],
-    ["schedules", "5xx", "定时扫描列表加载失败:服务暂时不可用,稍后自动重试"],
-    ["schedules", "4xx", "定时扫描列表加载失败:HTTP 403: forbidden for /api/p"],
-    ["schedules", "fmt", "定时扫描列表加载失败:服务返回格式异常,稍后自动重试"],
-    ["schedules", "net", "定时扫描列表加载失败:网络连接失败,稍后自动重试"],
-    ["usage-tokens", "5xx", "服务端任务 Token 消耗加载失败:服务暂时不可用,点「重试」重新加载"],
-    ["usage-tokens", "4xx", "服务端任务 Token 消耗加载失败:HTTP 403: forbidden for /api/p"],
-    ["usage-tokens", "fmt", "服务端任务 Token 消耗加载失败:服务返回格式异常,点「重试」重新加载"],
-    ["usage-tokens", "net", "服务端任务 Token 消耗加载失败:网络连接失败,点「重试」重新加载"],
-    ["usage-skill", "5xx", "评审用量加载失败:服务暂时不可用,点「重试」重新加载"],
-    ["usage-skill", "4xx", "评审用量加载失败:HTTP 403: forbidden for /api/p"],
-    ["usage-skill", "fmt", "评审用量加载失败:服务返回格式异常,点「重试」重新加载"],
-    ["usage-skill", "net", "评审用量加载失败:网络连接失败,点「重试」重新加载"],
-    ["usage-projects", "5xx", "项目问题汇总加载失败:服务暂时不可用,点「重试」重新加载"],
-    ["usage-projects", "4xx", "项目问题汇总加载失败:HTTP 403: forbidden for /api/p"],
-    ["usage-projects", "fmt", "项目问题汇总加载失败:服务返回格式异常,点「重试」重新加载"],
-    ["usage-projects", "net", "项目问题汇总加载失败:网络连接失败,点「重试」重新加载"],
-    ["usage-runs", "5xx", "运行明细加载失败:服务暂时不可用,点「重试」重新加载"],
-    ["usage-runs", "4xx", "运行明细加载失败:HTTP 403: forbidden for /api/p"],
-    ["usage-runs", "fmt", "运行明细加载失败:服务返回格式异常,点「重试」重新加载"],
-    ["usage-runs", "net", "运行明细加载失败:网络连接失败,点「重试」重新加载"],
-    ["rulesets-mine", "5xx", "我的规则集加载失败:服务暂时不可用,点「重试」重新加载"],
-    ["rulesets-mine", "4xx", "我的规则集加载失败:HTTP 403: forbidden for /api/p"],
-    ["rulesets-mine", "fmt", "我的规则集加载失败:服务返回格式异常,点「重试」重新加载"],
-    ["rulesets-mine", "net", "我的规则集加载失败:网络连接失败,点「重试」重新加载"],
-    ["rulesets-public", "5xx", "社区规则集加载失败:服务暂时不可用,点「重试」重新加载"],
-    ["rulesets-public", "4xx", "社区规则集加载失败:HTTP 403: forbidden for /api/p"],
-    ["rulesets-public", "fmt", "社区规则集加载失败:服务返回格式异常,点「重试」重新加载"],
-    ["rulesets-public", "net", "社区规则集加载失败:网络连接失败,点「重试」重新加载"],
-    ["rulesets-all", "5xx", "全部用户规则集加载失败:服务暂时不可用,点「重试」重新加载"],
-    ["rulesets-all", "4xx", "全部用户规则集加载失败:HTTP 403: forbidden for /api/p"],
-    ["rulesets-all", "fmt", "全部用户规则集加载失败:服务返回格式异常,点「重试」重新加载"],
-    ["rulesets-all", "net", "全部用户规则集加载失败:网络连接失败,点「重试」重新加载"],
-  ];
-  // job-detail and scan-detail are absent from the table above for one and the
+  // ERR_TEXT_TABLE above is where the 48 wordings live and where their
+  // provenance is written down.
+  //
+  // job-detail and scan-detail are absent from it for one and the
   // same reason: each answers the whole 4xx range from its own fixed strings
   // (see jobDetailErrorText and scanDetailErrorText), so neither is a kind
   // whose wording this table describes.
@@ -1133,12 +1146,12 @@ test("adding job-detail changed no other section's wording, all twelve, all four
   // THOSE from the code under test would leave nothing guarded.
   const roster = viaErrorTextKinds(ERROR_BAR_KINDS);
   assert.equal(
-    table.length,
+    ERR_TEXT_TABLE.length,
     roster.length * 4,
     "every kind the registry routes through jobsErrorText, four branches each",
   );
-  for (const [kind, branch, want] of table) {
-    assert.equal(jobsErrorText(ERRS[branch], kind), want, `${kind}/${branch}`);
+  for (const [kind, branch, want] of ERR_TEXT_TABLE) {
+    assert.equal(jobsErrorText(ERR_TEXT_ERRS[branch], kind), want, `${kind}/${branch}`);
   }
   // What this assertion catches: the table's kind set drifting away from the
   // registry's viaJobsErrorText column while the length and all forty-eight
@@ -1154,10 +1167,43 @@ test("adding job-detail changed no other section's wording, all twelve, all four
   // "jobsErrorText's call sites cover exactly the kinds the registry says go
   // through it" in build.test.mjs.
   assert.deepEqual(
-    [...new Set(table.map((r) => r[0]))].sort(),
+    [...new Set(ERR_TEXT_TABLE.map((r) => r[0]))].sort(),
     roster,
     "the table covers exactly the kinds the registry routes through jobsErrorText",
   );
+});
+
+test("negative control: only the roster assertion sees a kind swapped for a duplicate", () => {
+  // fu_ebafa962. The deepEqual above claims to be the one assertion in this
+  // file that moves when the table's kind set drifts. That was measured once
+  // by hand (swap users' four rows for a second copy of schedules' four ->
+  // 151 pass, 1 fail) and then had no resident control. This is it, done in
+  // memory on a copy: the real table is never touched.
+  const sched = ERR_TEXT_TABLE.filter((r) => r[0] === "schedules");
+  assert.equal(sched.length, 4, "premise: schedules has four rows");
+  assert.equal(
+    ERR_TEXT_TABLE.filter((r) => r[0] === "users").length,
+    4,
+    "premise: users has four rows",
+  );
+  let i = 0;
+  const swapped = ERR_TEXT_TABLE.map((r) => (r[0] === "users" ? sched[i++] : r));
+
+  // The two checks that do NOT move: same length, and every row still agrees
+  // with jobsErrorText. That is the whole point — this edit is invisible to
+  // both of them, which is why the third one has to exist.
+  assert.equal(swapped.length, ERR_TEXT_TABLE.length, "the length is unchanged");
+  for (const [kind, branch, want] of swapped) {
+    assert.equal(jobsErrorText(ERR_TEXT_ERRS[branch], kind), want, `${kind}/${branch}`);
+  }
+
+  // The one that does move, said as a same-shaped difference rather than a
+  // bare notDeepEqual (r_a39133f0): exactly "users" goes missing from the
+  // table's kind set, and nothing new appears.
+  assert.deepEqual(diffSets(viaErrorTextKinds(ERROR_BAR_KINDS), [...new Set(swapped.map((r) => r[0]))]), {
+    onlyInFirst: ["users"],
+    onlyInSecond: [],
+  });
 });
 
 // ---------------------------------------------------------------------------
