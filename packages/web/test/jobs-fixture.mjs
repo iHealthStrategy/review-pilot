@@ -4,8 +4,10 @@
  * shipping it on 2026-12-30; `GET /api/jobs/:id` still does), plus the two
  * derived fields `pullRequest` and `findingsCount`.
  *
- * Every entry has `findingsCount > 0` on purpose, so "the output never says
- * `0 个问题`" is an assertion that can actually fail.
+ * Every entry in `JOBS` has `findingsCount > 0` on purpose, so "the output
+ * never says `0 个问题`" is an assertion that can actually fail. `JOBS_EDGE`
+ * below deliberately does the opposite: it is the only place zero counts and
+ * a missing count field come from.
  */
 export const NOW = Date.parse("2026-01-01T12:00:00.000Z");
 
@@ -47,6 +49,26 @@ export const JOBS = [
     pullRequest: null,
     findingsCount: 2,
   },
+];
+
+/**
+ * The rows `JOBS` deliberately does not have: a trustworthy zero on each of
+ * the four statuses, a succeeded job whose `findingsCount` field never
+ * arrived, and a running job that already has partial results.
+ *
+ * Separate from `JOBS` because `JOBS` is pinned by the "3/1/2 个问题" and "no
+ * job has zero findings" tests; these six are what makes the findings cell's
+ * zero branches reachable at all.
+ */
+export const JOBS_EDGE = [
+  { id: "job_e0", pullRequestId: "pr_e0", engine: "mock", status: "succeeded", attempts: 1, progress: 100, createdAt: "2026-01-01T11:50:00.000Z", pullRequest: { number: 100, title: "clean run", url: "https://x/pr/100" }, findingsCount: 0 },
+  { id: "job_e1", pullRequestId: "pr_e1", engine: "claude-code", status: "running", attempts: 1, progress: 50, createdAt: "2026-01-01T11:58:00.000Z", pullRequest: { number: 101, title: "in flight", url: "https://x/pr/101" }, findingsCount: 0 },
+  { id: "job_e2", pullRequestId: "pr_e2", engine: "mock", status: "pending", attempts: 0, progress: 0, createdAt: "2026-01-01T11:59:00.000Z", pullRequest: { number: 102, title: "queued", url: "https://x/pr/102" }, findingsCount: 0 },
+  { id: "job_e3", pullRequestId: "pr_e3", engine: "codex", status: "failed", attempts: 3, progress: 10, createdAt: "2026-01-01T08:00:00.000Z", pullRequest: { number: 103, title: "broke early", url: "https://x/pr/103" }, findingsCount: 0 },
+  // No `findingsCount` key at all -- and succeeded, which is the combination
+  // that used to print "已完成 / 0 个问题" about code nobody counted.
+  { id: "job_e4", pullRequestId: "pr_e4", engine: "mock", status: "succeeded", attempts: 1, progress: 100, createdAt: "2026-01-01T07:00:00.000Z", pullRequest: { number: 104, title: "no count field", url: "https://x/pr/104" } },
+  { id: "job_e5", pullRequestId: "pr_e5", engine: "claude-code", status: "running", attempts: 1, progress: 70, createdAt: "2026-01-01T11:30:00.000Z", pullRequest: { number: 105, title: "partial results", url: "https://x/pr/105" }, findingsCount: 2 },
 ];
 
 /**
