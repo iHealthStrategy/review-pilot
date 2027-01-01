@@ -98,7 +98,13 @@ test("web build emits a static index.html artifact", async () => {
   assert.match(html, /\/api\/jobs/);
   assert.match(html, /\/api\/schedules/);
   // The jobs list asks for the most recent 50 rather than the whole table.
-  assert.match(html, /\/api\/jobs\?limit=50/);
+  // Both quotes belong to the pattern. Drop the closing one and limit=500
+  // still matches as a prefix -- that is exactly the false green fu_0179be99
+  // reported: the page would promise "the latest 50" while asking for 500,
+  // and nothing here would go red. This case pins the absolute value; the
+  // relationship to JOBS_LIMIT is held further down, by "the jobs request
+  // asks for exactly JOBS_LIMIT rows".
+  assert.match(html, /"\/api\/jobs\?limit=50"/);
   // The jobs table and the error bar in the page are the very functions
   // `render-jobs.test.mjs` exercises — inlined verbatim, not re-typed.
   // Every registered function, not a hand-picked three: a function added to
@@ -351,25 +357,109 @@ test("negative control: rule two catches a name only another inlined body calls"
   );
 });
 
+// ---------------------------------------------------------------------------
+// 「⏳ 运行中」这句话在生产代码里写了两份,谁也替不了谁:
+//   A 侧 src/render-jobs.mjs 的 jobStatusLabel 闭表,输入是 JobStatus 枚举;
+//   B 侧 scripts/build.mjs 的 renderSchedules,`s.running ?` 那一臂,输入是一个
+//       布尔,根本不是 JobStatus。
+// 两处输入形态不同,强行共用一张闭表是错误抽象,所以本仓不合并实现。代价是
+// 「一字不差」没有了结构性保证:改了任一处,另一处不会跟着动,而这两节在同一
+// 个视图里上下相邻、胶囊还挂着同一个 .status running,漂开就是看得见的不一致。
+//
+// **以后要改这句文案,一共三处要一起改:上面两处生产代码,加下面这个常量。**
+// 要把两处收成一处的话,那是另外一件事,单独立项,不在功能轮顺手做。
+//
+// 期望值手写在这里,只写一次。以前这条用例拿 jobStatusLabel("running") 的返回值
+// 去比 build.mjs 的源码 —— 那是同源断言:两侧一起改成同一个错值时它照样全绿
+// (实测过,fail 全落在隔壁 render-jobs.test.mjs 上)。也就是说它的判别力当时
+// 挂在另一个文件的一行手写字面量上,那一行哪天被人动了,这条跨文件断言会静默
+// 退化成恒绿,而没有任何用例会因此变红。现在两侧各自对下面这个常量负责。
+//
+// 拆成两条独立用例而不是一条用例里两条断言:node:test 在用例内遇到第一个失败
+// 断言就终止,合在一条里就只有排在前面的那条能被单独证伪。本文件下面那组
+// JOBS_LIMIT 用例也是这么拆的。
+// ---------------------------------------------------------------------------
+
+// 测试侧的唯一真相。下面两条用例、两条阴性对照的期望值和变异锚点全部由它拼出,
+// 没有第二处写死这个串。
+const RUNNING_PILL = "⏳ 运行中";
+// B 侧在 build.mjs 源码里的原文形状,按上面那个常量拼,不写死整串。
+const runningPillHtml = (text) => '<span class="status running">' + text + "</span>";
+
 test("the two tables that show a running job word it the same", async () => {
-  const buildSrc = await readFile(resolve(root, "scripts/build.mjs"), "utf8");
-  // #schedules renders its own pill from a BOOLEAN (renderSchedules, the
-  // `s.running ?` arm), so it cannot share jobStatusLabel's table -- the input
-  // is not a JobStatus at all. What CAN be held is that the two literals
-  // agree: the two sections are adjacent in one view and the pill carries the
-  // same `.status running` class in both, so one of them drifting is a
-  // visible inconsistency.
-  //
-  // jobStatusLabel("running") on the left is not a same-source expectation:
-  // the thing under test is build.mjs's fixed literal. Drop the hourglass
-  // from the table and this count goes to 0. That the table itself says
-  // "⏳ 运行中" is pinned separately, by a hand-written literal in
-  // render-jobs.test.mjs.
-  const want = '<span class="status running">' + RJ.jobStatusLabel("running") + "</span>";
+  // B 侧:这份字面量在页面内联脚本的模板字符串里,import 不进来,只能读源码。
+  // 先滤掉整行注释再计数:今天全文恰好 1 次,滤不滤结果一样;滤是为了防着将来
+  // 有人把这句话抄进注释,把计数顶成 2、让这条断言假红。
+  const src = stripLineComments(await readFile(resolve(root, "scripts/build.mjs"), "utf8"));
   assert.equal(
-    buildSrc.split(want).length - 1,
+    src.split(runningPillHtml(RUNNING_PILL)).length - 1,
     1,
-    "#schedules words ⏳ 运行中 the way jobStatusLabel does",
+    `#schedules 的运行中胶囊必须一字不差地写成「${RUNNING_PILL}」`,
+  );
+});
+
+test("jobStatusLabel words a running job the way the check above expects", async () => {
+  // A 侧:这一侧可以 import,所以走真实调用而不是读源码。
+  //
+  // 这条和 render-jobs.test.mjs 里那条「四个 JobStatus 值」看着重复,是有意的:
+  // 上面那条跨文件断言的期望值来自本文件的 RUNNING_PILL,所以本文件必须自己把
+  // A 侧也钉在同一个常量上,不能指望隔壁。隔壁那条哪天被删掉或改坏,两侧一起改
+  // 错仍然要在这里变红。
+  assert.equal(
+    RJ.jobStatusLabel("running"),
+    RUNNING_PILL,
+    `jobStatusLabel 必须一字不差地返回「${RUNNING_PILL}」`,
+  );
+});
+
+// 两条常驻内存级阴性对照,守的是上面那两条断言本身有没有判别力。不开浏览器、
+// 不建树:一条在内存里改 build.mjs 的源码文本,一条把改过的 render-jobs.mjs 当
+// data: 模块 import 进来调一次。scripts/build.mjs 与 src/render-jobs.mjs 都不会
+// 被写盘。
+//
+// 为什么要常驻:不常驻就等于把这两条断言的判别力只写在某一轮的报告里,下一轮
+// 重构时没人拦得住它退化成恒绿 —— 这正是上面那段注释讲的、以前真发生过的事。
+// 每条只做一种编辑;断言写成正向等式(变异后出现次数 === 0 / 返回值 === 变异
+// 值),不用 notEqual 那类否定型写法。
+//
+// 变异锚点一律按 RUNNING_PILL 拼,不在这里写死「⏳ 运行中」:这句文案真改了,
+// 改 RUNNING_PILL 一处,这两条对照跟着走。
+
+test("negative control: rewording the #schedules pill alone is caught", async () => {
+  const src = stripLineComments(await readFile(resolve(root, "scripts/build.mjs"), "utf8"));
+  const bad = subOnce(
+    src,
+    runningPillHtml(RUNNING_PILL),
+    runningPillHtml(RUNNING_PILL + "中"),
+  );
+  assert.equal(
+    bad.split(runningPillHtml(RUNNING_PILL)).length - 1,
+    0,
+    "B 侧文案被改动一个字之后,上面那条计数断言必须在这里判否",
+  );
+});
+
+test("negative control: rewording jobStatusLabel's table alone is caught", async () => {
+  // 这一条不滤注释:它不是计数断言,是语义对照 —— 要的是一个除了闭表那一个字
+  // 以外与真模块逐字节相同的副本。render-jobs.mjs 里有大量 HTML 模板字符串,滤
+  // 注释万一删到模板里 trim 后以 // 开头的行,语法照样合法,输出却悄悄变了。
+  // subOnce 本身保证锚点恰好命中一次,不滤也不会误替换。
+  const src = await readFile(resolve(root, "src/render-jobs.mjs"), "utf8");
+  const bad = subOnce(
+    src,
+    'running: "' + RUNNING_PILL + '"',
+    'running: "' + RUNNING_PILL + '中"',
+  );
+  const mutated = await import("data:text/javascript," + encodeURIComponent(bad));
+  assert.equal(
+    mutated.jobStatusLabel("running"),
+    RUNNING_PILL + "中",
+    "前提:变异确实落在闭表的 running 那一行上",
+  );
+  assert.equal(
+    mutated.jobStatusLabel("running") === RUNNING_PILL,
+    false,
+    "A 侧闭表被改动一个字之后,上面那条运行时断言必须在这里判否",
   );
 });
 
@@ -912,13 +1002,20 @@ const readBuild = () => readFile(resolve(root, "scripts/build.mjs"), "utf8");
 // ---------------------------------------------------------------------------
 // 表脚那句「最多显示最近 N 条」和列表真的要了多少条,必须是同一个 N。
 //
-// 50 在生产代码里写了两份:loadJobs 请求串上的字面量(本文件上面那条
-// /\/api\/jobs\?limit=50/ 绝对值断言盯着它),和 JOBS_LIMIT(表脚文案的来源)。
-// 两份各自都对、彼此漂开时,页面会对用户说错话,而两边各自的绝对值断言谁也发
-// 现不了 —— 下面三条守的是两份之间的**关系**,不是它们的值。
+// 50 在生产代码里写了两份:loadJobs 请求串上的字面量(本文件上面那条盯着 dist
+// 产物、带两侧引号的绝对值 assert.match 看着它),和 JOBS_LIMIT(表脚文案的来
+// 源)。两份各自都对、彼此漂开时,页面会对用户说错话,而两边各自的绝对值断言谁
+// 也发现不了 —— 下面这组守的是两份之间的**关系**,不是它们的值。
 //
-// 三条拆成独立用例而不是一条用例里三条断言:node:test 在用例内遇到第一个失败
-// 断言就终止,合在一条里就只有第一条能被单独证伪(r_5032e706)。
+// 「关系」具体怎么守的:把 JOBS_LIMIT 的值从源码里读出来,再要求请求串上连着
+// **两侧引号**恰好是这个值。引号不是装饰。以前写的是
+// src.includes("/api/jobs?limit=" + n),没有右边界,于是把请求串改成 limit=500
+// 而常量留 50 时,limit=50 作为前缀照样命中 —— 实测下来三个测试文件一条都不
+// 红,页面却会对用户说「最近 50 条」而实际要了 500 条(fu_0179be99)。下面四条
+// 对照里的最后一条走的就是这个方向,和它前面那条(只挪常量)互为反方向。
+//
+// 拆成独立用例而不是一条用例里放几条断言:node:test 在用例内遇到第一个失败断言
+// 就终止,合在一条里就只有排在前面的那条能被单独证伪(r_5032e706)。
 // ---------------------------------------------------------------------------
 
 // 从源码里读出所有形如 `const JOBS_LIMIT = <整数>;` 的声明值。故意不在这里断言
@@ -935,6 +1032,12 @@ const JOBS_CALL =
 // 1 次」——那种失败读起来像设施坏了,不像「有人动了上限」。
 const jobsLimitDecl = (v) => "const JOBS_LIMIT = " + v + ";";
 
+// 请求串在源码里的原文,按值拼,**两侧引号是判据的一部分**:没有右边界的话,
+// limit=50 会作为 limit=500 的前缀照样命中,常量留 50 而 URL 被拉长就成了假绿
+// (fu_0179be99)。下面的关系断言和两条方向相反的对照共用这一个表达式,改判据
+// 只改这一处。
+const jobsUrl = (v) => '"/api/jobs?limit=' + v + '"';
+
 test("JOBS_LIMIT is declared exactly once, as a bare integer", async () => {
   const src = stripLineComments(await readBuild());
   // 解析不到就是失败,不静默跳过(r_b2dd4c5f):这个数字是下面两条的前提,
@@ -947,7 +1050,7 @@ test("the jobs request asks for exactly JOBS_LIMIT rows", async () => {
   const [n] = jobsLimitValues(src);
   assert.ok(n !== undefined, "读不出 JOBS_LIMIT,这一条无从判断");
   assert.ok(
-    src.includes("/api/jobs?limit=" + n),
+    src.includes(jobsUrl(n)),
     `表脚会说「最多显示最近 ${n} 条」,请求串却不是 limit=${n}`,
   );
 });
@@ -982,7 +1085,22 @@ test("negative control: moving JOBS_LIMIT alone breaks the request/footer match"
   const bad = subOnce(src, jobsLimitDecl(n), jobsLimitDecl(n + 1));
   const [m] = jobsLimitValues(bad);
   assert.equal(m, n + 1, "前提:变异确实落在声明上");
-  assert.equal(bad.includes("/api/jobs?limit=" + m), false, "一致性检查必须在这里判否");
+  assert.equal(bad.includes(jobsUrl(m)), false, "一致性检查必须在这里判否");
+});
+
+test("negative control: stretching the jobs URL alone breaks the request/footer match", async () => {
+  const src = stripLineComments(await readBuild());
+  const [n] = jobsLimitValues(src);
+  // 和上面那条方向相反:常量一个字不动,只把请求串后面再加一位数字。真发生过的
+  // 改法就是这个方向 —— 把 limit=50 改成 limit=500 而忘了挪常量。
+  const bad = subOnce(src, jobsUrl(n), jobsUrl(String(n) + "0"));
+  assert.equal(jobsLimitValues(bad)[0], n, "前提:常量没被动过,这一编辑只落在 URL 上");
+  assert.equal(
+    bad.includes("/api/jobs?limit=" + n),
+    true,
+    "前提:没有右边界的老写法在这里会假绿 —— 这条对照存在的全部理由",
+  );
+  assert.equal(bad.includes(jobsUrl(n)), false, "带右边界的一致性检查必须在这里判否");
 });
 
 test("negative control: a number literal at the call site is not the constant", async () => {
