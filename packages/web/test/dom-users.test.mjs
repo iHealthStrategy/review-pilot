@@ -41,6 +41,15 @@ const BAR_PREFIX = "用户列表加载失败:";
 // Positive claims about the user list that no failure wording may make.
 const LIES = ["没有用户", "暂无用户", "一个都没有", "还没有"];
 
+// authentik 说明的第 1 句分两档:成功态说「此处只读」—— 指的是表里那一列只读
+// 的角色单元格;失败态表被错误条替换掉,那半句没有指代对象,换成一句讲这个页面
+// 本身的话。第 2 句两态都成立,原文不动。
+const NOTE_OK_TAIL = "此处只读。";
+const NOTE_ERR_TAIL = "不在这个页面上改。";
+const NOTE_SECOND = "请在 authentik 中调整用户所属的组。";
+const NOTE_FULL_OK =
+  "角色由身份提供方(authentik)按用户组统一管理,此处只读。请在 authentik 中调整用户所属的组。";
+
 const trees = [];
 after(async () => {
   for (const tr of trees) await tr.cleanup().catch(() => {});
@@ -176,12 +185,23 @@ test("with IdP-managed roles the note survives the failure, above the bar", asyn
   assert.equal(s.bar, true);
   assert.equal(s.barText, BAR_5XX);
   assert.equal(s.table, false, "the bar replaced the table, not the container");
+  // V2.2 第 1 句换档:表没了,「此处只读」没有指代对象,所以它不许再出现;
+  // 换上的那半句讲的是这个页面不接受改角色,与表在不在无关。第 2 句原样留着
+  // —— 读者没有表照样能照做,那正是 r_81b26342 情形三保留它的理由。
+  assert.ok(s.noteText.includes(NOTE_ERR_TAIL), s.noteText);
+  assert.ok(!s.noteText.includes(NOTE_OK_TAIL), "a caption for a column that is not rendered");
+  assert.ok(s.noteText.includes(NOTE_SECOND), s.noteText);
+  // V2.3 换档之后它仍然不替用户列表表态:列表取没取到,这一段一个字都不说。
+  for (const lie of LIES) assert.ok(s.noteText.indexOf(lie) < 0, `${s.noteText} claims ${lie}`);
   // In this configuration the role cell is read-only anyway; the healthy stage
   // confirms the run really is in the IdP-managed shape.
   const healthy = stageOf(r, "s1");
   assert.equal(healthy.selects, 0, "premise: IdP-managed roles render read-only");
   assert.equal(healthy.note, true);
   assert.equal(healthy.rows, 2);
+  // V2.1 成功态的那一段逐字不变,整句比对而不是 includes:片段比对挡不住在
+  // 开头或结尾多接一句话。
+  assert.equal(healthy.noteText, NOTE_FULL_OK, healthy.noteText);
 });
 
 // ---------------------------------------------------------------------------
@@ -538,4 +558,40 @@ test("negative control: writing the bar's wording as innerHTML executes the 403 
   const s = r.result.s4;
   assert.equal(s.error, undefined, `s4 threw: ${s.error}`);
   assert.ok(s.probeEls >= 1, "the server's wording really does become an element");
+});
+
+/**
+ * M8: NOTE_HEAD_ERR goes back to carrying NOTE_HEAD_OK's text — one edit, the
+ * string literal and nothing else. The failure state then tells the reader the
+ * role is read-only "此处", pointing at a column that the bar replaced.
+ *
+ * Needs its own boot with rolesManagedExternally:true, same as the positive
+ * case above: rolesManagedExt is read once, at boot, from /api/auth/me.
+ */
+const M8 = {
+  file: (tree) => tree.buildMjs,
+  needle: "角色由身份提供方(authentik)按用户组统一管理,不在这个页面上改。",
+  replacement: "角色由身份提供方(authentik)按用户组统一管理,此处只读。",
+};
+
+test("negative control: the read-only caption back on the failure state points at no column", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await runScenario(gate.chrome, "us_m8", M8, {
+    "/api/auth/me": () => ({
+      user: { id: "u_probe", handle: "probe-admin", name: "Probe Admin", role: "admin" },
+      rolesManagedExternally: true,
+    }),
+  });
+
+  assert.equal(r.done, true, `the control's own run must finish too (title=${r.title}, error=${r.error})`);
+  const s = stageOf(r, "s3");
+  assert.equal(s.error, undefined, `s3 threw: ${s.error}`);
+  assert.equal(s.note, true, "premise: the note is rendered in this configuration");
+  assert.equal(s.table, false, "premise: and the table really is gone");
+  // Both tiers collapse to one, and it is the wrong one for this state.
+  assert.ok(s.noteText.includes(NOTE_OK_TAIL), "the failure state says 此处只读 again");
+  assert.ok(!s.noteText.includes(NOTE_ERR_TAIL), "and the rewritten half is gone");
+  // The healthy state is untouched: that is what makes this one edit, not two.
+  assert.equal(stageOf(r, "s1").noteText, NOTE_FULL_OK, "s1 still reads the same");
 });

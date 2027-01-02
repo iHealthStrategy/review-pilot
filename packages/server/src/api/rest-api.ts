@@ -47,6 +47,7 @@ import type { SkillFinding } from "../domain/entities.js";
 import { normalizeProjectKey, skillIsOutdated, slugify } from "../skill/review-skill.js";
 import type { ReviewRule, ReviewRuleset, RulesetVisibility } from "../domain/entities.js";
 import { RULE_LOAD_POLICY } from "../domain/entities.js";
+import { redactCreds } from "../review/git-safety.js";
 import { applyRuleHits, rankLayered, rankRules, type RuleLayer } from "../review/rule-ranking.js";
 import type { UpdateRulesetPatch } from "../persistence/repository.js";
 import { type EnvAdmin, ENV_ADMIN_ID, envAdminFrom } from "../auth/env-admin.js";
@@ -1590,11 +1591,11 @@ const ROUTES: Route[] = [
 
       // `?limit=N` means "the most recent N", the same semantics and the same
       // comparison as `mcp/mcp-server.ts`. Absent (or empty, matching how
-      // `status` above is treated) means no sort and no truncation, so the
-      // response stays byte-identical to before apart from the two fields
-      // appended below. Sorting/truncating deliberately does not sink into the
-      // repository: `worker/worker.ts` and `trigger/trigger-service.ts` rely on
-      // getting the full, unsorted list.
+      // `status` above is treated) means no sort and no truncation: the array's
+      // order and membership are what they have always been. The per-job
+      // payload is not — `logs` is dropped below. Sorting/truncating
+      // deliberately does not sink into the repository: `worker/worker.ts` and
+      // `trigger/trigger-service.ts` rely on getting the full, unsorted list.
       const rawLimit = query.get("limit");
       let page = jobs;
       if (rawLimit !== null && rawLimit !== "") {
@@ -1626,9 +1627,15 @@ const ROUTES: Route[] = [
           );
         }
         const findingsCount = (await repo.listFindings(job.id)).length;
-        // Appended last, so deleting the two keys restores the previous
-        // key order exactly.
-        out.push({ ...job, pullRequest: prCache.get(job.pullRequestId) ?? null, findingsCount });
+        // Drop the append-only execution log from the list; `GET /api/jobs/:id`
+        // returns it in full. Same treatment the schedules list below gives
+        // `lastScan`. Rest-destructuring keeps the surviving keys in their
+        // original relative order, so a row here is the pre-change row minus
+        // `logs` — `test/jobs-list-baseline.ts` pins exactly that equality.
+        const { logs: _omit, ...rest } = job;
+        // `pullRequest`/`findingsCount` appended last, so deleting those two
+        // keys gets the ReviewJob fields back in their original order.
+        out.push({ ...rest, pullRequest: prCache.get(job.pullRequestId) ?? null, findingsCount });
       }
       return ok(out);
     },
@@ -1878,9 +1885,10 @@ function readBody(req: IncomingMessage): Promise<string> {
 
 /**
  * REST API for the Jenkins-like Web UI. Read paths expose projects, repos,
- * jobs (with progress/logs) and findings; write paths configure projects and
- * repos. Platform credentials remain env-configured (see config layer), not
- * stored per-project, so nothing secret is returned here.
+ * jobs (the list carries progress; only the single-job view carries logs) and
+ * findings; write paths configure projects and repos. Platform credentials
+ * remain env-configured (see config layer), not stored per-project, so nothing
+ * secret is returned here.
  */
 export interface ApiOptions {
   /**
@@ -1983,7 +1991,20 @@ export function createApiHandler(repo: Repository, options: ApiOptions = {}) {
       else if (err instanceof EntityNotFoundError) send(404, { error: err.message });
       else if (err instanceof ScheduleNotFoundError) send(404, { error: err.message });
       else if (err instanceof SyntaxError) send(400, { error: "invalid JSON body" });
-      else send(500, { error: (err as Error).message });
+      else {
+        // Unclassified: the detail is ours, not the caller's. Echoing a
+        // downstream message here put it on the wire for every consumer —
+        // proxies, devtools, non-web clients — so the body is a fixed string
+        // and the detail stays server-side, the same shape as the OIDC branch
+        // in app.ts. Creds are stripped from the log line too: a stack is the
+        // diagnostic, a token inside it never is, and whether console output
+        // gets collected or persisted is still an open question.
+        console.error(
+          `unhandled error on ${method} ${parsed.pathname}:`,
+          redactCreds((err as Error).stack ?? String(err)),
+        );
+        send(500, { error: "internal server error" });
+      }
     }
   };
 }

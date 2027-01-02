@@ -134,6 +134,78 @@ test("Worker: a check-run failure is non-fatal (review + comment still succeed)"
   assert.ok(job!.logs.some((l) => /check run skipped \(non-fatal\)/.test(l)));
 });
 
+// Credentials injected into a downstream exception, and what the one redaction
+// pass (redactCreds, via redactErrorText) is expected to turn them into. Written
+// out literally on purpose: the expectation must not be computed by the code
+// under test, or a broken redactor would stay green.
+const RAW =
+  "git fetch https://ci-bot:ghp_AAAABBBBCCCCDDDD@github.com/acme/web.git failed: fatal: Authentication failed";
+const REDACTED =
+  "git fetch https://***@github.com/acme/web.git failed: fatal: Authentication failed";
+
+test("Worker: creds in a check-run failure are redacted before the job log", async () => {
+  const repo = new MemoryRepository({ clock: fixedClock(), idGen: seqIdGen() });
+  await repo.init();
+  const { jobIds } = await seed(repo, [7]);
+  const spy = new SpyProvider();
+  spy.createCheckRun = async () => {
+    throw new Error(RAW);
+  };
+  const { worker } = makeWorker(repo, spy, { publishCheckRun: true });
+
+  await worker.runJob(jobIds[0]!);
+  const job = await repo.getReviewJob(jobIds[0]!);
+  const line = job!.logs.find((l) => l.startsWith("check run skipped"));
+  assert.equal(line, "check run skipped (non-fatal): " + REDACTED);
+});
+
+test("Worker: a failed job redacts creds in all three of log, job.error and outcome", async () => {
+  const repo = new MemoryRepository({ clock: fixedClock(), idGen: seqIdGen() });
+  await repo.init();
+  const { jobIds } = await seed(repo, [7]);
+  const spy = new SpyProvider();
+  spy.getPullRequestDiff = async () => {
+    throw new Error(RAW);
+  };
+  const { worker } = makeWorker(repo, spy);
+
+  // All three assertions live in one case on purpose: the message is captured
+  // once and reused three times, so "only one of them was washed" has to be
+  // visible here rather than hiding behind a case that checks a single sink.
+  const outcome = await worker.runJob(jobIds[0]!);
+  assert.equal(outcome.status, "failed");
+  assert.equal(outcome.status === "failed" && outcome.error, REDACTED);
+  const job = await repo.getReviewJob(jobIds[0]!);
+  assert.equal(job?.error, REDACTED);
+  assert.equal(
+    job!.logs.find((l) => l.startsWith("failed: ")),
+    "failed: " + REDACTED,
+  );
+});
+
+test("Worker: known limitation \u2014 a bare token in job.error is NOT redacted (status quo lock)", async () => {
+  // Status quo lock, NOT this round's bar. redactCreds covers exactly one shape,
+  // `//user@`; bare tokens (ghp_\u2026 / rsk_\u2026), a.b.c JWTs, tokens in a path
+  // segment, percent-encoded values and credentials split across lines are out
+  // of scope and this round does not promise to cover them. It is written as an
+  // equation so the boundary is visible and can be overturned deliberately:
+  // when coverage is widened, THIS CASE GOES RED, which is the intent — update
+  // it then. It verifies nothing about redaction strength.
+  const repo = new MemoryRepository({ clock: fixedClock(), idGen: seqIdGen() });
+  await repo.init();
+  const { jobIds } = await seed(repo, [7]);
+  const spy = new SpyProvider();
+  const BARE = "engine failed: token ghp_AAAABBBBCCCCDDDD rejected";
+  spy.getPullRequestDiff = async () => {
+    throw new Error(BARE);
+  };
+  const { worker } = makeWorker(repo, spy);
+
+  await worker.runJob(jobIds[0]!);
+  const job = await repo.getReviewJob(jobIds[0]!);
+  assert.equal(job?.error, BARE);
+});
+
 test("Worker: failure sets job failed and it can be retried to success", async () => {
   const repo = new MemoryRepository({ clock: fixedClock(), idGen: seqIdGen() });
   await repo.init();

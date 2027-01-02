@@ -114,9 +114,13 @@ async function runSections(chrome, tag, mutation, extraRoutes, routeOpts) {
     // reach; usageRoutes takes options for that instead.
     routes: { ...usageRoutes(seen, routeOpts), ...(extraRoutes || {}) },
     hash: "#rp_session=TOKA",
-    // Five stages plus three retry re-renders behind one boot. Measured: the
-    // run still finishes at 16000, and the headroom is for the controls, where
-    // a deleted binding spends two bounded 2s waits timing out instead.
+    // Six stages plus three retry re-renders behind one boot. The figure on
+    // this line was re-measured when stage 30 and the ten detail rows were
+    // added, because the old note ("still finishes at 16000") stopped being
+    // true: at 16000 the me-down run now reports "probe did not finish", at
+    // 20000 the whole file is green again. The rest is headroom for the
+    // controls, where a deleted binding spends two bounded 2s waits timing
+    // out instead.
     budget: 24000,
   });
   return { ...r, seen };
@@ -736,13 +740,23 @@ test("each bar's retry re-asks its own endpoint, and a healthy one clears the pa
 /**
  * L1 — a STATUS-LOCKING case, with no discriminating power for this round.
  *
- * `init()` catches ANY failure of /api/auth/me with `catch { me = null; }` and
- * does not clear the token, and the hashchange listener is registered
- * unconditionally — `showAuth()` only puts a class on the gate, it does not
- * stop showView. So "a valid token + /api/auth/me failing with something that
- * is not a 401 + a navigation to #usage" is a reachable state, and in it
- * `isAdmin()` answers false because `me` is null. An administrator then reads
- * 我的评审用量 over a failed skill load.
+ * WHAT ITS PREMISE IS NOW. When this was written, "a valid token +
+ * /api/auth/me failing with something that is not a 401 + a navigation to
+ * #usage" was a state a READER could get into: init() caught any failure with
+ * `catch { me = null; }` and left the token alone, and showAuth() only puts a
+ * class on the gate — it did not stop showView. That route is closed:
+ * showView now returns before anything renders when there is no identity, and
+ * init() either retries or drops the token. dom-boot.test.mjs (A12) is where
+ * the navigation half is judged, and its M1 control is the one that fails if
+ * the guard goes.
+ *
+ * What this case still reaches, and why it is still worth running: the probe
+ * calls renderUsage() DIRECTLY, so it bypasses showView and exercises the
+ * function itself with `me === null`. That is now a DEFENSIVE property rather
+ * than a user-reachable one — renderUsage must not throw, and must still
+ * report a failed load, if it is ever called without an identity. The heading
+ * it picks in that state is recorded below, not endorsed, and it is no longer
+ * a symptom anyone can see.
  *
  * READ THIS BEFORE CITING THE CASE — its two halves have different strengths,
  * measured by running this exact probe against the a803731 build:
@@ -760,8 +774,10 @@ test("each bar's retry re-asks its own endpoint, and a healthy one clears the pa
  *   0 bars and skillEmpty=true here, because load() swallowed the 500. So a
  *   failure is now reported even on a page with no session loaded.
  *
- * The heading is deliberately recorded rather than endorsed: it is wrong, it
- * is just not this round's to fix.
+ * The heading is deliberately recorded rather than endorsed. It is still the
+ * wrong word for an administrator; what changed is that nothing on the page
+ * can navigate into the state that shows it, so it is now a property of a
+ * function called out of band rather than something a reader meets.
  */
 let meDownRun = null;
 const getMeDown = (chrome) =>
@@ -769,7 +785,7 @@ const getMeDown = (chrome) =>
     "/api/auth/me": () => rawResponse(500, "application/json", JSON.stringify({ error: "down" })),
   }));
 
-test("status quo: with me unloaded, an admin's failed skill load is headed 我的评审用量", async (t) => {
+test("defensive: renderUsage called with no identity still reports the failed load", async (t) => {
   const gate = domGate(t);
   if (!gate) return;
   const r = await getMeDown(gate.chrome);
@@ -786,12 +802,153 @@ test("status quo: with me unloaded, an admin's failed skill load is headed 我�
   // instead of the old 期内暂无 skill 评审记录.
   assert.equal(s.bars["usage-skill"].n, 1, "the failure is still reported");
   assert.equal(s.skillEmpty, false, "and not as an empty state");
-  // The part that is NOT: the heading. Recorded, not endorsed.
+  // The part that is NOT: the heading. Recorded, not endorsed — and no longer
+  // reachable by navigating, only by calling renderUsage directly as here.
   assert.equal(s.titleSelf, true, "status quo: isAdmin() is false while me is null");
   assert.equal(s.titleAll, false);
   // And the two admin-only sections are absent for the same reason (L2).
   assert.equal(s.projHead, false);
   assert.equal(s.runsHead, false);
+});
+
+// ===========================================================================
+// bl_7b5e04af-bcc: the two sevBadge call sites inside renderUsage.
+//
+// What was missing, and it was not the function. `sevBadge` itself has an
+// import suite next door (test/render-jobs.test.mjs) with its own mutation
+// controls. What nothing reached was the RENDER PATH: the problem table's
+// severity cell and the run detail table's severity cell. Both tables hung
+// off arrays the fixture left empty, so on every DOM case in this file the
+// two tables took their empty branch and those two <td>s never entered the
+// DOM at all. A source count can say the call is written; only a render can
+// say it is executed and that its output is what lands on the page.
+//
+// Why it matters on these two in particular: the data behind them is
+// SkillFinding, and the read side does not re-validate severity — the sql,
+// mongo and file repositories all hand the stored array straight back (the
+// comment above sevBadge in src/render-jobs.mjs names the same three). So a
+// value from outside the vocabulary, prototype keys included, can reach these
+// cells; they are one of that path's landing points on the front end.
+
+// The five detail rows' badges, row by row. Written out HERE, by hand, rather
+// than computed from the code under test (r_a145da0e): an expectation taken
+// from sevBadge() would stay green with sevBadge() broken.
+//
+// The four legal values are defined authoritatively in
+// packages/server/src/api/rest-api.ts, by
+//     const SEVERITIES: readonly Severity[]
+// — that one, not the copy in config.ts (different order) and not the Set at
+// the top of prompt.ts. Kept hand-written on the web side instead of reading
+// across packages (r_b1e2d2fa). The cost, stated: change the vocabulary on the
+// server and nothing here turns red by itself.
+//
+// Overlapping test/render-jobs.test.mjs's SEV_BADGE_EXPECT is deliberate and
+// they are not merged: that one imports the function and calls it, this one
+// reads elements a browser rendered, and the two judge different halves. (It
+// also lives in a *.test.mjs, so importing it would drag its cases in — see
+// the head of usage-fixture.mjs.) Change one of the four words and both have
+// to be changed.
+//
+// The fifth row is the out-of-vocabulary sample. Its `cls` is what the browser
+// hands back after PARSING: the template writes sev-&lt;b&gt;x&lt;/b&gt; and
+// the HTML parser turns the entities in the attribute value back.
+const SEV_ROWS = [
+  { cls: "sev sev-critical", text: "致命" },
+  { cls: "sev sev-major", text: "严重" },
+  { cls: "sev sev-minor", text: "次要" },
+  { cls: "sev sev-info", text: "提示" },
+  { cls: "sev sev-<b>x</b>", text: "<b>x</b>" },
+];
+
+// Stage 30: keys that live on Object.prototype, which must come back verbatim.
+const SEV_PROTO_ROWS = [
+  { cls: "sev sev-constructor", text: "constructor" },
+  { cls: "sev sev-toString", text: "toString" },
+];
+
+// The sentence each empty branch prints. These are scripts/build.mjs's own
+// wording in projectSection / runsSection; change it there and change it here.
+const EMPTY_PROBS = "这些运行只上报了问题数量,没有明细(旧版 skill)。";
+const EMPTY_FINDS = "该运行没有上报问题明细。";
+
+/**
+ * Why these are two cases and not one.
+ *
+ * node:test abandons a case at its first failing assertion (r_5032e706), so
+ * folded together, U1 and U2 below would both be "the first deepEqual went
+ * red" and which call site broke could only be inferred from the order the
+ * assertions happen to be in. Split, the attribution is structural. They share
+ * the one getSections() run, so the second case costs no extra Chrome.
+ */
+for (const c of [
+  {
+    what: "项目问题汇总", field: "projDetail", empty: EMPTY_PROBS,
+    where: "projectSection 的问题明细表",
+  },
+  {
+    what: "运行明细", field: "runsDetail", empty: EMPTY_FINDS,
+    where: "runsSection 的 findings 表",
+  },
+]) {
+  test(`${c.what}:明细表的严重度列逐行渲染成中文徽章`, async (t) => {
+    const gate = domGate(t);
+    if (!gate) return;
+    const s = keyOf(await getSections(gate.chrome), "s1");
+    const d = s[c.field];
+
+    // The premise. Without these three the row-by-row comparison below would
+    // degenerate into 0 === 0 whenever the table did not render — which is
+    // exactly the state these cells were in before this round.
+    assert.equal(d.found, true, `${c.where}所在的卡片没找到`);
+    assert.equal(d.hasTable, true, `${c.where}渲染的该是明细表,不是空态那一支`);
+    assert.ok(!d.html.includes(c.empty), `走了空态分支: ${d.html}`);
+
+    // The judgement. A page-wide substring search is bound to be green here:
+    // the project cards carry four hard-coded badges in their summary, and
+    // the other detail table has a column of its own (t_9fcf608c).
+    assert.deepEqual(d.cells, SEV_ROWS, `严重度列: ${d.html}`);
+
+    // A diagnostic premise, NOT independent coverage: it goes red to the same
+    // degradation as the line above (the TEXT interpolation losing its
+    // escaping), and this round builds no mutation of its own for it. Note
+    // what this case does NOT judge: the CLASS interpolation. <b>x</b> cannot
+    // reach it — the attribute value is in double quotes and angle brackets
+    // do not close it early, so both a escaping and a non-escaping build
+    // produce the same class here. That half is guarded by
+    // render-jobs.test.mjs's "sevBadge: class 插值点的注入不会把属性提前闭合"
+    // and by dom-scan-detail.test.mjs's control MS6.
+    assert.equal(d.kids, SEV_ROWS.length, `每格该只有那一个徽章: ${d.html}`);
+  });
+}
+
+/**
+ * Stage 30 — prototype keys, on both tables at once.
+ *
+ * Folding the two tables into ONE case is right here and wrong above: the
+ * mutation that can flip this (U3) edits sevBadge's own definition, so both
+ * tables go red together and splitting them would attribute nothing.
+ *
+ * These rows do NOT come from the fixture's default export; they are served
+ * only on this stage. usage-fixture.mjs says why (test/baseline-usage.mjs
+ * drives a build of an older commit off the same stub, and that build answers
+ * these keys differently).
+ */
+test("原型上的键名在两张明细表里都原样回显,不把函数源码印上屏", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const s = keyOf(await getSections(gate.chrome), "s30");
+
+  for (const [name, d] of [["项目问题汇总", s.projDetail], ["运行明细", s.runsDetail]]) {
+    assert.equal(d.found, true, `${name}:卡片没找到`);
+    assert.equal(d.hasTable, true, `${name}:渲染的该是明细表`);
+    assert.deepEqual(d.cells, SEV_PROTO_ROWS, `${name} 的严重度列: ${d.html}`);
+    // Under a bare property lookup these two cells read
+    // "function Object() { [native code] }" and
+    // "function toString() { [native code] }". Checked over the whole card:
+    // a function body is just as bad whichever cell it lands in.
+    assert.ok(!d.html.includes("native code"), `${name}:函数源码上屏了: ${d.html}`);
+    assert.ok(!d.html.includes("function Object"), `${name}: ${d.html}`);
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -1209,4 +1366,115 @@ test("negative control: a bar whose binding is missing is blank and dead", async
   assert.equal(o.hadButton, true, "there is still a button to press");
   assert.equal(o.timedOut, true, "and pressing it sends nothing");
   assert.equal(o.delta, 0);
+});
+
+/**
+ * U1 / U2 — the two call sites, one mutation each.
+ *
+ * Only ONE of the two is reverted at a time. That is the point: each call
+ * site has to carry its own runtime evidence, rather than leaning on "the
+ * function was proved elsewhere" (r_a6b648c4). Each control therefore also
+ * asserts that the OTHER table is untouched.
+ *
+ * `scope` is used rather than a whole-file needle: dom-harness's FN_DECL only
+ * matches `function name(` declarations, and the two tables live in
+ * projectSection / runsSection, which are arrow functions and cannot be
+ * sliced — renderUsage, which contains both, can. (Measured before writing
+ * this: both anchors resolve to exactly one hit inside renderUsage, and one
+ * hit in the whole file too.) scripts/build.mjs is itself a template literal,
+ * so the interpolation reads \${ in the source and the needle carries the
+ * backslash.
+ *
+ * `esc` is the replacement because it is what the neighbouring cells in those
+ * same rows already call (esc(pr.title), esc(f.title)) — the cell keeps its
+ * text and loses only the badge, which is the degradation being modelled.
+ */
+const U1 = {
+  file: (tree) => tree.buildMjs,
+  needle: { scope: "renderUsage", needle: "<td>\\${sevBadge(pr.severity)}</td>" },
+  replacement: "<td>\\${esc(pr.severity)}</td>",
+};
+const U2 = {
+  file: (tree) => tree.buildMjs,
+  needle: { scope: "renderUsage", needle: "<td>\\${sevBadge(f.severity)}</td>" },
+  replacement: "<td>\\${esc(f.severity)}</td>",
+};
+
+for (const c of [
+  { tag: "ug_u1", mut: U1, what: "项目问题汇总", mine: "projDetail", other: "runsDetail", othern: "运行明细" },
+  { tag: "ug_u2", mut: U2, what: "运行明细", mine: "runsDetail", other: "projDetail", othern: "项目问题汇总" },
+]) {
+  test(`negative control: ${c.what}那一格不再调 sevBadge,逐行比对就抓得到`, async (t) => {
+    const gate = domGate(t);
+    if (!gate) return;
+    const r = await runSections(gate.chrome, c.tag, c.mut);
+
+    assert.equal(r.done, true, `the control's own run must finish too (title=${r.title}, error=${r.error})`);
+    const s = r.result.s1;
+    assert.equal(s.error, undefined, `s1 threw: ${s.error}`);
+    assert.equal(s.renderThrew, undefined, `s1: renderUsage threw: ${s.renderThrew}`);
+
+    // The mutation really landed: the table is still there, the cell just no
+    // longer holds a badge. Without this, "it went red" could mean nothing
+    // was changed at all.
+    const d = s[c.mine];
+    assert.equal(d.hasTable, true, "表还在,只是那一格不再是徽章");
+    assert.equal(d.cells.length, SEV_ROWS.length, `行数没变: ${d.html}`);
+    assert.ok(d.cells.every((x) => x === null), `这一列一个徽章都不该剩下: ${d.html}`);
+
+    // And the other call site is untouched — this is the cross-check.
+    assert.deepEqual(s[c.other].cells, SEV_ROWS, `${c.othern}那一列不该受牵连`);
+  });
+}
+
+/**
+ * U3 — sevBadge's own lookup falls back to a bare property access, i.e. the
+ * way the baseline commit wrote it. Anchored on the DEFINITION, so it edits
+ * src/render-jobs.mjs; that file is not a template literal, so the needle's
+ * ${ carries no backslash.
+ *
+ * dom-scan-detail.test.mjs's control MS4 is the same edit, byte for byte, and
+ * this is NOT a duplicate of it. MS4 shows that sevBadge's prototype guard has
+ * discriminating power, reading `li .sev` inside the scan-detail modal. This
+ * one shows that the prototype judgement on the #usage detail tables really
+ * reads the output of THIS render path. Different fixture, different probe,
+ * different place in the DOM; they merely happen to flip on the same single
+ * edit. Do not merge them away.
+ */
+const U3 = {
+  file: (tree) => tree.renderJobs,
+  needle: {
+    scope: "sevBadge",
+    needle: "${escHtml(Object.prototype.hasOwnProperty.call(SEV_LABEL, sev) ? SEV_LABEL[sev] : sev)}",
+  },
+  replacement: "${escHtml(SEV_LABEL[sev] || sev)}",
+};
+
+test("negative control: 查表退回裸属性访问,两张明细表都把函数源码印上屏", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await runSections(gate.chrome, "ug_u3", U3);
+
+  assert.equal(r.done, true, `the control's own run must finish too (title=${r.title}, error=${r.error})`);
+  const s30 = r.result.s30;
+  assert.equal(s30.error, undefined, `s30 threw: ${s30.error}`);
+  assert.equal(s30.renderThrew, undefined, `s30: renderUsage threw: ${s30.renderThrew}`);
+
+  for (const [name, d] of [["项目问题汇总", s30.projDetail], ["运行明细", s30.runsDetail]]) {
+    // The mutation landed.
+    assert.ok(d.html.includes("native code"), `${name}:变异没生效,这条对照什么也证明不了: ${d.html}`);
+    // And the judgement flips. Both sides are {cls,text} arrays of the same
+    // length, so this is a comparison and not a shape mismatch (r_a39133f0).
+    assert.equal(d.cells.length, SEV_PROTO_ROWS.length, `${name}:行数该不变`);
+    assert.notDeepEqual(d.cells, SEV_PROTO_ROWS, `${name} 的严重度列该变了: ${d.html}`);
+  }
+
+  // The other half of "strictly better": legal values, and an out-of-
+  // vocabulary value that is NOT on Object.prototype, read the same under
+  // both spellings. That is the runtime evidence that the guard buys
+  // something and costs nothing.
+  const s1 = r.result.s1;
+  assert.equal(s1.error, undefined, `s1 threw: ${s1.error}`);
+  assert.deepEqual(s1.projDetail.cells, SEV_ROWS, "合法值与非原型键的非法值两版同输出");
+  assert.deepEqual(s1.runsDetail.cells, SEV_ROWS);
 });

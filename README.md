@@ -120,14 +120,20 @@ A single server (`packages/server/src/app.ts`) dispatches by path prefix:
   mode returns `202 {taskId, status:"accepted"}` and runs in the background,
   POSTing the result to `callback.url` when done (see "Result callback").
 - `GET /api/jobs`, `GET /api/jobs/:id`, `GET /api/jobs/:id/findings` — review
-  jobs (PR mode) with progress/logs and the structured findings the Web UI renders.
+  jobs (PR mode) and the structured findings the Web UI renders. The **list**
+  carries each job's `progress` but **not** its `logs`; `GET /api/jobs/:id`
+  returns the full `logs` array, unchanged.
   `GET /api/jobs` additionally takes an optional `?limit=N` — "the N most recent"
   (sorted by `createdAt`, newest first); `N` is an integer in `1..200` and
   anything else returns `400`. Omit it — or send it empty, which counts as
-  absent — and the response is unsorted and untruncated, exactly as before.
+  absent — and the response is unsorted and untruncated.
   Each job in the **list** also carries two read-only derived fields:
   `pullRequest` — `{number, title, url}`, or `null` when the PR row is gone —
   and `findingsCount`.
+  **Breaking change (2026-12-30):** `logs` was removed from the `GET /api/jobs`
+  **list** response. It was re-sent on every 5s console poll and no caller read
+  it. Fetch `GET /api/jobs/:id` for a job's logs; every other key in the list —
+  name, order and value — is unchanged.
 - `POST /api/jobs/:id/retry` — requeue a failed job (the worker drain re-runs it).
 - `GET/POST /api/schedules`, `GET/PUT/DELETE /api/schedules/:id`,
   `POST /api/schedules/:id/run` — scheduled daily scans (see below).
@@ -163,6 +169,10 @@ with the caller-supplied headers:
   "error": "…"                            // failed only
 }
 ```
+
+`error` carries the failure's text with inline `user:token@` credentials
+redacted to `//***@`. Its wording is not part of this contract and may change;
+match on `status`, not on the error text.
 
 Delivery is best-effort (a single POST); the caller owns its own retries/timeout.
 

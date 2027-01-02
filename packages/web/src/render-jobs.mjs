@@ -35,16 +35,22 @@ function escHtml(s) {
  * redacting it, and both run `git clone` — a clone failure echoes the remote
  * URL, token and all, straight into stderr.
  *
- * This covers THREE places, and only three: the jobs list column
- * (`jobsTableHtml` via `redactJobError`), the task-detail panel (`jobErrorHtml`,
- * `jobLogsHtml`) and the scheduled-scan result modal (`scanBranchErrorHtml`).
+ * This covers THREE renderers of job/scan data, and only three: the jobs list
+ * column (`jobsTableHtml` via `redactJobError`), the task-detail panel
+ * (`jobErrorHtml`, `jobLogsHtml`) and the scheduled-scan result modal
+ * (`scanBranchErrorHtml`). The same pass is reached a second way, by the 4xx
+ * branches of `jobsErrorText`, `scheduleOpText` and `httpErrorMessage`, which
+ * call `redactJobError` on the server's own wording.
  *
  * It does NOT cover the 16 places in build.mjs that put an exception's own
- * message on screen (9 `alert(e.message)`, 7 `out.textContent = "✗ " +
- * e.message`). That text is built by `api()`, not by this function, and is
- * handled on its own channel by `httpErrorMessage`: 5xx never interpolates the
- * server's detail at all, 4xx goes through `redactJobError` — so on the 5xx
- * path the three gaps listed below are moot, and on the 4xx path they are not.
+ * message on screen (6 `alert(e.message)`, 7 `out.textContent = "✗ " +
+ * e.message`, and 3 through `scheduleOpText` — #schedules' inline write
+ * buttons, which used to be `alert` too; the TOTAL is unchanged, only the
+ * shape of three of them). That text is built by `api()`, not by this
+ * function, and is handled on its own channel by `httpErrorMessage`: 5xx
+ * never interpolates the server's detail at all, 4xx goes through
+ * `redactJobError` — so on the 5xx path the gaps listed below are moot,
+ * and on the 4xx path they are not.
  *
  * The regex and the replacement string are byte-identical to the server's
  * `packages/server/src/review/git-safety.ts` `redactCreds`, and
@@ -61,7 +67,17 @@ function escHtml(s) {
  * of this round's scope:
  *   - `Authorization: Bearer <token>` echoed into an error message;
  *   - `?token=` / `?access_token=` query parameters;
- *   - bare token prefixes (`ghp_…`, `rsk_…`) with no `user:…@` URL around them;
+ *   - bare token prefixes (`ghp_…`, `rsk_…`, `rpat_…`) with no `user:…@` URL
+ *     around them — the pattern keys on the URL shape, never on the token;
+ *   - a JWT (three dot-separated segments) sitting in free text: same reason,
+ *     and the dot is not special to this pattern;
+ *   - a token in a URL PATH segment (`…/repos/<token>/status`): the match
+ *     needs an `@`, and a path segment has none;
+ *   - a URL that is itself percent-encoded
+ *     (`https%3A%2F%2Fuser%3A<token>%40host`): neither `//` nor `@` survives
+ *     the encoding. The opposite case IS covered — percent-escapes inside the
+ *     user part (`https://user:p%40ss@host`) still match, because `%` is not
+ *     excluded by the character class;
  *   - a credential split across two lines within ONE string: the character
  *     class `[^/@\s]` excludes `\s`, so the match stops at the newline — a
  *     credential whose `user:pass` and `@host` straddle a line break is never
@@ -70,6 +86,14 @@ function escHtml(s) {
  *     array line by line, so each line is matched on its own and a credential
  *     spanning two array elements is invisible to the regex by construction.
  *     Both are locked in by known-limitation tests.
+ *
+ * A MIS-FIRE in the other direction, same cause: anything shaped `//<text>@`
+ * is rewritten whether or not it is a credential, so a bare address in a URL
+ * (`https://ops@example.com/profile`) comes back masked and the reader is told
+ * a secret was there when none was. A plain email with no `//` in front is
+ * untouched. Narrowing the pattern is the same cross-package change as
+ * widening it, so this is locked in by a test rather than fixed; the backlog
+ * entry that widens the word list carries this corpus with it.
  */
 function redactCreds(s) {
   return String(s == null ? "" : s).replace(/\/\/[^/@\s]+@/g, "//***@");
@@ -111,13 +135,130 @@ function relTime(iso, now) {
 }
 
 /**
+ * The four JobStatus values as the page says them.
+ *
+ * The keys are exactly the four status badge rules in build.mjs's stylesheet
+ * (`.succeeded` / `.running` / `.failed` / `.pending`, in the block under
+ * "Badges: status / role / severity"); the CSS class is still the raw English
+ * value, so this table only changes what the reader sees, never what is
+ * styled.
+ *
+ * `running` is worded to the byte the way the #schedules table beside it
+ * words the same state (renderSchedules, the `s.running ?` arm) -- the two
+ * tables show the same `.status running` pill in one view, and said two
+ * different things until this round. build.test.mjs holds the two literals
+ * together.
+ *
+ * Unknown values fall through unchanged rather than throwing the way
+ * errorBarKind does: `kind` there is this file's own closed vocabulary, while
+ * `status` is whatever the server sent, and a task the page cannot name is
+ * still a task the reader should see a row for. hasOwnProperty.call, not
+ * `table[s] || s`: "constructor" and "toString" would otherwise pick a
+ * function off the prototype, and escHtml(fn) puts a screenful of source on
+ * the page rather than a word.
+ */
+function jobStatusLabel(s) {
+  const table = {
+    pending: "排队中",
+    running: "⏳ 运行中",
+    succeeded: "已完成",
+    failed: "失败",
+  };
+  return Object.prototype.hasOwnProperty.call(table, s) ? table[s] : s;
+}
+
+/**
+ * The findings cell, whole, tooltip included.
+ *
+ * This is the one cell on the row that says something about the reviewed CODE
+ * rather than about the job, so it only says it when both inputs support it.
+ * Before this round the cell read `Number(findingsCount) || 0` and printed
+ * "0 个问题" unconditionally: a queued task, a running one, and a succeeded
+ * one whose count field never arrived all claimed the code was clean.
+ *
+ * text and title come out of ONE table and are assembled at ONE place, so a
+ * new status is a row here rather than a literal somewhere in the row
+ * template.
+ */
+function jobFindingsCell(status, raw) {
+  // The list's original coercion, verbatim, so every n > 0 cell renders the
+  // bytes it rendered before this function existed.
+  const n = Number(raw) || 0;
+  // A zero is only worth a sentence when it is really a count. Number("") /
+  // Number(null) / Number([]) are all a finite 0, so
+  // Number.isFinite(Number(raw)) here would accept exactly what it is meant
+  // to reject.
+  const counted = typeof raw === "number" && Number.isFinite(raw);
+  const zero = {
+    pending: { text: "—", title: "任务尚未完成,问题数待统计" },
+    running: { text: "—", title: "任务尚未完成,问题数待统计" },
+    succeeded: { text: "无问题", title: "" },
+    failed: { text: "—", title: "任务失败,未产出问题清单" },
+  };
+  // The default is the one that claims nothing, and both ways of not knowing
+  // land on it: a count that is not a count, and a status this table has no
+  // row for. "任务尚未完成" would be a guess in either case -- a missing
+  // count field arrives on succeeded jobs too.
+  let cell = { text: "—", title: "问题数未知" };
+  if (n > 0) cell = { text: n + " 个问题", title: "" };
+  else if (counted && Object.prototype.hasOwnProperty.call(zero, status)) cell = zero[status];
+  // Both escHtml calls are identities TODAY and no test can see them: every
+  // value `cell` can hold is either a literal out of the table above or
+  // `n + " 个问题"`, and none of those carry <>&"'. They are here because the
+  // table is the kind of thing a later round edits -- one apostrophe or one
+  // quote in a tooltip and the attribute would close early. Do not "simplify"
+  // them away, and do not try to write a test for them as they stand: the
+  // judgement that has teeth is that nothing UNCONTROLLED reaches this td,
+  // which is what "the raw field never reaches the cell" holds.
+  return (
+    "<td" + (cell.title ? ' title="' + escHtml(cell.title) + '"' : "") +
+    ">" + escHtml(cell.text) + "</td>"
+  );
+}
+
+/**
+ * 问题清单里的严重度标记。任务详情(showJob)、扫描结果(showScanDetail)与用
+ * 量统计(renderUsage)都用它。
+ *
+ * SEV_LABEL 写在**函数体内**,不是模块顶层:scripts/build.mjs 只把
+ * INLINE_RENDER_FNS 里的函数逐个 toString 注入页面,模块级的 const 一个字都不
+ * 会进产物,挪上去就是浏览器里的 ReferenceError —— 而源码断言一概看不见。
+ * jobStatusLabel 的闭表同理。
+ *
+ * 查表只认自有属性。本文件里别处的查表(jobStatusLabel 等几处)早就是这个写
+ * 法,sevBadge 是最后一个例外 —— 纵深防御,把红线补齐,不是因为眼下有谁在打
+ * 它。
+ *
+ * 可达面说清楚:写入侧会校验 —— review/prompt.ts 的 SEVERITIES 集合把词表外的
+ * 值回落成 info,api/rest-api.ts 的 sanitize 筛不中就把整条丢掉。读库那一侧则
+ * **一律不校验**:sql / mongo / file 三个仓储把 severity 和整个 findings 数组
+ * 都只做类型断言(写成 as Severity、as SkillFinding[] 那样),JSON 列与快照文
+ * 件解析出来什么就是什么。所以这里的原型保护不是为某一条通路准备的,它对本函
+ * 数的**全部**调用点一视同仁。
+ */
+function sevBadge(sev) {
+  const SEV_LABEL = { critical: "致命", major: "严重", minor: "次要", info: "提示" };
+  return `<span class="sev sev-${escHtml(sev)}">${escHtml(Object.prototype.hasOwnProperty.call(SEV_LABEL, sev) ? SEV_LABEL[sev] : sev)}</span>`;
+}
+
+/**
  * Render the jobs table from the real `GET /api/jobs` DTO:
- * `ReviewJob` + the derived `pullRequest` ({number,title,url} | null) and
- * `findingsCount`. `opts` = { canWrite: boolean, now: number }.
+ * `ReviewJob` minus `logs` (the list does not ship it) plus the derived
+ * `pullRequest` ({number,title,url} | null) and `findingsCount`.
+ * `opts` = { canWrite: boolean, now: number }.
+ *
+ * The status and findings cells get their wording from jobStatusLabel and
+ * jobFindingsCell: the row template below holds no status or findings
+ * literal of its own.
  */
 function jobsTableHtml(jobs, opts) {
   const o = opts || {};
   const now = typeof o.now === "number" ? o.now : 0;
+  // 表脚那句话要说的条数 —— 调用方(renderJobs)传进来的是列表这次真的向服务端
+  // 要了多少条。Number.isInteger 一次挡掉非数字、NaN、Infinity 和小数,剩下只需
+  // 要再看一眼正负。回落 0 的意思是「调用方没说」:表脚整段不渲染,输出与加这
+  // 一段之前逐字节相同,所以老调用点一个都不必改。
+  const limit = Number.isInteger(o.limit) && o.limit > 0 ? o.limit : 0;
   const list = Array.isArray(jobs) ? jobs : [];
   if (!list.length) {
     return (
@@ -132,7 +273,6 @@ function jobsTableHtml(jobs, opts) {
       // to the job id rather than rendering "#undefined" / "#?".
       const pr = j.pullRequest;
       const prText = pr ? "#" + escHtml(pr.number) + " " + escHtml(pr.title) : escHtml(j.id);
-      const n = Number(j.findingsCount) || 0;
       const created = escHtml(relTime(j.createdAt, now));
       const createdTitle = escHtml(j.createdAt == null ? "" : j.createdAt);
       const errText =
@@ -141,19 +281,34 @@ function jobsTableHtml(jobs, opts) {
         '<tr class="clickable" data-job="' + escHtml(j.id) + '">' +
         '<td class="clip" title="' + prText + '">' + prText + "</td>" +
         "<td>" + escHtml(j.engine) + "</td>" +
-        '<td><span class="status ' + escHtml(j.status) + '">' + escHtml(j.status) + "</span></td>" +
+        '<td><span class="status ' + escHtml(j.status) + '">' + escHtml(jobStatusLabel(j.status)) + "</span></td>" +
         '<td><div class="bar"><i style="width:' + (Number(j.progress) || 0) + '%"></i></div></td>' +
-        "<td>" + n + " 个问题</td>" +
+        jobFindingsCell(j.status, j.findingsCount) +
         '<td class="muted" title="' + createdTitle + '">' + created + "</td>" +
         '<td class="clip muted" title="' + errText + '">' + errText + "</td>" +
         "</tr>"
       );
     })
     .join("");
+  // 表格下方那一句,是**表格外面的一个 <p class="muted">**,不是 <tfoot>:
+  //   - tfoot 里的 td 同样吃到页面的 `td { border-bottom: … }`,而让末行不画线的
+  //     `tbody tr:last-child td { border-bottom: none }` 管不到它 —— 末行与表脚之
+  //     间会丢一条分隔线、表脚下面反而多一条,非得为它新写一条 CSS 规则才看得过
+  //     去。表外的 p 直接用页面已有的 .muted,一行样式都不用加。
+  //   - 它也不在 wrapTables 包出来的 .table-wrap 里(那个函数只包 table 本身),
+  //     所以窄屏上表格横向滚动时,这句话始终留在视野内。
+  //
+  // 空列表走上面的早返回,到不了这里。这是有意的:屏幕上没有表格的时候,「最多
+  // 显示最近 N 条」没有指代对象,说了就是一句悬空的话。
+  //
+  // escHtml(limit) 在今天一个字节都不改:limit 已被上面那行收窄成正整数,转成字
+  // 符串只可能是数字,不可能带 HTML 元字符。留着它是为了和本文件其余每一处插值
+  // 保持同一形态 —— 哪天有人放宽上面那道收窄,这里不会顺带变成一个新的写入点。
   return (
     "<table><thead><tr><th>Pull Request</th><th>引擎</th><th>状态</th>" +
     "<th>进度</th><th>问题数</th><th>创建时间</th><th>错误</th></tr></thead>" +
-    "<tbody>" + rows + "</tbody></table>"
+    "<tbody>" + rows + "</tbody></table>" +
+    (limit > 0 ? '<p class="muted">最多显示最近 ' + escHtml(limit) + " 条</p>" : "")
   );
 }
 
@@ -249,6 +404,19 @@ function scanBranchErrorHtml(error) {
  *                ONCE; that is why `renderUsage` still has exactly three call
  *                sites and the case counting them did not have its threshold
  *                diluted by four identical callbacks.
+ *                `job-detail` is the THIRD true one (after `jobs` and
+ *                `schedules`, and those three are all of them), and it is
+ *                true for the same reason `jobs` is rather than by analogy
+ *                with it: `refresh()` ends on
+ *                `if (v === "tasks" && sub) showJob(sub)`, so an open task
+ *                detail is re-fetched on the same 5s tick as the list. The
+ *                same clock that keeps the promise for `jobs` keeps it here.
+ *                Said out loud rather than discovered later: on a 404 that
+ *                automatic retry can only 404 again, every five seconds,
+ *                until the reader leaves the view. Giving one kind a
+ *                different request rhythm is a behaviour change to a
+ *                skeleton thirteen sections share, and is deliberately not
+ *                made here.
  *                (Written down rather than left implicit: a bare `false` here
  *                reads as taste, and the next round would have no way to tell
  *                whether anybody had checked.)
@@ -283,6 +451,19 @@ function scanBranchErrorHtml(error) {
  * rendering their own data — ONE BAR PER DATA SOURCE, four times over, and
  * that decision is not reopened here. (#rulesets is the same shape and is
  * complete too: four loads, four rows, and no section can cover for another.)
+ *
+ * NOT every notice on the page comes through here, and one that does not is
+ * deliberate rather than an omission from this table: #schedules' three
+ * inline write buttons (立即运行 / 启用 / 停用 / 删除) report their failures
+ * through `scheduleOpText` into a node the page skeleton carries permanently,
+ * OUTSIDE #schedules. Two reasons it is not a row here. (1) This table cuts by
+ * DATA SOURCE — which feed paints which section — and a write failure is cut
+ * by ACTION: which button the reader just pressed. One kind cannot mean both.
+ * (2) The skeleton it would hand back carries a 重试 button, and a write
+ * notice must not have one — re-sending a POST …/run or a DELETE nobody
+ * pressed again, the latter straight past its confirm dialog. So that notice
+ * has no bar skeleton at all: an empty div in the page, written only through
+ * textContent.
  */
 function errorBarKind(kind) {
   if (typeof kind !== "string" || !/^[a-z][a-z-]*$/.test(kind)) {
@@ -290,6 +471,17 @@ function errorBarKind(kind) {
   }
   const table = {
     jobs: { subject: "任务列表", autoRetry: true },
+    // #detail, the open task's own panel. Its wording does NOT come from
+    // jobsErrorText below — see jobDetailErrorText for why this one endpoint
+    // keeps its 4xx detail off the screen.
+    "job-detail": { subject: "任务详情", autoRetry: true },
+    // #scan-modal-body, one scheduled scan's own result. Its wording does NOT
+    // come from jobsErrorText either -- see scanDetailErrorText. autoRetry is
+    // false here and true for job-detail above, and that is not an oversight:
+    // refresh() really does re-run showJob, and it does NOT call
+    // showScanDetail -- the only caller is the 查看 button in the #schedules
+    // table, so "稍后自动重试" would be a promise nothing keeps.
+    "scan-detail": { subject: "扫描结果", autoRetry: false },
     tokens: { subject: "个人访问令牌", autoRetry: false },
     "project-rules": { subject: "项目必选规则", autoRetry: false },
     users: { subject: "用户列表", autoRetry: false },
@@ -302,7 +494,7 @@ function errorBarKind(kind) {
     "rulesets-public": { subject: "社区规则集", autoRetry: false },
     "rulesets-all": { subject: "全部用户规则集", autoRetry: false },
   };
-  // Built fresh on every call, deliberately. Twelve literal properties are not
+  // Built fresh on every call, deliberately. Fourteen literal properties are not
   // what this function costs, and hoisting it to module scope buys one shared
   // object every caller can rewrite -- the opposite of what a CLOSED table is
   // for. (A hoisted copy would have to be Object.freeze'd to stay closed, and
@@ -387,6 +579,158 @@ function jobsErrorText(err, kind) {
   // 4xx branch goes without one does not apply here.
   if (/^响应格式异常:/.test(msg)) return k.subject + "加载失败:服务返回格式异常" + tail;
   return k.subject + "加载失败:网络连接失败" + tail;
+}
+
+/**
+ * #schedules 行内写操作(立即运行 / 启用 / 停用 / 删除)失败时的文案。
+ *
+ * 和 jobsErrorText 分开,不是重复:那一支的 subject 全是数据对象名、句式固定
+ * 为「<subject>加载失败」,errorBarKind 的闭表也是按「哪一个数据源喂的哪一节」
+ * 切的。写操作失败说「定时扫描列表加载失败」是假话 —— 失败的是用户刚按下的
+ * 那个动作,不是一次加载。两张表是两个维度,合成一张会让 errorBarKind 同时
+ * 承担「数据源」与「动作」两种含义。
+ *
+ * 没有 tail。jobsErrorText 的「稍后自动重试」/「点「重试」重新加载」各自对应
+ * 一个真实机制(轮询会再来、条上有按钮)。这里两个都不成立:提示条不带重试
+ * 按钮,也没有任何东西会替用户重发一次写请求。用户的重试路径是表格里那颗
+ * 按钮本身,它就在提示条下面 —— 删除那颗还会照常再弹一次确认框,语义完全
+ * 正确。写一句「请重试」是废话,写「稍后自动重试」是假话。
+ *
+ * 四个分支与 jobsErrorText 同源同序(5xx / 4xx / 非 JSON 的 2xx / 其余),因为
+ * 它们分的是 api() 抛出的同一组 message 形态;4xx 一样经 redactJobError 脱敏并
+ * 截到 200,一样只由调用方以 textContent 写上屏,永远不作 HTML。
+ *
+ * `new Error("unauthorized")` 到不了这里:三个调用点都在守卫后面 return,理由
+ * 与读路径那十三处不同,写在 build.test.mjs 的 401 计数用例注释里。
+ */
+function scheduleOpText(err, op) {
+  if (typeof op !== "string" || !/^[a-z][a-z-]*$/.test(op)) {
+    throw new Error("schedule op must match /^[a-z][a-z-]*$/: " + String(op));
+  }
+  const table = {
+    run: { verb: "立即运行" },
+    enable: { verb: "启用" },
+    disable: { verb: "停用" },
+    del: { verb: "删除" },
+  };
+  // 正则放得过 constructor 等原型键,所以成员校验不能省(同 errorBarKind)。
+  if (!Object.prototype.hasOwnProperty.call(table, op)) {
+    throw new Error("unknown schedule op: " + op);
+  }
+  const head = "定时扫描" + table[op].verb + "失败:";
+  const msg = err && err.message ? String(err.message) : "";
+  if (/^HTTP 5\d\d/.test(msg)) return head + "服务暂时不可用";
+  if (/^HTTP 4\d\d/.test(msg)) return head + redactJobError(msg, 200);
+  if (/^响应格式异常:/.test(msg)) return head + "服务返回格式异常";
+  return head + "网络连接失败";
+}
+
+/**
+ * #detail's wording, and the one place on this page that does NOT pass a 4xx
+ * detail through to the reader.
+ *
+ * Why this endpoint and not the others: `GET /api/jobs/:id` answers a miss
+ * with `job not found: <id>` (rest-api.ts), so its 4xx detail is the id out
+ * of the reader's own URL, handed back. Measured against a real server, the
+ * body is `{"error":"job not found: no_such_job_123"}`. Two things follow.
+ * The reader learns nothing from it — the id is already in their address bar
+ * — and it is the one 4xx detail here whose bytes an outsider can choose, by
+ * sending someone a link. Neither is a hole on its own (the wording goes in
+ * as textContent, and `redactJobError` truncates), but nothing is bought by
+ * carrying it: for this endpoint the status code already says everything the
+ * reader can act on.
+ *
+ * So the WHOLE 4xx range answers from fixed local strings, and `err.message`
+ * is never interpolated. The only thing lifted out of it is the three-digit
+ * code, and that comes from the regex CAPTURE `(4\d\d)` rather than from a
+ * slice of the message — nothing but those three digits can reach the screen,
+ * whatever the server put after them.
+ *
+ * Everything that is not a 4xx falls through to `jobsErrorText(err,
+ * "job-detail")` unchanged: 5xx, a non-JSON 2xx and a network failure are
+ * already fixed strings carrying no server text, so there is nothing to
+ * improve on and one implementation keeps all thirteen sections saying the
+ * same thing in the same words.
+ *
+ * `new Error("unauthorized")` never gets here: showJob returns on it before
+ * painting a bar, as every section does.
+ */
+function jobDetailErrorText(err) {
+  // Through the closed table, not a literal: the subject is "任务详情" in
+  // exactly one place, and deleting the row makes this throw rather than
+  // quietly print "undefined加载失败".
+  const subject = errorBarKind("job-detail").subject;
+  const msg = err && err.message ? String(err.message) : "";
+  const m = /^HTTP (4\d\d)/.exec(msg);
+  if (!m) return jobsErrorText(err, "job-detail");
+  // 404 is the common one by far — a deleted task, or a mistyped id in a
+  // pasted link — and it is the only 4xx a reader can do anything about, so
+  // it gets the sentence that says what to try.
+  if (m[1] === "404") {
+    return subject + "加载失败:打不开这条任务,它可能已被删除,或链接里的任务 ID 不对";
+  }
+  return subject + "加载失败:请求被拒绝(HTTP " + m[1] + ")";
+}
+
+/**
+ * #scan-modal-body's wording — the OTHER section that does not pass a 4xx
+ * detail through to the reader.
+ *
+ * Two functions rather than one shared with `jobDetailErrorText`, because the
+ * two things they say are different: the subject is "扫描结果" rather than
+ * "任务详情", and the 404 sentence names a scheduled scan that is gone, not
+ * a task whose id might have been mistyped into a link. Folding them together
+ * would mean a `kind` parameter choosing between two 404 sentences, which is
+ * the same function twice with a switch in front of it.
+ *
+ * Why this endpoint ALSO keeps the 4xx detail off screen. `GET
+ * /api/schedules/:id` answers a miss with `schedule not found: <id>`
+ * (rest-api.ts), so the detail is an internal `sch_…` id. Two of
+ * `jobDetailErrorText`'s three reasons carry over and one does NOT:
+ *
+ *  - The reader learns nothing from it, MORE so than for #detail: there the
+ *    echoed id is the one in the reader's own address bar, here it is a
+ *    string they have never seen — they clicked a row listed by NAME. An
+ *    unfamiliar internal id on screen is noise.
+ *  - The status code says what the reader can act on, but by itself it does
+ *    not say THIS SCAN IS GONE, and `jobsErrorText`'s 4xx branch would only
+ *    manage "扫描结果加载失败:HTTP 404: schedule not found: sch_x". Hence
+ *    the 404 sentence below, which says it in words.
+ *  - NOT carried over: "an outsider can choose those bytes by handing someone
+ *    a link". That is true of #detail, whose id comes off location.hash; it
+ *    is NOT true here. This id comes from the `data-view-id` the page itself
+ *    rendered into the #schedules table, so there is no outside entry point.
+ *    Written down so nobody later repeats it as an established fact — the
+ *    decision rests on the two reasons above, not on this one.
+ *
+ * So the WHOLE 4xx range answers from fixed local strings and `err.message` is
+ * never interpolated; the only thing lifted out is the three-digit code, from
+ * the regex CAPTURE rather than a slice of the message.
+ *
+ * Everything that is not a 4xx falls through to `jobsErrorText(err,
+ * "scan-detail")` byte for byte: 5xx, a non-JSON 2xx and a network failure are
+ * already fixed strings with no server text in them.
+ *
+ * `new Error("unauthorized")` never gets here: showScanDetail returns on it
+ * before painting a bar, as every section does.
+ */
+function scanDetailErrorText(err) {
+  // Through the closed table, not a literal: deleting the row makes this
+  // throw rather than quietly print "undefined加载失败".
+  const subject = errorBarKind("scan-detail").subject;
+  const msg = err && err.message ? String(err.message) : "";
+  // `code` rather than `m`, and deliberately not shared with
+  // jobDetailErrorText's line above: that exact line is a mutation anchor in
+  // dom-job-detail.test.mjs and has to stay unique in this file. The name is
+  // also the better one here — what it captures IS the status code.
+  const code = /^HTTP (4\d\d)/.exec(msg);
+  if (!code) return jobsErrorText(err, "scan-detail");
+  // No "或链接里的 ID 不对" half, unlike #detail: this id was never in a
+  // link, so that advice would be a sentence the reader cannot act on.
+  if (code[1] === "404") {
+    return subject + "加载失败:这条定时扫描已经不在了,可能已被删除";
+  }
+  return subject + "加载失败:请求被拒绝(HTTP " + code[1] + ")";
 }
 
 /**
@@ -517,7 +861,8 @@ function skillUnavailableHtml() {
  * `send(500, { error: err.message })`, i.e. a downstream exception's own words:
  * a tokenised clone URL, a connection string, an internal hostname. That text
  * used to be concatenated into this message verbatim, and the page shows this
- * message in 16 places (9 `alert`, 7 `textContent`). Hence:
+ * message in 16 places (6 `alert`, 7 `textContent`, 3 through
+ * `scheduleOpText`). Hence:
  *
  *   5xx -> a fixed string. The detail is NOT interpolated at all, so what is
  *          or is not in `redactCreds`'s pattern stops mattering on this path.
@@ -554,6 +899,67 @@ function jobsBackoffMs(failStreak) {
 }
 
 /**
+ * Does this failure of /api/auth/me mean "keep the token and try again", or
+ * "clear it and go back to the login gate"? True = keep + retry.
+ *
+ * Deliberately NOT merged into jobsErrorText and deliberately not a flag on
+ * it: this one decides an IDENTITY action, that one produces wording, and a
+ * change made for the sake of one would silently change the other. What the
+ * two DO share is the classification — the three anchored regexes below are
+ * the same three jobsErrorText branches on. render-jobs.test.mjs pins that
+ * with a behavioural cross-check, feeding one list of messages to both,
+ * rather than by reading either body.
+ *
+ * The 401 branch is first for READABILITY, not for correctness: measured on
+ * this checkout the literal "unauthorized" matches none of the three regexes
+ * below it, so moving it changes no answer today. It is written first because
+ * it is the one case where the caller must not retry at all, and because a
+ * later regex loosened into an .includes would start reaching it.
+ */
+function authRetryable(err) {
+  const msg = err && err.message ? String(err.message) : "";
+  // api() throws this exact string on a 401, before its !ok branch, and has
+  // already done setToken("") + me = null + applyMe() + showAuth(). Falling
+  // through to the default `true` would put a 401 into the retry loop: three
+  // more requests carrying a token the server just refused.
+  //
+  // api() now raises the same sentence for a second thing as well — an answer
+  // made under a session that has since been replaced — but that one does not
+  // arrive here: its error carries a sessionStale flag and init()'s loop reads
+  // that flag and breaks before it ever calls this. The answer below would be
+  // the right one anyway (re-sending cannot change a verdict about which
+  // session the answer belongs to); it is simply not the path taken.
+  if (msg === "unauthorized") return false;
+  // 5xx. The server is up enough to answer and may well answer differently a
+  // second from now. httpErrorMessage's "HTTP <code>" prefix is what makes
+  // this readable; change the prefix there and this collapses into the
+  // default below.
+  if (/^HTTP 5\d\d/.test(msg)) return true;
+  // 4xx that is not 401: the server read the request and refused it.
+  //
+  // Measured on this checkout, /api/auth/me cannot produce one. requiredRole
+  // in packages/server/src/auth/authorize.ts names this pathname in its
+  // "viewer" group, viewer is the lowest rank, and the RBAC block in
+  // rest-api.ts answers "no principal" with 401 and "role too low" with 403 —
+  // so 403 is unreachable for the lowest role, the route exists so 404 is
+  // unreachable, and the server emits no 429 anywhere. A 403/404/429 arriving
+  // here therefore came from a proxy, a gateway or a WAF, and this branch is
+  // contract backstop only. A real 429 would need Retry-After handled along
+  // with it; that is a separate pool item, not an exception carved out here.
+  if (/^HTTP 4\d\d/.test(msg)) return false;
+  // A 2xx whose body is not JSON. api() turns that into this ONE fixed
+  // string. Anchored with ^, never `includes`, for jobsErrorText's reason: a
+  // server that echoes the phrase back must not be able to relabel its own
+  // refusal as a transport glitch and earn three more requests.
+  if (/^响应格式异常:/.test(msg)) return true;
+  // A rejected fetch, and anything unrecognised: keep the token, retry. The
+  // asymmetry is the argument — keeping a token that turns out to be dead
+  // costs one more login, clearing a live one costs a session the reader did
+  // nothing to lose.
+  return true;
+}
+
+/**
  * Inlining order = array order. `scripts/build.mjs` reads only this export, so
  * a new top-level function that is not added here becomes a ReferenceError in
  * the browser that `build.test.mjs`'s syntax check cannot see.
@@ -564,12 +970,18 @@ export const INLINE_RENDER_FNS = [
   redactJobError,
   redactJobLogs,
   relTime,
+  jobStatusLabel,
+  jobFindingsCell,
+  sevBadge,
   jobsTableHtml,
   jobErrorHtml,
   jobLogsHtml,
   scanBranchErrorHtml,
   jobsErrorBarHtml,
   jobsErrorText,
+  scheduleOpText,
+  jobDetailErrorText,
+  scanDetailErrorText,
   makeOnceCache,
   elideSecret,
   installBlockHtml,
@@ -578,6 +990,7 @@ export const INLINE_RENDER_FNS = [
   httpErrorMessage,
   jobsBackoffMs,
   errorBarKind,
+  authRetryable,
 ];
 
 export {
@@ -586,12 +999,18 @@ export {
   redactJobError,
   redactJobLogs,
   relTime,
+  jobStatusLabel,
+  jobFindingsCell,
+  sevBadge,
   jobsTableHtml,
   jobErrorHtml,
   jobLogsHtml,
   scanBranchErrorHtml,
   jobsErrorBarHtml,
   jobsErrorText,
+  scheduleOpText,
+  jobDetailErrorText,
+  scanDetailErrorText,
   makeOnceCache,
   elideSecret,
   installBlockHtml,
@@ -600,4 +1019,5 @@ export {
   httpErrorMessage,
   jobsBackoffMs,
   errorBarKind,
+  authRetryable,
 };

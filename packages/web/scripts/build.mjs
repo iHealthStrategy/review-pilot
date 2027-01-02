@@ -203,6 +203,15 @@ const html = `<!doctype html>
       pre code { background: none; border: none; padding: 0; word-break: normal; white-space: pre; }
       #detail { margin-top: 16px; }
       .muted { color: var(--text-dim); font-size: 12.5px; }
+      /* Boot status. Visibility is driven by CONTENT, not by a style write:
+         the text is the single source of truth, so clearing it is the only
+         way to hide it and the two can never disagree. :empty is literal —
+         the element must be authored with nothing between its tags, not even
+         a space. */
+      #boot-status { display: none; margin: 0 0 18px; }
+      #boot-status:not(:empty) { display: block; }
+      #boot-fail { display: none; }
+      #boot-fail:not(:empty) { display: block; margin: 10px 0 0; }
       .token { display: flex; gap: 12px; align-items: center; }
       #user-handle { color: var(--accent-2); font-weight: 500; }
 
@@ -373,12 +382,14 @@ const html = `<!doctype html>
         <a href="#users" data-view="users" id="nav-users" style="display:none">用户管理</a>
       </nav>
       <main>
+        <p class="muted" id="boot-status"></p>
         <div class="view" id="view-tasks">
           <div class="view-head"><h2>任务</h2></div>
           <div class="sub-head">
             <h3>定时任务</h3>
             <button id="open-schedule-modal">+ 新建定时扫描</button>
           </div>
+          <div class="muted" id="schedule-op-error" role="status" aria-live="polite"></div>
           <section id="schedules"><div data-loading>加载中…</div></section>
           <div class="sub-head">
             <h3>一次性任务</h3>
@@ -434,6 +445,7 @@ const html = `<!doctype html>
         <p class="muted" style="margin:0 0 18px">使用统一身份认证登录。账号与密码由身份提供方(authentik)管理,本平台只负责评审与权限。</p>
         <button type="button" id="auth-login">使用 authentik 登录</button>
         <p class="muted result" id="auth-result"></p>
+        <p class="muted result" id="boot-fail"></p>
       </div>
     </div>
 
@@ -630,8 +642,16 @@ const html = `<!doctype html>
       // the local role editor is hidden and roles are shown read-only.
       let rolesManagedExt = false;
       const ROLE_LABEL = { viewer: "游客(只读)", member: "成员(可写)", admin: "管理员" };
+      // 会话代际。只由 setToken 自增 —— 它是这个页面换会话的唯一一道门
+      // (OIDC 回跳落地、登出、api() 吃到 401、init() 被明确拒绝,四处都走它),
+      // 所以自增写在那个函数体里而不是写在调用点上:以后多一个调用点也不会漏。
+      //
+      // 它只认本页自己换会话。另一个标签页直接改 rp_session 不会让它动,那一种
+      // 由 init() 重试循环里的 token() !== sent 接着管 —— 两者覆盖集不同,见该
+      // 处注释。
+      let _sessionGen = 0;
       function token() { return localStorage.getItem("rp_session") || ""; }
-      function setToken(t) { _skillTokCache.invalidate(); if (t) localStorage.setItem("rp_session", t); else localStorage.removeItem("rp_session"); }
+      function setToken(t) { _skillTokCache.invalidate(); _sessionGen += 1; if (t) localStorage.setItem("rp_session", t); else localStorage.removeItem("rp_session"); }
       function canWrite() { return me && (me.role === "member" || me.role === "admin"); }
       function isAdmin() { return me && me.role === "admin"; }
       function headers(extra) {
@@ -640,10 +660,33 @@ const html = `<!doctype html>
         if (t) h["Authorization"] = "Bearer " + t;
         return h;
       }
+      function sessionAlive(g) { return g === _sessionGen; }
+      // 代际丢弃用的错误。message 故意和 api() 的 401 用同一个字:这个页面里的
+      // 守卫比的就是它,而它们在两种情形下要做的事完全一样 —— 什么都别说,直接
+      // 返回。真正要把两者分开的只有 init() 的引导循环,它比的是 sessionStale
+      // 这个自有属性,不是字面。
+      //
+      // 沿着这条路到达那些守卫时,登录门已经盖住页面 —— 但这是一段**论证**,不
+      // 是结构保证:把代际顶上去的 setToken 调用,除了换成新令牌的那一处(OIDC
+      // 回跳落地,在 init() 的第一句,那时页面还没有任何在途请求),其余都同时
+      // 升起了登录门。哪天有人在别处新增一处换成新令牌的 setToken,这段论证就
+      // 不再成立,十几处没有守卫的写路径 sink 会在门还没盖上时显示出来。
+      function staleSession() {
+        const e = new Error("unauthorized");
+        e.sessionStale = true;
+        return e;
+      }
       async function api(path, opts) {
         const o = Object.assign({}, opts || {});
         o.headers = headers(o.headers);
+        // 这次请求属于哪一代会话。o.headers 里的 Bearer 此刻已经定死,下面两个
+        // await 期间页面要是换了会话,回来的答案就属于一个已经不在的会话。
+        const g = _sessionGen;
         const res = await fetch(path, o);
+        // 检查点一,必须排在 401 分支**之前**:一个迟到的 401 走进下面那一行,
+        // 会把 storage 里那个**更新**的会话 setToken("") 掉,顺带升起登录门 ——
+        // 丢掉的是读者刚刚拿到的登录状态。
+        if (!sessionAlive(g)) throw staleSession();
         if (res.status === 401) { setToken(""); me = null; applyMe(); showAuth(); throw new Error("unauthorized"); }
         if (!res.ok) {
           let detail = "";
@@ -655,15 +698,23 @@ const html = `<!doctype html>
         // A 2xx whose body is not JSON: a reverse proxy, a WAF, a captive
         // portal. V8 puts the first ten characters of that body into the
         // SyntaxError's message, and 16 places in this file put e.message
-        // straight on screen (9 alert, 7 out.textContent) — so the parse
+        // straight on screen (6 alert, 7 out.textContent, and 3 through
+        // scheduleOpText — #schedules' inline write buttons) — so the parse
         // failure, not just the HTTP failure, is a channel the response body
         // can travel out on. A fixed string carrying no fragment of it, the
         // same discipline httpErrorMessage's 5xx branch follows. No status is
         // interpolated either: this text reaches all 16 sinks verbatim.
         // The await has to be INSIDE the try, or the rejection escapes it:
         // returning the promise would hand the caller an un-caught rejection.
-        try { return await res.json(); }
+        // The parsed value is held in a local and handed back below rather
+        // than returned from here, which changes nothing about that.
+        let data;
+        try { data = await res.json(); }
         catch { throw new Error("响应格式异常:服务返回的内容不是合法 JSON"); }
+        // 检查点二。fetch 落定只说明响应头到了,正文是在 res.json() 里读完的 ——
+        // 那一段才是数据真正到手的时刻,所以交给调用方之前最后再比一次。
+        if (!sessionAlive(g)) throw staleSession();
+        return data;
       }
       async function load(path, fallback) {
         try { return await api(path); } catch { return fallback; }
@@ -744,6 +795,20 @@ const html = `<!doctype html>
 
       // --- view routing (sidebar + hash) ---
       function showView(name) {
+        // No identity, no protected view. Two states reach here that way: boot
+        // has not finished (or failed) and the gate is up, or the reader just
+        // logged out. In both, every renderX below would paint a NON-ADMIN
+        // version of an admin's page — #usage headed with the per-user wording
+        // at an administrator is the symptom this guard was opened on — and
+        // would fire its requests carrying a token the page has no identity
+        // for. The early return also stops rp_view from being overwritten, so
+        // a half-booted session cannot rewrite where the NEXT one opens.
+        //
+        // One gate here rather than a flag at each call site: the renderX
+        // calls below and the hashchange listener are all downstream of it.
+        // Nothing is undone — whichever view was active stays active under the
+        // gate, and init() replays location.hash once an identity arrives.
+        if (!me) return;
         // The hash is the source of truth so refresh restores the page. Form:
         //   "<view>" or "<view>/<sub>" (tasks/<jobId> keeps an open job detail).
         // Merged views keep old hashes working via aliases:
@@ -772,9 +837,14 @@ const html = `<!doctype html>
       }
       window.addEventListener("hashchange", () => showView(location.hash.slice(1)));
 
+      // 任务列表一次最多取多少条。表脚那句「最多显示最近 N 条」说的就是它,所以
+      // 它必须和 loadJobs 里那条请求串上的数字一字不差。两处对不上,不靠人记得 ——
+      // build.test.mjs 里有一组断言专门盯着这两处的一致性。
+      const JOBS_LIMIT = 50;
+
       function renderJobs(jobs) {
         const host = document.querySelector("#jobs");
-        host.innerHTML = jobsTableHtml(jobs, { canWrite: canWrite(), now: Date.now() });
+        host.innerHTML = jobsTableHtml(jobs, { canWrite: canWrite(), now: Date.now(), limit: JOBS_LIMIT });
         wrapTables(host);
         document.querySelectorAll('#jobs tr[data-job]').forEach((tr) => {
           // Drive the hash so an open job detail is restored on refresh.
@@ -796,17 +866,66 @@ const html = `<!doctype html>
         document.getElementById("jobs-error-text").textContent = jobsErrorText(err, "jobs");
       }
 
+      // #detail's failure used to be indistinguishable from "nothing is open":
+      // load() swallowed the error, handed back null, and the panel was emptied
+      // -- the very same blank showView leaves on a view switch. On the 5s
+      // refresh() tick that meant an open task quietly vanished mid-read.
+      //
+      // The bar replaces the panel whole. Keeping the last good detail on
+      // screen under the bar for a 5xx (and replacing it only for a 4xx) is a
+      // real improvement and a larger change than this one -- it needs an
+      // ownership marker on the rendered detail so a bar from task A is not
+      // left over task B. It is its own pool item, not something skipped here.
       async function showJob(id) {
-        const job = await load("/api/jobs/" + id, null);
         const el = document.getElementById("detail");
-        if (!job) { el.innerHTML = ""; return; }
+        let job;
+        try {
+          // encodeURIComponent because the id comes off location.hash: a "?" or
+          // "#" in it would cut the request path short, and a space or a
+          // non-ASCII character would be left for the browser to guess at. It
+          // stops the request being built WRONG; it is not an injection guard
+          // (escaping on the way out is esc()'s job and is untouched). Server
+          // ids are [A-Za-z0-9_-] and pass through byte for byte.
+          // (Spelled without parentheses on purpose: build.test.mjs counts the
+          // literal f-e-t-c-h-( in the built page to keep api() the only HTTP
+          // gate, and that count does not strip comments.)
+          job = await api("/api/jobs/" + encodeURIComponent(id));
+        } catch (e) {
+          // An "unauthorized" reaching here means the session this request was
+          // made under is over — api() took a 401 itself, or it refused an
+          // answer whose session had already been replaced (the argument for
+          // why the login gate is up on that route too is at staleSession).
+          // Either way a banner would sit under the overlay saying nothing
+          // useful. The
+          // panel is also EMPTIED here, which the other sections do not do:
+          // what is on screen is the previous session's task -- its findings,
+          // its logs, its repo -- and whoever reaches this browser next must
+          // not be left reading it.
+          if (e && e.message === "unauthorized") { el.innerHTML = ""; return; }
+          console.error(e);                        // already redacted; see api()
+          // Built once, then only rewritten. showJob sits on the refresh()
+          // tick, so rebuilding the bar every 5s would take the retry button
+          // out from under a finger and put it out of a keyboard's reach.
+          if (!document.getElementById("job-detail-error")) {
+            el.innerHTML = jobsErrorBarHtml("job-detail");
+          }
+          // Wording AND handler are rewritten on every failure, including the
+          // ones that found the bar already up: open task A, fail, open task B,
+          // fail -- the guard above keeps A's bar, so A's id would stay captured
+          // in the old handler and "重试" would fetch the task the reader left.
+          // Retrying calls showJob(id) rather than refresh(): refresh() would
+          // also re-run the schedules and jobs loads, which did not fail.
+          document.getElementById("job-detail-error-text").textContent = jobDetailErrorText(e);
+          document.getElementById("job-detail-error-retry").onclick = () => showJob(id);
+          return;
+        }
         const findings = (job.findings || []).map((f) =>
-          \`<li><span class="sev sev-\${esc(f.severity)}">[\${esc(f.severity)}]</span> <code>\${esc(f.filePath)}\${f.line ? ":" + esc(f.line) : ""}</code> — <b>\${esc(f.title)}</b><br/><span class="muted">\${esc(f.detail || "")}</span>\${f.suggestion ? "<br/>💡 " + esc(f.suggestion) : ""}</li>\`
+          \`<li>\${sevBadge(f.severity)} <code>\${esc(f.filePath)}\${f.line ? ":" + esc(f.line) : ""}</code> — <b>\${esc(f.title)}</b><br/><span class="muted">\${esc(f.detail || "")}</span>\${f.suggestion ? "<br/>💡 " + esc(f.suggestion) : ""}</li>\`
         ).join("");
         const retry = (job.status === "failed" && canWrite()) ? \`<button id="retry">重试任务</button>\` : "";
         el.innerHTML =
           \`<h2>任务 \${esc(job.id)} \${retry}</h2>\` +
-          \`<p class="muted">引擎 \${esc(job.engine)} · 状态 \${esc(job.status)} · 进度 \${Number(job.progress)||0}%\${jobErrorHtml(job.error)}</p>\` +
+          \`<p class="muted">引擎 \${esc(job.engine)} · 状态 \${esc(jobStatusLabel(job.status))} · 进度 \${Number(job.progress)||0}%\${jobErrorHtml(job.error)}</p>\` +
           \`<h3>问题(\${(job.findings||[]).length})</h3><ul>\${findings || "<li class='muted'>无</li>"}</ul>\` +
           \`<h3>日志</h3><pre>\${jobLogsHtml(job.logs)}</pre>\`;
         const rb = document.getElementById("retry");
@@ -843,6 +962,27 @@ const html = `<!doctype html>
         finally { btn.disabled = false; btn.textContent = label; }
       };
 
+      // #schedules 行内写操作(立即运行 / 启用 / 停用 / 删除)失败时的提示。
+      //
+      // 节点在页面骨架里常驻,而且就在 #schedules 外面,所以 loadSchedules 每
+      // 5 秒整块重写 #schedules.innerHTML 碰不到它 ——「提示扛得住轮询」在这里
+      // 是结构上成立的,不靠任何「已经有了就别重建」的判断。那种判断(showJobsError
+      // 与 showSchedulesError 用的那种)只拦得住重建,拦不住被整块覆盖,放在
+      // #schedules 里面救不回来。
+      //
+      // 不判空、直接用:这个节点是静态骨架的一部分,不是任何一次渲染的产物;
+      // build.test.mjs 有一条断言钉住产物里这个 id 恰好出现一处(那条断言
+      // 按字面量搜,所以这里只提它、不复述那个字面量)。
+      //
+      // 写入一律 textContent:4xx 分支带的是服务端自己的文案。这条链路没有任何
+      // innerHTML 写入点 —— 提示条不带重试按钮,所以连骨架 HTML 都不需要。
+      function clearScheduleOpError() {
+        document.getElementById("schedule-op-error").textContent = "";
+      }
+      function showScheduleOpError(err, op) {
+        document.getElementById("schedule-op-error").textContent = scheduleOpText(err, op);
+      }
+
       function renderSchedules(schedules) {
         const rows = schedules.map((s) => {
           const branches = (s.branches && s.branches.length) ? s.branches.join(", ") : "(全部)";
@@ -872,27 +1012,51 @@ const html = `<!doctype html>
         wrapTables(document.querySelector("#schedules"));
         document.querySelectorAll('#schedules [data-run]').forEach((b) => {
           b.onclick = async () => {
+            // 每次操作开头清掉上一次的提示。必须有:提示条在 #schedules 外面,
+            // 轮询永远不会替它收走,第一次失败、第二次成功之后它会一直挂着
+            // 「…失败」。这是把节点放到 #schedules 外面换来的代价。
+            clearScheduleOpError();
             b.disabled = true; b.textContent = "运行中…";
             try { await api("/api/schedules/" + b.getAttribute("data-run") + "/run", { method: "POST" }); await refresh(); }
-            catch (e) { alert(e.message); b.disabled = false; b.textContent = "立即运行"; }
+            catch (e) {
+              // 按钮态先回滚,再决定说不说话:无论哪种失败,按钮都不能停在
+              // disabled 的「运行中…」上。守卫只负责决定说不说话。
+              b.disabled = false; b.textContent = "立即运行";
+              if (e && e.message === "unauthorized") return;
+              showScheduleOpError(e, "run");
+            }
           };
         });
         document.querySelectorAll('#schedules [data-toggle]').forEach((b) => {
           b.onclick = async () => {
+            clearScheduleOpError();
+            // 一个具名常量,两处读:请求体里送的目标状态,和失败时说「启用」
+            // 还是「停用」,必须是同一个判断(r_a732985b)。各自内联一份
+            // getAttribute 的话,哪天有人改了其中一处,提示会说反。
+            const turningOn = b.getAttribute("data-enabled") !== "true";
             try {
               await api("/api/schedules/" + b.getAttribute("data-toggle"), {
                 method: "PUT", headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ enabled: b.getAttribute("data-enabled") !== "true" }),
+                body: JSON.stringify({ enabled: turningOn }),
               });
               await refresh();
-            } catch (e) { alert(e.message); }
+            } catch (e) {
+              if (e && e.message === "unauthorized") return;
+              showScheduleOpError(e, turningOn ? "enable" : "disable");
+            }
           };
         });
         document.querySelectorAll('#schedules [data-del]').forEach((b) => {
           b.onclick = async () => {
+            // 清提示排在确认框之后:按了「取消」什么都没发生,上一条失败提示
+            // 描述的仍是事实,不该被一次取消掉的操作抹掉。
             if (!confirm("确定删除该定时扫描?")) return;
+            clearScheduleOpError();
             try { await api("/api/schedules/" + b.getAttribute("data-del"), { method: "DELETE" }); await refresh(); }
-            catch (e) { alert(e.message); }
+            catch (e) {
+              if (e && e.message === "unauthorized") return;
+              showScheduleOpError(e, "del");
+            }
           };
         });
         document.querySelectorAll('#schedules [data-view-id]').forEach((b) => {
@@ -900,12 +1064,69 @@ const html = `<!doctype html>
         });
       }
 
+      // #scan-modal-body, one scheduled scan's own result.
+      //
+      // What this used to do: await load("/api/schedules/" + id, null), and
+      // load() hands its fallback back on ANY failure -- a 401, a 5xx, a body
+      // that is not JSON, the network being down. The guard below it then read
+      // "if (!s || !s.lastScan)" and said "尚无扫描结果（还没成功跑过
+      // 一次）" -- a positive, confident statement, and for a scan that has in
+      // fact been running every day it is a statement that is simply false.
+      // "the load failed" and "this scan really has never run" were one
+      // branch; telling them apart needs the exception object itself.
       async function showScanDetail(id) {
-        const s = await load("/api/schedules/" + id, null);
         const body = document.getElementById("scan-modal-body");
-        document.getElementById("scan-modal-title").textContent =
-          "扫描结果 · " + (s ? s.name : id);
-        if (!s || !s.lastScan) {
+        const title = document.getElementById("scan-modal-title");
+        let s;
+        try {
+          // No encodeURIComponent here, unlike showJob: that id comes off
+          // location.hash, this one comes from the data-view-id the page
+          // itself rendered into the #schedules table. If that source ever
+          // changes, this line has to be thought through again.
+          s = await api("/api/schedules/" + id);
+        } catch (e) {
+          // No bar on an "unauthorized", and there are two routes to one now:
+          // api() took a 401 itself, or it refused an answer whose session had
+          // already been replaced (staleSession carries the argument for why
+          // the login gate is up on that route too). Under either, .auth-gate
+          // is z-index 200, inset:0 and opaque while .modal-overlay is only
+          // 100 -- a banner painted under it is one the reader cannot see,
+          // and its 重试 could earn nothing but a second refusal.
+          //
+          // But this branch MUST clear, which a bare "return;" would not do:
+          // closeModal only removes the "open" class, it does not touch what
+          // is inside. So the previous scan's repo, its branches and every
+          // finding are still sitting in #scan-modal-body, with that scan's
+          // name still on the title -- and the session that was allowed to
+          // read them has just ended.
+          if (e && e.message === "unauthorized") { body.innerHTML = ""; title.textContent = "扫描结果"; return; }
+          // The name was not fetched this time, and the id is an internal
+          // string the reader has never seen; the bar below says which
+          // section failed.
+          title.textContent = "扫描结果";
+          body.innerHTML = jobsErrorBarHtml("scan-detail");
+          document.getElementById("scan-detail-error-text").textContent = scanDetailErrorText(e);
+          // Rebound on EVERY failure, because the id is this call's own: open
+          // A, fail, open B, fail -- 重试 has to ask for B, the scan the
+          // reader is looking at.
+          //
+          // No build-once "if (!document.getElementById(...))" guard like
+          // showJob's, and NOT because that guard is harmless here: showJob
+          // needs it because showJob sits on refresh()'s 5s tick, where
+          // rebuilding the bar every beat takes 重试 out from under a finger
+          // and out of a keyboard's reach. showScanDetail is driven by one
+          // click on the 查看 button in #schedules and refresh() never calls
+          // it, so two failures always have a human action between them and
+          // there is no focus to take away. Copying showJob's reasoning over
+          // would be writing down a reason that does not hold here.
+          document.getElementById("scan-detail-error-retry").onclick = () => showScanDetail(id);
+          openModal("scan-modal");
+          return;
+        }
+        title.textContent = "扫描结果 · " + s.name;
+        // One thing only now, and it is true: the load succeeded and this
+        // scan really has not run yet.
+        if (!s.lastScan) {
           body.innerHTML = '<p class="muted">尚无扫描结果（还没成功跑过一次）。</p>';
           openModal("scan-modal");
           return;
@@ -914,12 +1135,13 @@ const html = `<!doctype html>
         const head = \`<p class="muted">\${esc(r.repoFullName)} · \${esc(r.date)} · 共 \${r.totalFindings} 个问题，\${r.branches.length} 个分支</p>\`;
         const sections = (r.branches || []).map((b) => {
           if (b.error) {
-            return \`<h3>\${esc(b.branch)} <span class="muted">(\${b.commitCount} commits)</span> — <span class="sev sev-major">⚠️ 评审失败</span></h3>\${scanBranchErrorHtml(b.error)}\`;
+            // sev-major 在这里借的是 --amber 那个配色,不是严重度:走到这一支的分支根本没有 findings,也就没有 severity。和 sevBadge 产出的同名 class 只是撞了色,别把它读成「这个分支是严重级」。本轮已拍板:维持现状,不换类名。它已有逐字守护 —— 其中包括 test/dom-scan-detail.test.mjs 里「扫描详情的严重度标签是中文,class 没变」那条用例对这整个 span 的断言,以及 test/baseline-scan-detail.mjs 里 BORROWED 的那几条。
+            return \`<h3>\${esc(b.branch)} <span class="muted">(\${b.commitCount} 个提交)</span> — <span class="sev sev-major">⚠️ 评审失败</span></h3>\${scanBranchErrorHtml(b.error)}\`;
           }
           const items = (b.findings || []).map((f) =>
-            \`<li><span class="sev sev-\${esc(f.severity)}">[\${esc(f.severity)}]</span> <code>\${esc(f.filePath)}\${f.line ? ":" + esc(f.line) : ""}</code> — <b>\${esc(f.title)}</b><br/><span class="muted">\${esc(f.detail || "")}</span>\${f.suggestion ? "<br/>💡 " + esc(f.suggestion) : ""}</li>\`
+            \`<li>\${sevBadge(f.severity)} <code>\${esc(f.filePath)}\${f.line ? ":" + esc(f.line) : ""}</code> — <b>\${esc(f.title)}</b><br/><span class="muted">\${esc(f.detail || "")}</span>\${f.suggestion ? "<br/>💡 " + esc(f.suggestion) : ""}</li>\`
           ).join("");
-          return \`<h3>\${esc(b.branch)} <span class="muted">(\${b.commitCount} commits)</span> — \${(b.findings||[]).length} 个问题</h3><ul>\${items || "<li class='muted'>无</li>"}</ul>\`;
+          return \`<h3>\${esc(b.branch)} <span class="muted">(\${b.commitCount} 个提交)</span> — \${(b.findings||[]).length} 个问题</h3><ul>\${items || "<li class='muted'>无</li>"}</ul>\`;
         }).join("");
         body.innerHTML = head + (sections || '<p class="muted">今日无改动。</p>');
         openModal("scan-modal");
@@ -1033,9 +1255,11 @@ const html = `<!doctype html>
         let tokens = null, err = null;
         try { tokens = await api("/api/tokens"); }
         catch (e) {
-          // api() has already cleared the token and raised the login gate: the
-          // section is behind an overlay, and a retry button under it would only
-          // earn another 401. Same precedent as loadJobs.
+          // The session this request was made under is over — a 401, or an
+          // answer refused because the session had already been replaced; the
+          // login gate is up either way (staleSession). The section is behind
+          // an overlay, and a retry button under it would only earn another
+          // refusal. Same precedent as loadJobs.
           if (e && e.message === "unauthorized") return;
           err = e;
         }
@@ -1642,9 +1866,21 @@ const html = `<!doctype html>
         // 显示公开的,没有这一节,一个私有规则集 —— auto-grow 默认就建私有 ——
         // 除了作者谁也看不见。
         //
-        // 下面两个常量里的前导换行加 17 个空格同样是输出的一部分,理由见
-        // MINE_HEAD。
-        const ALL_INTRO = "\\n                 " + \`<p class="muted">每个人名下的规则集(含<b>私有</b>),按用户分组。<b>生效</b>=评审真正会加载的条数,<b>命中</b>=其中真的抓到过问题的条数(与「用量统计」里的「规则贡献」同一口径)。「查看规则」看全文;「编辑」以管理员身份修改,保存后对该规则集的所有使用者立即生效。</p>\`;
+        // 这一段说明三态共用一个 <p>,但尾段分两档。恒定段讲这一节是什么、怎么
+        // 分组,三态都成立。尾段的成功态版本是给屏幕上那张表写的图注:「生效 /
+        // 命中」说的是 renderAdminRulesets 写进 #rs-admin-list 的那一格,「查看
+        // 规则」「编辑」是那一格旁边两个按钮的字面名字。失败态与真空态都不渲染
+        // ALL_BODY,那一格和那两个按钮一个都不在,图注没有指代对象 —— 这两档
+        // 因此换成 IDLE 版:同样的事实,主语从「屏幕上那一格」换成「规则集本身」
+        // 和「管理员在这一节里有什么权限」,不带时态,也不对当前有几条规则集表
+        // 态(r_81b26342 的情形三:部分句子在失败时不成立,就把那部分改写掉)。
+        //
+        // ALL_INTRO_HEAD 与 ALL_BODY 里的前导换行加 17 个空格同样是输出的一部
+        // 分,理由见 MINE_HEAD。READY 与 IDLE 都不带前导空白 —— 它们接在 HEAD
+        // 后面,不另起一行。
+        const ALL_INTRO_HEAD = "\\n                 " + \`<p class="muted">每个人名下的规则集(含<b>私有</b>),按用户分组。\`;
+        const ALL_INTRO_READY = \`<b>生效</b>=评审真正会加载的条数,<b>命中</b>=其中真的抓到过问题的条数(与「用量统计」里的「规则贡献」同一口径)。「查看规则」看全文;「编辑」以管理员身份修改,保存后对该规则集的所有使用者立即生效。</p>\`;
+        const ALL_INTRO_IDLE = \`每个规则集都带两个数:<b>生效</b>是评审真正会加载的条数,<b>命中</b>是其中真的抓到过问题的条数,与「用量统计」里的「规则贡献」同一口径。管理员能读到任意一个规则集的全文,也能直接改,改动对该规则集的所有使用者立即生效。</p>\`;
         const ALL_BODY =
           "\\n                 " + \`<input id="rs-admin-filter" style="max-width:320px;margin-bottom:10px" placeholder="按用户 / 规则集 / 项目筛选" />\`
           + "\\n                 " + \`<div id="rs-admin-list"></div>\`;
@@ -1662,6 +1898,11 @@ const html = `<!doctype html>
         // 收成一个名字之前,请求闸与渲染闸一失配,末尾那句 filter.value 当场抛
         // TypeError;收成一个名字之后,那条路结构上不存在了。
         const allReady = admin && !allErr && all.length > 0;
+        // 第三个读它的地方。说明段的档位必须和渲染档位走同一个闸,理由同上面
+        // 那一段:各写一份表达式的话,会出现「筛选框画出来了、图注却说没有按钮」
+        // 这种自相矛盾的半截页面,而且没有任何断言拦得住。放在这里而不是放在
+        // 上面那三个常量旁边,是因为它要读这个闸,必须排在定义之后。
+        const ALL_INTRO = ALL_INTRO_HEAD + (allReady ? ALL_INTRO_READY : ALL_INTRO_IDLE);
         const allSection = () => {
           // 非管理员走这里,输出零字节。err 分支一律排在它后面:把「你不是管理
           // 员」画成一条 403 错误条,是本轮最不该出现的写法。
@@ -1676,8 +1917,9 @@ const html = `<!doctype html>
           // 集合 —— 「从一堆里挑出几个」这个动作在零条上根本不成立。正面判据只
           // 有一条,就是上面那个 allReady:真的有东西可筛才给筛选器,失败与真空
           // 都是它的补集。
-          // 另:ALL_INTRO 末句讲「查看规则」看全文、「编辑」以管理员身份修改,
-          // 而这两档屏幕上并没有对应按钮。与失败态同判决,本轮不改那段文案。
+          // 这两档拿到的 ALL_INTRO 是 IDLE 版:尾段讲的是规则集本身带哪两个数、
+          // 管理员对它们有什么权限,不是屏幕上那一格和那两个按钮。见 ALL_INTRO
+          // 的定义。
           if (allErr) return ALL_HEAD_ERR + ALL_INTRO + jobsErrorBarHtml("rulesets-all");
           // !admin 与 allErr 都已经在上面返回过了,剩下的两档由 allReady 分:真
           // 的有东西可筛 → 筛选框加列表容器;没有 → 那一句空态文案。空态句归这
@@ -1890,8 +2132,9 @@ const html = `<!doctype html>
         let skill = null, skillErr = null;
         try { skill = await api("/api/usage/skill" + q); }
         catch (e) {
-          // 401 时 api() 已经清了 token、升起了登录罩,后面两个请求不再发出 ——
-          // 与上面 /api/usage 的 return 同一个理由。
+          // 这次请求所属的会话已经结束 —— 吃到 401,或者答案属于一个已经被换掉
+          // 的会话(见 staleSession);两种情形下登录罩都已经盖上,后面两个请求
+          // 不再发出 —— 与上面 /api/usage 的 return 同一个理由。
           if (e && e.message === "unauthorized") return;
           skillErr = e;
         }
@@ -2151,10 +2394,6 @@ curl \${o}/api/jobs      -H "Authorization: Bearer rpat_…"</pre>
         const tone = pct >= 80 ? "rate-good" : pct >= 50 ? "rate-mid" : "rate-low";
         return \`<span class="\${tone}"><b>\${pct}%</b></span> <span class="muted">\${n}/\${d} \${unit}</span>\`;
       }
-      const SEV_LABEL = { critical: "致命", major: "严重", minor: "次要", info: "提示" };
-      function sevBadge(sev) {
-        return \`<span class="sev sev-\${esc(sev)}">\${esc(SEV_LABEL[sev] || sev)}</span>\`;
-      }
 
       // --- Users (admin only) ---
       // --- Review gate: per-project attestation enforcement policy (admin) ---
@@ -2248,9 +2487,11 @@ curl \${o}/api/jobs      -H "Authorization: Bearer rpat_…"</pre>
         let users = null, err = null;
         try { users = await api("/api/users"); }
         catch (e) {
-          // api() has already cleared the token and raised the login gate: the
-          // section is behind an overlay, and a retry button under it would only
-          // earn another 401. Same precedent as renderTokens.
+          // The session this request was made under is over — a 401, or an
+          // answer refused because the session had already been replaced; the
+          // login gate is up either way (staleSession). The section is behind
+          // an overlay, and a retry button under it would only earn another
+          // refusal. Same precedent as renderTokens.
           if (e && e.message === "unauthorized") return;
           err = e;
         }
@@ -2266,7 +2507,9 @@ curl \${o}/api/jobs      -H "Authorization: Bearer rpat_…"</pre>
         // /api/auth/me — a different request, one that succeeded — and its second
         // sentence ("请在 authentik 中调整用户所属的组") is still something the
         // reader can act on with the table missing, so it stays, and stays ABOVE
-        // the bar (r_81b26342 case 3).
+        // the bar (r_81b26342 case 3). Its FIRST sentence is the half of case 3
+        // that does not survive, and it now has two tiers — see NOTE_HEAD_OK /
+        // NOTE_HEAD_ERR below.
         let section;
         if (err) {
           section = jobsErrorBarHtml("users");
@@ -2276,8 +2519,16 @@ curl \${o}/api/jobs      -H "Authorization: Bearer rpat_…"</pre>
           ).join("");
           section = \`<table><thead><tr><th>名称</th><th>邮箱</th><th>角色</th><th>创建时间</th></tr></thead><tbody>\${rows}</tbody></table>\`;
         }
+        // 「此处只读」指的是表里那一列只读的角色单元格(roleCell)。表被错误条
+        // 整条替换掉之后它没有指代对象,所以失败态换成一句讲这个页面本身的话:
+        // 这个页面不接受改角色,这件事和表在不在无关,而且它和第 2 句接得上 ——
+        // 不在这改,去 authentik 改。第 2 句两态都成立,原文一个字不动。
+        // 两档的开头逐字相同,既因为那半句本来就是部署事实、与表无关,也因为
+        // dom-probes 的 USERS_PROBE 靠这个前缀在 #users 里认出这一段。
+        const NOTE_HEAD_OK = "角色由身份提供方(authentik)按用户组统一管理,此处只读。";
+        const NOTE_HEAD_ERR = "角色由身份提供方(authentik)按用户组统一管理,不在这个页面上改。";
         const note = rolesManagedExt
-          ? '<p class="muted">角色由身份提供方(authentik)按用户组统一管理,此处只读。请在 authentik 中调整用户所属的组。</p>'
+          ? '<p class="muted">' + (err ? NOTE_HEAD_ERR : NOTE_HEAD_OK) + '请在 authentik 中调整用户所属的组。</p>'
           : "";
         document.querySelector("#users").innerHTML = note + section;
         if (err) {
@@ -2327,10 +2578,11 @@ curl \${o}/api/jobs      -H "Authorization: Bearer rpat_…"</pre>
         try {
           schedules = await api("/api/schedules");
         } catch (e) {
-          // api() already cleared the token and raised the login gate on a
-          // 401, so the section sits behind an overlay; a banner under it
-          // would only mislead. Same guard, same reason, as loadJobs and
-          // renderTokens.
+          // The session this request was made under is over — a 401, or an
+          // answer refused because the session had already been replaced; the
+          // login gate is up either way (staleSession), so the section sits
+          // behind an overlay and a banner under it would only mislead.
+          // Same guard, same reason, as loadJobs and renderTokens.
           if (e && e.message === "unauthorized") return;
           console.error(e);                        // already redacted; see api()
           showSchedulesError(e);
@@ -2350,10 +2602,15 @@ curl \${o}/api/jobs      -H "Authorization: Bearer rpat_…"</pre>
         if (Date.now() < jobsSkipUntil) return;   // still backing off; skip this tick
         let jobs;
         try {
+          // 这里的 50 必须和 JOBS_LIMIT 相同:页面表脚把它当成「最多显示最近多少
+          // 条」讲给用户听。保留成字面量是有意的 —— 测试里有一条绝对值断言直接盯
+          // 着这条请求串本身;双写之间的漂移由那组一致性断言守住。
           jobs = await api("/api/jobs?limit=50");
         } catch (e) {
-          // api() already cleared the token and raised the login gate on a 401,
-          // so the list sits behind an overlay; putting a load-failure banner on top of that
+          // The session this request was made under is over — a 401, or an
+          // answer refused because the session had already been replaced; the
+          // login gate is up either way (staleSession), so the list sits
+          // behind an overlay and a load-failure banner on top of that
           // would only mislead. Nor does it advance the backoff, which would
           // otherwise swallow the first refresh after signing back in.
           if (e && e.message === "unauthorized") return;
@@ -2380,14 +2637,115 @@ curl \${o}/api/jobs      -H "Authorization: Bearer rpat_…"</pre>
         if (v === "tasks" && sub) showJob(sub);
       }
 
+      // Boot retry schedule: three attempts, sleeping between them.
+      //
+      // Why its own ladder and not one of the page's existing timers:
+      //   setInterval(refresh, 5000) drives several blocks at once and
+      //   refresh() opens with its own identity guard, so making it carry boot
+      //   retries would be a second job inside one timer.
+      //   jobsBackoffMs's ladder exists to take LOAD OFF a background poll.
+      //   This is the opposite job: it blocks the first screen and wants a
+      //   definite answer fast. loadJobs already says as much where it reads
+      //   jobsSkipUntil.
+      // Not injectable on purpose: the DOM harness drives these with Chrome's
+      // virtual clock, so four seconds of page time cost well under a second
+      // of wall clock and no test seam has to exist in shipped code.
+      const BOOT_RETRY_DELAYS_MS = [1000, 3000];
+
       async function init() {
         consumeAuthFragment(); // pick up a session/error returned by the OIDC redirect
         if (token()) {
-          try {
-            const meRes = await api("/api/auth/me");
-            me = meRes.user;
-            rolesManagedExt = !!meRes.rolesManagedExternally;
-          } catch { me = null; }
+          const boot = document.getElementById("boot-status");
+          // Written synchronously, BEFORE the first await: while identity is
+          // unknown this is the only thing in <main>, because showView has not
+          // run and every view is display:none.
+          boot.textContent = "正在连接服务,重试中…";
+          let retryable = true;
+          // 这个循环有两种「没拿到身份」的结局,收尾处要分开对待,所以多记
+          // 一个标志:代际检查命中(会话在请求飞行中被换掉)是其中一种。
+          let sessionChanged = false;
+          for (let i = 0; i < BOOT_RETRY_DELAYS_MS.length + 1; i++) {
+            // The token this attempt is made with. If it changed while the
+            // request was in flight — the reader logged out, or logged in
+            // again — the answer belongs to a session that is gone, so drop it
+            // and stop: this loop no longer has a say.
+            //
+            // The general case is handled one layer down now: api() stamps
+            // each request with the session generation and refuses to hand
+            // back an answer made under a generation that is gone. This check
+            // stays because the two cover different sets — the counter only
+            // moves when THIS page calls setToken, while comparing the token
+            // string against storage also catches another tab rewriting
+            // rp_session. Both end in the same two statements, so they cannot
+            // disagree about what to do; whichever notices first wins.
+            const sent = token();
+            try {
+              const meRes = await api("/api/auth/me");
+              if (token() !== sent) { me = null; sessionChanged = true; break; }
+              me = meRes.user;
+              rolesManagedExt = !!meRes.rolesManagedExternally;
+              break;
+            } catch (e) {
+              me = null;
+              // 代际丢弃:api() 判定这次回答属于一个已经不在的会话。它不是一次
+              // 失败,重发只会拿回同一个结论,所以不经 authRetryable、不占这个
+              // 循环的重试预算,也不写任何「连接失败」。收尾处按 sessionChanged
+              // 那一支走。
+              if (e && e.sessionStale) { sessionChanged = true; break; }
+              // authRetryable reads only e.message and answers true/false. The
+              // message itself carries the endpoint path and must not reach
+              // the DOM, so nothing below writes it anywhere.
+              retryable = authRetryable(e);
+              if (!retryable) break;
+              if (i < BOOT_RETRY_DELAYS_MS.length)
+                await new Promise((r) => setTimeout(r, BOOT_RETRY_DELAYS_MS[i]));
+            }
+          }
+          // Success, retries exhausted and refused-outright all pass here.
+          boot.textContent = "";
+          // 代际检查命中时两条路都不走(fu_7cebead2)。
+          //
+          // 不写「连接服务失败」:服务刚刚正常应答了这一次请求,只是答案属于
+          // 一个已经不在的会话。retryable 还停在它的初值 true 上,所以这一支
+          // 原本会写出那句话 —— 一句假话。
+          //
+          // 也不清令牌:storage 里躺着的是一个**更新**的会话,清掉它等于把
+          // 用户刚拿到的登录状态扔了。
+          //
+          // 两条都不走。收尾由下面那一支接手,写出一句固定提示。
+          //
+          // 用新令牌自动重走一次是另一条路,**本轮范围之外**:它要带的次数
+          // 上限、与现有重试预算的隔离、以及防止连续换令牌打转的论证都还没有
+          // 定下来。所以这一支仍然要读者自己刷新一次,区别只在于页面现在把
+          // 这件事说出来了。
+          if (!me && !sessionChanged) {
+            // Only the retryable kinds end with the token still in place, and
+            // only they get a word about it. Fixed text, textContent, no part
+            // of any message or URL.
+            if (retryable)
+              document.getElementById("boot-fail").textContent =
+                "连接服务失败,请稍后重试(登录状态仍然保留)";
+            // Otherwise the server read the request and refused it: the login
+            // gate IS the whole story, and saying the connection failed would
+            // be a false sentence. Drop the token so the reader comes back
+            // through the identity provider. api() has already done this for a
+            // 401; doing it again is idempotent and keeps one rule here
+            // instead of two. #auth-result is touched by neither path, so an
+            // OIDC error already sitting there stays readable.
+            else setToken("");
+          }
+          // 代际检查命中。storage 里躺着的是一个**更新**的会话,页面却停在
+          // 登录门上一个字不说 —— 读者没有理由知道按一下 F5 就能进去。这一句
+          // 把它说出来。固定文案,textContent,不插值任何 message、URL、令牌
+          // 或 id。
+          //
+          // 条件写成 !me 而不是 sessionChanged:要判断的是「这一趟没有拿到
+          // 身份」,那才是这句话成立的条件。两者在今天恒等(设 sessionChanged
+          // 的两处都同时把 me 置空后 break,之后没有任何地方再写 me),按 !me
+          // 判是直接判那件事本身。
+          else if (!me)
+            document.getElementById("boot-fail").textContent =
+              "登录状态已变化,请刷新页面后继续";
         }
         applyMe();
         if (me) {

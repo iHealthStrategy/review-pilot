@@ -90,6 +90,63 @@ test("Scheduler.tick: fires a due config, delivers, records lastRunAt + result",
   assert.equal(sent.length, 1);
 });
 
+// Credentials injected into a downstream exception, and what the one redaction
+// pass is expected to turn them into. Written out literally on purpose: the
+// expectation must not be computed by the code under test.
+const RAW =
+  "git fetch https://ci-bot:ghp_AAAABBBBCCCCDDDD@github.com/acme/web.git failed: fatal: Authentication failed";
+const REDACTED =
+  "git fetch https://***@github.com/acme/web.git failed: fatal: Authentication failed";
+
+test("Scheduler: creds in a scan failure are redacted before lastResult is stored", async () => {
+  const store = new FileScheduleStore();
+  await store.init();
+  const c = await store.create({
+    name: "n", platform: "github", repoFullName: "a/b",
+    timeOfDay: "02:00", delivery: { type: "feishu", webhookUrl: "h" },
+  });
+  const scan = {
+    scan: async (): Promise<ScanResult> => {
+      throw new Error(RAW);
+    },
+  } as unknown as ScheduledScanService;
+  const scheduler = new Scheduler({
+    store, scan, now: () => after,
+    log: () => {}, // the failure path also logs; keep it out of the test output
+  });
+
+  await scheduler.runConfig(c);
+  assert.equal((await store.get(c.id))?.lastResult, "error: " + REDACTED);
+});
+
+test("Scheduler: creds in a Feishu delivery failure are redacted in lastResult", async () => {
+  const store = new FileScheduleStore();
+  await store.init();
+  const c = await store.create({
+    name: "n", platform: "github", repoFullName: "a/b",
+    timeOfDay: "02:00", delivery: { type: "feishu", webhookUrl: "h" },
+  });
+  const scan = {
+    scan: async (): Promise<ScanResult> => ({
+      repoFullName: "a/b", date: "2026-06-10", branches: [], totalFindings: 0,
+    }),
+  } as unknown as ScheduledScanService;
+  const scheduler = new Scheduler({
+    store, scan, now: () => after,
+    feishuSender: async () => {
+      throw new Error(RAW);
+    },
+  });
+
+  // The scan itself succeeded, so lastResult is the "ok: ..." summary with the
+  // delivery failure spliced on; the spliced-in reason is what must be washed.
+  await scheduler.runConfig(c);
+  assert.equal(
+    (await store.get(c.id))?.lastResult,
+    "ok: 0 finding(s) across 0 branch(es); delivery failed: " + REDACTED,
+  );
+});
+
 test("Scheduler: a schedule can't run concurrently; running flag + reconcile", async () => {
   const store = new FileScheduleStore();
   await store.init();

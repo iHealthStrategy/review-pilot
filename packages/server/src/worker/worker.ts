@@ -2,6 +2,7 @@ import type { Finding, Platform, Severity } from "../domain/entities.js";
 import { EntityNotFoundError, type Repository } from "../persistence/repository.js";
 import type { GitProvider } from "../providers/git-provider.js";
 import { buildCheckRun } from "../review/check-run.js";
+import { redactErrorText } from "../review/git-safety.js";
 import type { ReviewService } from "../review/review-service.js";
 import { deliverSummaryComment, formatFindingsComment } from "./comment-format.js";
 
@@ -99,7 +100,7 @@ export class Worker {
         } catch (err) {
           await this.repo.appendJobLog(
             jobId,
-            `check run skipped (non-fatal): ${(err as Error).message}`,
+            `check run skipped (non-fatal): ${redactErrorText((err as Error).message)}`,
           );
         }
       }
@@ -112,7 +113,11 @@ export class Worker {
       await this.repo.transitionReviewJob(jobId, "succeeded", { progress: 100 });
       return { jobId, status: "succeeded", findings: findings.length, commentId: comment.id };
     } catch (err) {
-      const message = (err as Error).message;
+      // One capture, one constant: `message` feeds the job log, the persisted
+      // job.error and the returned outcome. Redacting where it is captured is
+      // the only shape in which those three cannot drift apart (washing at each
+      // use leaves "two of three done" invisible in the diff).
+      const message = redactErrorText((err as Error).message);
       await this.repo.appendJobLog(jobId, `failed: ${message}`);
       await this.repo.transitionReviewJob(jobId, "failed", { error: message });
       return { jobId, status: "failed", error: message };

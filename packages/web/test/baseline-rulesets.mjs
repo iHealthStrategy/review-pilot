@@ -2,8 +2,7 @@
  * Byte-level comparison of #rulesets against a baseline commit — a MANUAL
  * tool, re-based every round, not a fixed proof of one round's result.
  *
- * Run it by hand:   node test/baseline-rulesets.mjs
- *          or:      RP_BASELINE=<sha> node test/baseline-rulesets.mjs
+ * Run it by hand:   RP_BASELINE=<sha> node test/baseline-rulesets.mjs
  *
  * What it does: extracts the baseline commit with `git archive`, runs the REAL
  * build in that tree, and drives the SAME probe and the SAME stub routes
@@ -18,28 +17,41 @@
  * round deliberately changed it fails on `assert.equal` and reads exactly like
  * a regression, which is worse than useless.
  *
- * As it stands (bl_897702b8-4da, the admin vacant state):
+ * As it stands (bl_9c598491-1f3, the explanation's tail in the two states that
+ * render no table; the table below was written against 8c02d8c):
  *
  *   MUST AGREE
- *     admin,     stage 1  — all four loads healthy, data in every section
+ *     admin,     stage 1  — all four loads healthy, data in every section. The
+ *                           tail is still the caption, and ALL_INTRO_HEAD +
+ *                           ALL_INTRO_READY has to come out byte-identical to
+ *                           the single constant on the baseline
+ *     admin,     stage 11 — ONLY 我的规则集 500s; 全部用户规则集 loaded fine, so
+ *                           its tail is the caption here too. This is the one
+ *                           that proves the tier follows this section's own
+ *                           allReady and not "some request failed". It sat in
+ *                           MUST DIFFER for bl_9e610ae3, whose change really
+ *                           did land on 我的规则集; this round does not touch it
  *     non-admin, stage 1  — the admin section is absent either way
  *
  *   MUST DIFFER
- *     admin, stage 11 / 13 — bl_9e610ae3: the baseline swallowed the failure
- *                            through `load()`'s fallback and printed an empty
- *                            state; now it paints a bar
- *     admin, stage 20      — THIS round: a genuinely empty 200 used to render a
- *                            dead filter box over an empty div, and now renders
- *                            one sentence instead. 还没有规则集 and 社区暂无公开
- *                            规则集 are untouched; so is 「· 0 个规则集」, which
- *                            is a real count
+ *     admin, stage 13      — THIS round: ?scope=all 500s, so there is no cell
+ *                            and there are no 查看规则 / 编辑 buttons for the
+ *                            tail to caption. It switches to ALL_INTRO_IDLE,
+ *                            which talks about what a ruleset carries and what
+ *                            an admin may do with it. The bar and the
+ *                            ALL_HEAD_ERR heading are untouched
+ *     admin, stage 20      — THIS round: the vacant state takes the same IDLE
+ *                            tail — the two states share one version, see the
+ *                            round's design 2.4. 还没有任何用户的规则集 and
+ *                            「· 0 个规则集」 are untouched
  *
  * The MUST DIFFER half is not decoration: without it the comparisons above
  * would be proving nothing.
  *
  * Whitespace is why this exists at all. Three runs of "newline + N spaces" in
  * the old concatenation were OUTPUT, not source indentation, and this round
- * moved them into escaped string constants (MINE_HEAD, ALL_INTRO, ALL_BODY).
+ * moved them into escaped string constants (MINE_HEAD, ALL_INTRO_HEAD,
+ * ALL_BODY).
  * Miscounting one of those 13 or 17 spaces changes the page and NOTHING in
  * `npm test` notices — this script is the only thing that would.
  *
@@ -55,7 +67,8 @@
  * once", "a 200 that really is empty still says so, on all three sections" and
  * "a non-admin never sees the admin section". This script is the byte-level
  * confirmation on top of them: those cases read named facts off the page, and
- * a stray space inside MINE_HEAD / ALL_INTRO / ALL_BODY / ALL_EMPTY is not one
+ * a stray space inside MINE_HEAD / ALL_INTRO_HEAD / ALL_BODY / ALL_EMPTY is
+ * not one
  * of them.
  */
 import { strict as assert } from "node:assert";
@@ -76,7 +89,16 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = dirname(HERE);
 const REPO_ROOT = dirname(dirname(WEB_ROOT));
 
-const BASELINE = process.env.RP_BASELINE || "f4c718c";
+// 刻意没有默认 sha。这个脚本每轮都要重新挑参照,写死一个默认值等于埋一个会过期
+// 的快照:过期那天它跑得起来、然后对拍失败,读上去跟一个真回归一模一样
+// (r_e1186524)。缺参数就在这里停住,比那种红有用得多。退出码 2 专门留给「你没
+// 给参数」,对拍真的对不上走的是另一条路。
+const BASELINE = process.env.RP_BASELINE;
+if (!BASELINE) {
+  console.error("用法: RP_BASELINE=<sha> node test/baseline-rulesets.mjs");
+  console.error("没有默认 sha:参照提交每轮都变,写死一个只会过期成假回归。");
+  process.exit(2);
+}
 
 const MEMBER = {
   "/api/auth/me": () => ({
@@ -147,40 +169,47 @@ async function main() {
 
     const base = await probeOf(chrome, baseWeb, `baseline ${BASELINE}`);
     const head = await probeOf(chrome, WEB_ROOT, "head");
-    compare(base, head, ["s1"], "admin");
+    // s11 rides along with s1: only 我的规则集 fails there, 全部用户规则集 is
+    // healthy, so this round must leave it byte-identical. That is the half of
+    // the proof the success-path comparison alone cannot give — it shows the
+    // new tier is driven by this section's own allReady and does not slide
+    // over just because something else on the page went down.
+    compare(base, head, ["s1", "s11"], "admin");
 
-    // The reverse assertion, without which the line above proves nothing:
-    // on a failure the baseline swallowed the error and printed the empty
-    // state, and that is what bl_9e610ae3 changed.
-    for (const stage of ["s11", "s13"]) {
+    // The reverse assertion, without which the lines above prove nothing.
+    // s13 is the failure state of THIS section: the tail stopped captioning a
+    // cell and two buttons that are not on screen. Everything else about the
+    // stage — the bar, the ALL_HEAD_ERR heading, the missing count — is the
+    // same on both sides, so the whole of this difference is the explanation.
+    for (const stage of ["s13"]) {
       assert.notEqual(
         norm(head.result[stage].html),
         norm(base.result[stage].html),
         `${stage} is identical to the baseline — the round changed nothing`,
       );
       console.log(
-        `admin ${stage}: differs, as intended (baseline bars=${base.result[stage].totalBars} ` +
-        `mineLie=${base.result[stage].mineLie} allTally=${base.result[stage].allTally}, ` +
-        `head bars=${head.result[stage].totalBars} mineLie=${head.result[stage].mineLie} ` +
-        `allTally=${head.result[stage].allTally})`,
+        `admin ${stage}: differs, as intended — the explanation switched tiers ` +
+        `(both sides: bars=${base.result[stage].totalBars}/${head.result[stage].totalBars} ` +
+        `allTally=${base.result[stage].allTally}/${head.result[stage].allTally} ` +
+        `adminList=${base.result[stage].adminList}/${head.result[stage].adminList})`,
       );
     }
 
-    // Stage 20 differs too, but for a different reason and with a different
-    // shape, so it gets its own line rather than joining the loop above: that
-    // loop's log is about a failure that stopped lying, and this one is about
-    // a dead control that went away. One log line saying both would be saying
-    // neither.
+    // Stage 20 takes the same new tail, but it is a different state reaching
+    // it for a different reason — a real zero rather than a load that failed —
+    // so it keeps its own line rather than joining the loop above. The two
+    // sharing one version is this round's decision, not an accident, and a
+    // single log line covering both would hide which of them was checked.
     assert.notEqual(
       norm(head.result.s20.html),
       norm(base.result.s20.html),
       "s20 is identical to the baseline — the vacant state was not changed",
     );
     console.log(
-      `admin s20: differs, as intended (baseline adminFilter=${base.result.s20.adminFilter} ` +
-      `adminList=${base.result.s20.adminList} allTally=${base.result.s20.allTally}, ` +
-      `head adminFilter=${head.result.s20.adminFilter} adminList=${head.result.s20.adminList} ` +
-      `allTally=${head.result.s20.allTally})`,
+      `admin s20: differs, as intended — the explanation switched tiers ` +
+      `(both sides: adminFilter=${base.result.s20.adminFilter}/${head.result.s20.adminFilter} ` +
+      `adminList=${base.result.s20.adminList}/${head.result.s20.adminList} ` +
+      `allTally=${base.result.s20.allTally}/${head.result.s20.allTally})`,
     );
 
     const baseM = await probeOf(chrome, baseWeb, `baseline ${BASELINE} (member)`, MEMBER);

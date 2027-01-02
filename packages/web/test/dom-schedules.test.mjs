@@ -405,10 +405,15 @@ const M1 = {
     "        try {",
     '          schedules = await api("/api/schedules");',
     "        } catch (e) {",
-    "          // api() already cleared the token and raised the login gate on a",
-    "          // 401, so the section sits behind an overlay; a banner under it",
-    "          // would only mislead. Same guard, same reason, as loadJobs and",
-    "          // renderTokens.",
+    // These four lines are PROSE, and they are part of the anchor only
+    // because this control replaces the whole body. When that comment is
+    // reworded the needle has to follow it, or `mutate` refuses with "0
+    // occurrences" and this control silently stops being one (r_ad8f9627).
+    "          // The session this request was made under is over — a 401, or an",
+    "          // answer refused because the session had already been replaced; the",
+    "          // login gate is up either way (staleSession), so the section sits",
+    "          // behind an overlay and a banner under it would only mislead.",
+    "          // Same guard, same reason, as loadJobs and renderTokens.",
     '          if (e && e.message === "unauthorized") return;',
     "          console.error(e);                        // already redacted; see api()",
     "          showSchedulesError(e);",
@@ -441,16 +446,18 @@ const M3 = {
 
 const M4 = {
   file: (tree) => tree.buildMjs,
-  // The guard line alone appears three times in the file; anchoring on the two
-  // lines under it puts the mutation inside loadSchedules and lets mutate()'s
-  // exactly-once check do its job.
-  needle:
-    '          if (e && e.message === "unauthorized") return;\n'
-    + "          console.error(e);                        // already redacted; see api()\n"
-    + "          showSchedulesError(e);",
-  replacement:
-    "          console.error(e);\n"
-    + "          showSchedulesError(e);",
+  // That guard line is one of fifteen byte-identical copies in build.mjs —
+  // every read path's catch opens the same way. Naming loadSchedules as the
+  // scope is what makes it unique here, so the needle can be the single line
+  // this control is actually about. It used to have to drag the next two lines
+  // along just to be unique, which also meant the mutation quietly deleted the
+  // `already redacted` comment beside console.error — an edit this control
+  // never meant to make.
+  needle: {
+    scope: "loadSchedules",
+    needle: '          if (e && e.message === "unauthorized") return;\n',
+  },
+  replacement: "",
 };
 
 const M5 = {

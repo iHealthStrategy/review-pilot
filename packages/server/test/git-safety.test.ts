@@ -4,6 +4,7 @@ import {
   assertSafeCloneUrl,
   assertSafeGitArg,
   redactCreds,
+  redactErrorText,
 } from "../src/review/git-safety.js";
 
 test("assertSafeGitArg: rejects option-like refs/branches", () => {
@@ -28,4 +29,22 @@ test("redactCreds: masks inline user:token@ credentials", () => {
     "git clone -- https://***@github.com/a/b.git",
   );
   assert.equal(redactCreds("no creds here"), "no creds here");
+});
+
+test("redactErrorText: a string message goes through the one redactCreds pass", () => {
+  assert.equal(
+    redactErrorText("git clone -- https://x-access-token:abc123@github.com/a/b.git"),
+    "git clone -- https://***@github.com/a/b.git",
+  );
+  assert.equal(redactErrorText("no creds here"), "no creds here");
+});
+
+test('redactErrorText: a non-string is passed through (the "undefined" trap)', () => {
+  // `(err as Error).message` is typed string but is `undefined` when something
+  // non-Error was thrown. redactCreds(undefined) returns the literal text
+  // "undefined", which would turn "there was no error message" into "the error
+  // message is junk" — and, downstream, make the web side render an error line
+  // for a job that has no error. This guard is what keeps the absent value absent.
+  assert.equal(redactErrorText(undefined as unknown as string), undefined);
+  assert.equal(redactErrorText(null as unknown as string), null);
 });

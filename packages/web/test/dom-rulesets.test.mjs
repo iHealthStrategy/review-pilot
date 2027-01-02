@@ -37,6 +37,19 @@ const BAR_PREFIX = "项目必选规则加载失败:";
 const ALL_EMPTY_MSG =
   "还没有任何用户的规则集。大家用 skill 跑过评审后会自动沉淀出第一个(默认私有),这里会按用户分组列出。";
 
+// 全部用户规则集 那一段说明的尾段分两档,靠这三个串分辨。成功态尾段给屏幕上
+// 那张表做图注(「生效 / 命中」指的是表里那一格,「查看规则」「编辑」是那一格旁
+// 边两个按钮的名字);失败态与真空态屏幕上没有那一格也没有那两个按钮,尾段换成
+// 讲规则集本身与管理员权限的 IDLE 版。三者互不为子串,所以同一条 introText 上
+// 的 includes / !includes 能把两档分开。
+const INTRO_READY_A = "生效=评审真正会加载的条数";
+const INTRO_READY_B = "「查看规则」看全文";
+const INTRO_IDLE = "每个规则集都带两个数";
+// 说明段里一个都不许出现的词。它只管说明段(introText),不管整节的 text:真空
+// 态那一节的 text 本来就含 ALL_EMPTY_MSG,那是空态句本身、由真实的 0 计数撑着,
+// 不在此列。
+const INTRO_LIES = ["暂无", "没有", "一个都没有", "目前"];
+
 const trees = [];
 after(async () => {
   for (const tr of trees) await tr.cleanup().catch(() => {});
@@ -402,6 +415,10 @@ test("premise: all three ruleset scopes render for an admin, and each is asked o
   assert.equal(s.adminListFilled, true, "renderAdminRulesets really filled the list");
   assert.equal(s.totalBars, 0, "a healthy render paints no bar at all");
   assert.equal(s.card, true, "and the install card renders");
+  // V1.1 成功态的说明段:尾段仍是给那张表写的图注,逐字沿用改写前的原文。
+  assert.ok(s.all.introText.includes(INTRO_READY_A), s.all.introText);
+  assert.ok(s.all.introText.includes(INTRO_READY_B), s.all.introText);
+  assert.ok(!s.all.introText.includes(INTRO_IDLE), "the idle tail must not reach a healthy render");
 });
 
 test("a 500 on 我的规则集 paints the bar instead of claiming there are none", async (t) => {
@@ -415,6 +432,10 @@ test("a 500 on 我的规则集 paints the bar instead of claiming there are none
   // The whole point of the round.
   assert.equal(s.mineLie, false, "a failed load must never say 还没有规则集");
   assert.equal(s.mine.tables, 0, "and must not render a table over data it does not have");
+  // 全部用户规则集 这一节在本阶段是成功的(只有 mine 500),所以它的说明段
+  // 必须还是图注那一档。档位只跟这一节自己的 allReady 走,不被邻节的失败带偏。
+  assert.ok(s.all.introText.includes(INTRO_READY_A), s.all.introText);
+  assert.ok(!s.all.introText.includes(INTRO_IDLE), "a neighbour failing must not switch this tail");
 });
 
 test("that bar covers 我的规则集 and nothing else under #rulesets", async (t) => {
@@ -579,6 +600,12 @@ test("a 500 on 全部用户规则集 keeps the heading and the explanation, drop
     !s.all.text.includes(ALL_EMPTY_MSG),
     "a failed load must not be reported as 真的一个都没有",
   );
+  // V1.2 失败态的说明段换成 IDLE 版:屏幕上没有那一格、也没有「查看规则」
+  // 「编辑」两个按钮,给不存在的东西写图注就是在教人点点不着的按钮。改写后
+  // 两句讲的是规则集本身带哪两个数、管理员有什么权限,数据没到时照样成立。
+  assert.ok(s.all.introText.includes(INTRO_IDLE), s.all.introText);
+  assert.ok(!s.all.introText.includes(INTRO_READY_A), "no caption for a cell that is not on screen");
+  assert.ok(!s.all.introText.includes(INTRO_READY_B), "and none for buttons that are not either");
   // And it covers that section only.
   assert.equal(s.totalBars, 1, `one failure, one bar: ${JSON.stringify(s.barIds)}`);
   assert.ok(s.mine.tables >= 1, "我的规则集 still renders its table");
@@ -694,6 +721,13 @@ test("a 200 that really is empty still says so, on all three sections", async (t
   assert.equal(s.adminList, false, "也不给一个什么都不说的空 div");
   assert.equal(s.adminListFilled, false, "renderAdminRulesets is not called in this state");
   assert.ok(s.all.text.includes(ALL_EMPTY_MSG), s.all.text);
+  // V1.3 真空态的说明段与失败态共用同一版。两句都不涉及「当前有多少条」:
+  // 「每个规则集都带两个数」在零条上是空量化,「管理员能读到任意一个」是全称
+  // 量化,零条上同样为真。两态的区别由错误条与上面这句空态句各自承担,说明段
+  // 不去重说一遍。
+  assert.ok(s.all.introText.includes(INTRO_IDLE), s.all.introText);
+  assert.ok(!s.all.introText.includes(INTRO_READY_A), s.all.introText);
+  assert.ok(!s.all.introText.includes(INTRO_READY_B), s.all.introText);
   // And only there. 我的规则集 and 社区规则集 have empty states of their own,
   // with their own wording; this one must not leak across a section boundary.
   assert.ok(!s.mine.text.includes(ALL_EMPTY_MSG), "not in 我的规则集");
@@ -704,6 +738,28 @@ test("a 200 that really is empty still says so, on all three sections", async (t
   // is held by the RULESETS_SEED_PROBE case below, which jumps in from the
   // usage table with a seed actually set; the two are stated separately and
   // on purpose.
+});
+
+test("no state of 全部用户规则集 lets its explanation claim there is nothing", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await getSections(gate.chrome);
+
+  // 说明段讲的是制度 —— 这一节是什么、规则集带哪两个数、管理员有什么权限。
+  // 它在任何一态下都不该替错误条或空态句去说「当前有没有东西」:失败态说了就
+  // 是撒谎(请求挂了,不知道库里有没有),真空态说了就是把该归空态句的话重说
+  // 一遍。s1 / s11 是成功态,s13 是失败态,s20 是真空态,三态都在。
+  //
+  // 作用域只到 introText,不到 s.all.text:真空态那一节的 text 本来就含
+  // ALL_EMPTY_MSG(「还没有任何用户的规则集」),那是空态句自己,由真实的 0 计数
+  // 撑着、本轮不改,对整节下这张词表必然误报。
+  for (const k of ["s1", "s11", "s13", "s20"]) {
+    const t2 = keyOf(r, k).all.introText;
+    assert.ok(typeof t2 === "string" && t2.length > 0, `${k}: no explanation paragraph at all`);
+    for (const lie of INTRO_LIES) {
+      assert.ok(t2.indexOf(lie) < 0, `${k} explanation claims ${lie}: ${t2}`);
+    }
+  }
 });
 
 test("each retry button really re-runs the render and brings all three back", async (t) => {
@@ -1006,15 +1062,23 @@ test("negative control: without the vacant branch the dead filter box comes back
 });
 
 /**
- * Mutation M-E3: the vacant sentence is written into ALL_INTRO instead of into
- * its own branch. The vacant state then looks right — which is the trap — and
- * the FAILURE state starts claiming nobody has a ruleset.
+ * Mutation M-E3: the vacant sentence is written into ALL_INTRO_HEAD — the one
+ * segment all three states share — instead of into its own branch. The vacant
+ * state then looks right, which is the trap, and the FAILURE state starts
+ * claiming nobody has a ruleset.
+ *
+ * The anchor used to be the tail of ALL_INTRO. That tail now exists only in
+ * ALL_INTRO_READY, which the failure state never reaches, so a mutation there
+ * would be invisible on s13 and this control would pass for the wrong reason.
+ * Re-anchored to the shared head (r_ad8f9627: move the test anchor, do not
+ * bend the production code back). The proposition is unchanged and the three
+ * assertions below are untouched.
  */
 const M_E3 = {
   file: (tree) => tree.buildMjs,
-  needle: "保存后对该规则集的所有使用者立即生效。</p>",
+  needle: "每个人名下的规则集(含<b>私有</b>),按用户分组。",
   replacement:
-    "保存后对该规则集的所有使用者立即生效。还没有任何用户的规则集。大家用 skill 跑过评审后会自动沉淀出第一个(默认私有),这里会按用户分组列出。</p>",
+    "每个人名下的规则集(含<b>私有</b>),按用户分组。还没有任何用户的规则集。大家用 skill 跑过评审后会自动沉淀出第一个(默认私有),这里会按用户分组列出。",
 };
 
 test("negative control: the vacant sentence inside ALL_INTRO makes a 500 claim 真的一个都没有", async (t) => {
@@ -1033,6 +1097,42 @@ test("negative control: the vacant sentence inside ALL_INTRO makes a 500 claim �
     "the failure state now prints the vacant sentence, under its own error bar",
   );
   assert.deepEqual(s13.all.bars, ["rulesets-all-error"], "bar and claim on the same screen");
+});
+
+/**
+ * Mutation M-N1: ALL_INTRO_IDLE goes back to carrying ALL_INTRO_READY's text —
+ * one edit, the string literal and nothing else. The failure and vacant states
+ * then print a caption for a table cell that is not on screen and for two
+ * buttons that are not there either, which is exactly what this round took out.
+ */
+const M_N1 = {
+  file: (tree) => tree.buildMjs,
+  needle:
+    "每个规则集都带两个数:<b>生效</b>是评审真正会加载的条数,<b>命中</b>是其中真的抓到过问题的条数,与「用量统计」里的「规则贡献」同一口径。管理员能读到任意一个规则集的全文,也能直接改,改动对该规则集的所有使用者立即生效。</p>",
+  replacement:
+    "<b>生效</b>=评审真正会加载的条数,<b>命中</b>=其中真的抓到过问题的条数(与「用量统计」里的「规则贡献」同一口径)。「查看规则」看全文;「编辑」以管理员身份修改,保存后对该规则集的所有使用者立即生效。</p>",
+};
+
+test("negative control: the idle tail back as the caption makes both states point at nothing", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await runSections(gate.chrome, "rs_mn1", M_N1);
+
+  assert.equal(r.done, true, `the control's own run must finish too (title=${r.title}, error=${r.error})`);
+  const s13 = r.result.s13;
+  const s20 = r.result.s20;
+  assert.equal(s13.error, undefined, `s13 threw: ${s13.error}`);
+  assert.equal(s20.error, undefined, `s20 threw: ${s20.error}`);
+  // Both tiers collapse to one, and it is the wrong one for these two states.
+  assert.ok(s13.all.introText.includes(INTRO_READY_B), "the failure state names the buttons again");
+  assert.ok(!s13.all.introText.includes(INTRO_IDLE), "and the rewritten tail is gone");
+  assert.ok(s20.all.introText.includes(INTRO_READY_B), "so does the vacant state");
+  assert.ok(!s20.all.introText.includes(INTRO_IDLE));
+  // The healthy state is untouched: that is what makes this one edit, not two.
+  assert.ok(r.result.s1.all.introText.includes(INTRO_READY_B), "s1 still reads the same");
+  // Neither state has the buttons it just named.
+  assert.equal(s13.adminList, false, "no list container on the failure state");
+  assert.equal(s20.adminList, false, "nor on the vacant one");
 });
 
 // ---------------------------------------------------------------------------
