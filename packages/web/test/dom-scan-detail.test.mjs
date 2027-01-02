@@ -67,6 +67,19 @@ const EMPTY_HTML = '<p class="muted">尚无扫描结果（还没成功跑过一�
  */
 assert.ok(!EMPTY_HTML.includes("'"), "the literal must survive single-quoting");
 const EMPTY_HTML_SRC = "'" + EMPTY_HTML + "'";
+/**
+ * stage 9 的两个分支各自那一行 <h3> 的量词段,按 innerHTML 序列化后的形态逐字
+ * 写死。数值来自 scan-detail-fixture.mjs 的 withScan():正常分支 commitCount 3
+ * 且四条 finding,b.error 分支 commitCount 1。
+ *
+ * 两条都**带后缀**。只断言 "(3 个提交)" 是不够的:两处的前半段一模一样,会互相
+ * 兜底,单侧改错照样全绿。
+ *
+ * H3_ERR 的尾巴和本文件里「借色标记」那条断言的字面量重合 —— 这是有意的重叠,
+ * 不为去重而合并(r_fe914df7):那一条守的是 class 没被误伤,这一条守的是量词。
+ */
+const H3_OK = '<span class="muted">(3 个提交)</span> — 4 个问题';
+const H3_ERR = '<span class="muted">(1 个提交)</span> — <span class="sev sev-major">⚠️ 评审失败</span>';
 
 const trees = [];
 after(async () => {
@@ -340,6 +353,25 @@ test("扫描详情的严重度标签是中文,class 没变", async (t) => {
     s.html.includes('<span class="sev sev-major">⚠️ 评审失败</span>'),
     `b.error 分支那个借色标记被改动误伤了: ${s.html}`,
   );
+});
+
+// 本轮:两个分支 <h3> 上的提交数量词。判据是 s.html 的**精确子串**,不是
+// includes("个提交") —— 后者会被另一处命中而假绿,也放得过「(3 个提交次)」这
+// 种半吊子写法。两处拆成两个用例,不塞进一条:node:test 在用例内遇到第一个失败
+// 断言就终止(r_5032e706),拆开之后「哪条变异红了哪条判定」是结构性成立的,不
+// 靠断言顺序推理。主运行由 getRun() 共享,多一个 test 不多跑一次 Chrome。
+test("扫描详情:正常分支的提交数是中文量词", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const s = stageOf(await getRun(gate.chrome), "sevOk");
+  assert.ok(s.html.includes(H3_OK), `正常分支那一行的量词不是中文: ${s.html}`);
+});
+
+test("扫描详情:评审失败分支的提交数是中文量词", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const s = stageOf(await getRun(gate.chrome), "sevOk");
+  assert.ok(s.html.includes(H3_ERR), `b.error 分支那一行的量词不是中文: ${s.html}`);
 });
 
 test("扫描详情:词表外的严重度原样回显,注入不成为元素", async (t) => {
@@ -732,4 +764,54 @@ test("control MS4: 退回裸属性访问,原型上的键名就把函数源码带
   // 这个说法的运行时凭据就是它。
   assert.equal(r.result.sevOk.sevCells[1].text, "严重");
   assert.equal(byCls(SEV_WEIRD).text, SEV_WEIRD);
+});
+
+// --- 提交数量词 ------------------------------------------------------------
+// MS7:b.error 分支那一行的量词退回英文。needle 必须带 sev-major 那个后缀 ——
+// 裸的 " 个提交)</span>" 在整文件里是两处,mutate 会当场报「不是恰好 1 次」。
+// scope:"showScanDetail" 救不了场:两处本来就都在这个函数体里。
+const MS7 = {
+  file: (tree) => tree.buildMjs,
+  needle: ' 个提交)</span> — <span class="sev sev-major">',
+  replacement: ' commits)</span> — <span class="sev sev-major">',
+};
+// MS8:同一个编辑,落在正常分支那一行。needle 里的 \${ 是必需的:build.mjs 整份
+// 页面脚本是模板字符串,源码里字面就是反斜杠加 ${(b.findings。单引号串里写
+// \\${ 得到的字节才是 \${ —— 和本文件 MS5 / MS6 同一写法。
+const MS8 = {
+  file: (tree) => tree.buildMjs,
+  needle: ' 个提交)</span> — \\${(b.findings',
+  replacement: ' commits)</span> — \\${(b.findings',
+};
+
+/** 变异只动了一处:产物里旧形态恰好留下一处。 */
+function assertOneEnglishCount(r) {
+  const n = r.builtHtml.split(" commits)").length - 1;
+  assert.equal(n, 1, `变异应当只在产物里留下一处英文量词,实际 ${n} 处`);
+}
+
+test("control MS7: 评审失败分支的量词退回英文时,只有那一条判定翻转", async (t) => {
+  const r = await control(t, "sd_ms7", MS7);
+  if (!r) return;
+  assertOneEnglishCount(r);
+  const s = r.result.sevOk;
+  // 变异真的生效了 —— 没有这一句,任何「仍绿」都可能只是因为什么都没改。
+  assert.ok(
+    s.html.includes('<span class="muted">(1 commits)</span> — <span class="sev sev-major">'),
+    `MS7 没把量词退回去,这条对照什么也证明不了: ${s.html}`,
+  );
+  // 交叉:正常分支那一条**不受影响**,所以两条判定各守各的那一处。
+  assert.ok(s.html.includes(H3_OK), "MS7 把正常分支也带坏了");
+});
+
+test("control MS8: 正常分支的量词退回英文时,只有那一条判定翻转", async (t) => {
+  const r = await control(t, "sd_ms8", MS8);
+  if (!r) return;
+  assertOneEnglishCount(r);
+  const s = r.result.sevOk;
+  assert.ok(
+    s.html.includes('<span class="muted">(3 commits)</span> — 4 个问题'),
+    `MS8 没把量词退回去,这条对照什么也证明不了: ${s.html}`,
+  );
+  assert.ok(s.html.includes(H3_ERR), "MS8 把 b.error 分支也带坏了");
 });
