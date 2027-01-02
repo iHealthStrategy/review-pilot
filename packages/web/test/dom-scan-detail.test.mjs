@@ -642,27 +642,29 @@ const MS1 = {
   replacement: SEV_SPAN_SRC,
 };
 // MS3:查表里的一个中文文案写错。两条路径共用 sevBadge,所以两边都该红 ——
-// 这里只证扫描详情这一侧。SEV_LABEL 整行在全文件唯一,不需要 scope。
+// 这里只证扫描详情这一侧。sevBadge 连同 SEV_LABEL 已搬进 src/render-jobs.mjs,
+// 下面四条因此都改打那个文件;SEV_LABEL 整行在该文件里唯一,不需要 scope。
 const MS3 = {
-  file: (tree) => tree.buildMjs,
+  file: (tree) => tree.renderJobs,
   needle: 'major: "严重"',
   replacement: 'major: "严正"',
 };
-// MS5:sevBadge 文本那一半的 esc 没了。注入样本于是被解析成一个真元素。
+// MS5:sevBadge 文本那一半的 escHtml 没了。注入样本于是被解析成一个真元素。
+// render-jobs.mjs 不是模板串,源码里字面就是 ${,不像 build.mjs 那样要写 \${。
 const MS5 = {
-  file: (tree) => tree.buildMjs,
+  file: (tree) => tree.renderJobs,
   needle: {
     scope: "sevBadge",
-    needle: '>\\${esc(Object.prototype.hasOwnProperty.call(SEV_LABEL, sev) ? SEV_LABEL[sev] : sev)}<',
+    needle: '>${escHtml(Object.prototype.hasOwnProperty.call(SEV_LABEL, sev) ? SEV_LABEL[sev] : sev)}<',
   },
-  replacement: '>\\${Object.prototype.hasOwnProperty.call(SEV_LABEL, sev) ? SEV_LABEL[sev] : sev}<',
+  replacement: '>${Object.prototype.hasOwnProperty.call(SEV_LABEL, sev) ? SEV_LABEL[sev] : sev}<',
 };
-// MS6:sevBadge **class 属性**那一半的 esc 没了。带双引号的样本于是把属性提前
-// 闭合,span 上多出一个 data-probe。
+// MS6:sevBadge **class 属性**那一半的 escHtml 没了。带双引号的样本于是把属性
+// 提前闭合,span 上多出一个 data-probe。
 const MS6 = {
-  file: (tree) => tree.buildMjs,
-  needle: { scope: "sevBadge", needle: 'sev-\\${esc(sev)}' },
-  replacement: 'sev-\\${sev}',
+  file: (tree) => tree.renderJobs,
+  needle: { scope: "sevBadge", needle: 'sev-${escHtml(sev)}' },
+  replacement: 'sev-${sev}',
 };
 
 /** 变异只动了一处:产物里旧形态恰好出现一次,别处没有被顺手改掉。 */
@@ -740,12 +742,12 @@ test("control MS6: class 那半的 esc 没了,带引号的值就把属性提前�
 // MS4:查表退回裸属性访问,即本轮那条红线被拆掉。两条路径共用 sevBadge,所以两
 // 边的原型键判定都该红 —— 这里只证扫描详情这一侧。
 const MS4 = {
-  file: (tree) => tree.buildMjs,
+  file: (tree) => tree.renderJobs,
   needle: {
     scope: "sevBadge",
-    needle: '\\${esc(Object.prototype.hasOwnProperty.call(SEV_LABEL, sev) ? SEV_LABEL[sev] : sev)}',
+    needle: '${escHtml(Object.prototype.hasOwnProperty.call(SEV_LABEL, sev) ? SEV_LABEL[sev] : sev)}',
   },
-  replacement: '\\${esc(SEV_LABEL[sev] || sev)}',
+  replacement: '${escHtml(SEV_LABEL[sev] || sev)}',
 };
 
 test("control MS4: 退回裸属性访问,原型上的键名就把函数源码带上屏", async (t) => {

@@ -217,6 +217,31 @@ function jobFindingsCell(status, raw) {
 }
 
 /**
+ * 问题清单里的严重度标记。任务详情(showJob)、扫描结果(showScanDetail)与用
+ * 量统计(renderUsage)都用它。
+ *
+ * SEV_LABEL 写在**函数体内**,不是模块顶层:scripts/build.mjs 只把
+ * INLINE_RENDER_FNS 里的函数逐个 toString 注入页面,模块级的 const 一个字都不
+ * 会进产物,挪上去就是浏览器里的 ReferenceError —— 而源码断言一概看不见。
+ * jobStatusLabel 的闭表同理。
+ *
+ * 查表只认自有属性。本文件里别处的查表(jobStatusLabel 等几处)早就是这个写
+ * 法,sevBadge 是最后一个例外 —— 纵深防御,把红线补齐,不是因为眼下有谁在打
+ * 它。
+ *
+ * 可达面说清楚:写入侧会校验 —— review/prompt.ts 的 SEVERITIES 集合把词表外的
+ * 值回落成 info,api/rest-api.ts 的 sanitize 筛不中就把整条丢掉。读库那一侧则
+ * **一律不校验**:sql / mongo / file 三个仓储把 severity 和整个 findings 数组
+ * 都只做类型断言(写成 as Severity、as SkillFinding[] 那样),JSON 列与快照文
+ * 件解析出来什么就是什么。所以这里的原型保护不是为某一条通路准备的,它对本函
+ * 数的**全部**调用点一视同仁。
+ */
+function sevBadge(sev) {
+  const SEV_LABEL = { critical: "致命", major: "严重", minor: "次要", info: "提示" };
+  return `<span class="sev sev-${escHtml(sev)}">${escHtml(Object.prototype.hasOwnProperty.call(SEV_LABEL, sev) ? SEV_LABEL[sev] : sev)}</span>`;
+}
+
+/**
  * Render the jobs table from the real `GET /api/jobs` DTO:
  * `ReviewJob` minus `logs` (the list does not ship it) plus the derived
  * `pullRequest` ({number,title,url} | null) and `findingsCount`.
@@ -940,6 +965,7 @@ export const INLINE_RENDER_FNS = [
   relTime,
   jobStatusLabel,
   jobFindingsCell,
+  sevBadge,
   jobsTableHtml,
   jobErrorHtml,
   jobLogsHtml,
@@ -968,6 +994,7 @@ export {
   relTime,
   jobStatusLabel,
   jobFindingsCell,
+  sevBadge,
   jobsTableHtml,
   jobErrorHtml,
   jobLogsHtml,

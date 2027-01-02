@@ -1883,7 +1883,9 @@ test("问题列表的严重度标记走 sevBadge,不再自己拼英文方括号"
 });
 
 test("SEV_LABEL 的键与服务端的严重度词表同进同退", async () => {
-  const src = stripLineComments(await readBuild());
+  // 闭表本轮随 sevBadge 一起搬进了 src/render-jobs.mjs(它在那里写在 sevBadge
+  // 的函数体内),所以这里读的是那个文件,不再是 scripts/build.mjs。
+  const src = stripLineComments(await readFile(resolve(root, "src/render-jobs.mjs"), "utf8"));
   // 测试侧**手写**一份,不从被测代码算(r_a145da0e)。这四个值的权威定义在
   // packages/server/src/api/rest-api.ts 里那个
   //   const SEVERITIES: readonly Severity[] = [...]

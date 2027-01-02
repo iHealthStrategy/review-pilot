@@ -2347,20 +2347,6 @@ curl \${o}/api/jobs      -H "Authorization: Bearer rpat_…"</pre>
         const tone = pct >= 80 ? "rate-good" : pct >= 50 ? "rate-mid" : "rate-low";
         return \`<span class="\${tone}"><b>\${pct}%</b></span> <span class="muted">\${n}/\${d} \${unit}</span>\`;
       }
-      const SEV_LABEL = { critical: "致命", major: "严重", minor: "次要", info: "提示" };
-      // 查表只认自有属性。仓库里别处的查表(render-jobs.mjs 的 jobStatusLabel
-      // 等几处)早就是这个写法,sevBadge 是最后一个例外 —— 纵深防御,把红线补
-      // 齐,不是因为眼下有谁在打它。
-      //
-      // 可达面说清楚:写入侧会校验 —— review/prompt.ts 的 SEVERITIES 集合把词表
-      // 外的值回落成 info,api/rest-api.ts 的 sanitize 筛不中就把整条丢掉。读库
-      // 那一侧则**一律不校验**:sql / mongo / file 三个仓储把 severity 和整个
-      // findings 数组都只做类型断言(写成 as Severity、as SkillFinding[] 那样),
-      // JSON 列与快照文件解析出来什么就是什么。所以这里的原型保护不是为某一条
-      // 通路准备的,它对本函数的**全部**调用点一视同仁。
-      function sevBadge(sev) {
-        return \`<span class="sev sev-\${esc(sev)}">\${esc(Object.prototype.hasOwnProperty.call(SEV_LABEL, sev) ? SEV_LABEL[sev] : sev)}</span>\`;
-      }
 
       // --- Users (admin only) ---
       // --- Review gate: per-project attestation enforcement policy (admin) ---
