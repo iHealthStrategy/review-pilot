@@ -10,21 +10,21 @@
  * 模块里,两边看到的响应完全一样),然后比 #scan-modal-body 的 innerHTML 与
  * #scan-modal-title 的 textContent。
  *
- * 这一轮(严重度标签中文化)的口径 —— 两半都有:
+ * 这一轮(扫描详情的提交数量词中文化)的口径 —— 两半都有:
  *
  *   必须不同,而且只能按本轮声明的那条变换不同
  *     scanned  200 且有 lastScan(一个正常分支 + 一个 b.error 分支,把
- *              scanBranchErrorHtml 那一支也渲染出来)。问题列表里的严重度标记
- *              从 [major] 这样的英文方括号形态变成「严重」这样的中文标签,
- *              class 一个字节不动。脚本不是简单地判「两边不一样」—— 那几乎没有
- *              判别力 —— 而是把基线串按下面那条变换推一遍,要求结果与 HEAD
- *              逐字节相等(r_8cfb81d3)。变换只认「class 是 sev sev-X、内容恰好
- *              是 [X]」的那种 span,所以 b.error 分支里那个借配色用的
- *              sev-major 标记不在它的射程内,脚本另配一条断言守住这一点。
+ *              scanBranchErrorHtml 那一支也渲染出来)。两个分支 <h3> 上的提交数
+ *              量词从 (N commits) 变成 (N 个提交),别处一个字节不动。脚本不是
+ *              简单地判「两边不一样」—— 那几乎没有判别力 —— 而是把基线串按下面
+ *              那条变换推一遍,要求结果与 HEAD 逐字节相等(r_8cfb81d3)。变换锚
+ *              在那个 muted 量词 span 的整体形态上,不是裸的 commits,所以
+ *              b.error 分支里那个借配色用的 sev-major 标记不在它的射程内,脚本
+ *              另配一条诊断断言守住这一点。
  *
  *   必须一致
- *     never    200 且没有 lastScan(「尚无扫描结果」那句)。这条路径上没有
- *              findings,变换在它上面是恒等,两边仍须逐字节相同。
+ *     never    200 且没有 lastScan(「尚无扫描结果」那句)。这条路径上不渲染任何
+ *              分支,变换在它上面是恒等,两边仍须逐字节相同。
  *
  *   本轮没有改任何失败路径,失败态不在这个脚本的射程内(它只驱动两个成功态)。
  *
@@ -32,7 +32,7 @@
  * 只按一条声明的变换变」的双向证明。下一轮再改这一段时,把变换函数一起换掉,
  * 不要在它上面叠加第二条规则。
  *
- * 标题也比:上一轮把它的写入点挪进了 try 之后,本轮没有碰它,两边必须仍然一致。
+ * 标题也比:本轮没有碰标题的写入点,两边必须仍然一致。
  *
  * 用**单独的** SCAN_DETAIL_BASELINE_PROBE,不复用常驻那条:后者会驱动失败
  * stage,而失败态在基线树上本来就该不同,拿它对拍等于让这个脚本为本轮的目的
@@ -43,8 +43,10 @@
  *     一条因为与代码无关的理由而失败的常驻用例,比没有这条用例更糟;
  *   - 每跑一次 npm test 就多两棵树、两次 build、两次 Chrome 启动。
  * 成功路径的**常驻**护栏在 test/dom-scan-detail.test.mjs 里:V0(健康加载真的
- * 画出两种分支)与 V2(空态那句逐字节钉死)。本脚本是架在它们之上的字节级
- * 确认:那两条读的是页面上有名有姓的事实,模板里多一个空格不是其中之一。
+ * 画出两种分支)、V2(空态那句逐字节钉死),以及本轮新加的「扫描详情:正常分支
+ * 的提交数是中文量词」与「扫描详情:评审失败分支的提交数是中文量词」两条。本脚
+ * 本是架在它们之上的字节级确认:那几条读的是页面上有名有姓的事实,模板里多一个
+ * 空格不是其中之一。
  */
 import { strict as assert } from "node:assert";
 import { execFile } from "node:child_process";
@@ -65,26 +67,23 @@ const WEB_ROOT = dirname(HERE);
 const REPO_ROOT = dirname(dirname(WEB_ROOT));
 
 // 本轮开工前的 HEAD。
-const BASELINE = process.env.RP_BASELINE || "874558a";
+const BASELINE = process.env.RP_BASELINE || "41311ac";
 
 const sha = (s) => createHash("sha256").update(s, "utf8").digest("hex").slice(0, 16);
 
-// 本轮声明的**唯一**变换:问题列表里的严重度标记从 [X] 变成中文标签,class 不
-// 动。期望值由基线串程序化推出,不是照抄 HEAD 的输出 —— 照抄等于没有守护
-// (r_8cfb81d3)。
+// 本轮声明的**唯一**变换:两个分支 <h3> 里的提交数量词从英文 commits 变成中文
+// 「个提交」,别处一个字节不动。期望值由基线串程序化推出,不是照抄 HEAD 的输出
+// —— 照抄等于没有守护(r_8cfb81d3)。
 //
-// SEV_LABEL 在这里**手写一份**,不从 build.mjs 解析出来:解析出来就成了同源
-// 期望(r_a145da0e)。它和生产侧那份的一致性,由 test/build.test.mjs 的四键对齐
-// 断言与两个 dom-*.test.mjs 的逐值断言守,不由这里守。
-const SEV_LABEL = { critical: "致命", major: "严重", minor: "次要", info: "提示" };
-const SEV_SPAN = /<span class="sev sev-(critical|major|minor|info)">\[(critical|major|minor|info)\]<\/span>/g;
+// 正则锚在那个 muted span 的整体形态上,不是裸的 commits:锚得紧,才谈得上下面
+// 那条「变换没吃进借色标记」的判定。
+const COMMIT_COUNT_SPAN = /<span class="muted">\((\d+) commits\)<\/span>/g;
 
 function applyRoundTransform(html) {
   let n = 0;
-  const out = html.replace(SEV_SPAN, (m, a, b) => {
-    assert.equal(a, b, `严重度标记的 class 与内容对不上: ${m}`);
+  const out = html.replace(COMMIT_COUNT_SPAN, (m, count) => {
     n += 1;
-    return `<span class="sev sev-${a}">${SEV_LABEL[a]}</span>`;
+    return `<span class="muted">(${count} 个提交)</span>`;
   });
   return { out, n };
 }
@@ -142,35 +141,46 @@ async function main() {
     const headNever = head.result.never.html;
 
     const { out: expected, n } = applyRoundTransform(baseScan);
+    const BORROWED = '<span class="sev sev-major">⚠️ 评审失败</span>';
     console.log(
       `scanned: baseline sha256=${sha(baseScan)} expected sha256=${sha(expected)} ` +
       `head sha256=${sha(headScan)} len=${baseScan.length}/${expected.length}/${headScan.length} ` +
       `transformed=${n}`,
     );
 
-    // ---- 前提:配置确实渲染出了本轮改动的那段输出(r_17e1cd84)。fixture 喂了
-    // 四个合法严重度,基线上它们就该是四个旧式方括号标记。
-    assert.equal(n, 4, `前提:基线的 scanned 里应有四个旧式严重度标记,实际 ${n} 个`);
+    // ---- 前提:配置确实渲染出了本轮改动的那段输出(r_17e1cd84)。fixture 喂了两个
+    // 分支(一个正常、一个 b.error),基线上它们各有一处英文量词。
+    assert.equal(n, 2, `前提:基线的 scanned 里应有两处英文提交数,实际 ${n} 处`);
 
     // ---- 前提:本轮确实改了东西。两边相同说明补丁没进来,或者 fixture 没喂到。
     assert.notEqual(headScan, baseScan, "scanned: 两边逐字节相同 —— 本轮的改动没有落到这条路径上");
 
+    // ---- 诊断前置:变换规则自己没有吃进借色标记。
+    //
+    // 说实话:全绿时这一条由下面那条逐字节断言蕴含(headScan === expected 且
+    // headScan 含 BORROWED),它**不是**独立覆盖。留着是为了让「正则写贪了」这类
+    // 错先以它自己的名义报出来,而不是伪装成「HEAD 和基线对不上」,把读者引到
+    // build.mjs 上去找根本不存在的问题。
+    //
+    // 上一轮那条 applyRoundTransform(BORROWED).n === 0 在本轮的变换下是结构性恒真
+    // (BORROWED 串里没有那个 muted 量词 span),已按 r_91be44ee 删掉 —— 「变换没有
+    // 误伤借色标记」这件事现在由下面逐字节的 headScan === expected 承担。
+    assert.ok(expected.includes(BORROWED), "变换规则把借色标记一起吃进去了");
+
     // ---- 正题:HEAD 恰好等于「基线经过本轮声明的变换」,一个字节不多不少。
     assert.equal(headScan, expected, "scanned: HEAD 与「基线 + 本轮变换」不一致");
 
-    // ---- 变换没有误伤:b.error 分支那个借色标记两边都原样在,而且变换规则
-    // 根本够不着它(它的内容是「⚠️ 评审失败」,不是 [major])。
-    const BORROWED = '<span class="sev sev-major">⚠️ 评审失败</span>';
+    // ---- 借色标记两边都原样在。本轮恰好在改它所在的那一行,所以这两条比上一轮
+    // 更有意义:它们守住那一行被改动时没把这个 span 一起碰掉。
     assert.ok(baseScan.includes(BORROWED), "前提:基线渲染了借色的评审失败标记");
     assert.ok(headScan.includes(BORROWED), "借色标记被本轮改动误伤了");
-    assert.equal(applyRoundTransform(BORROWED).n, 0, "变换规则误伤了借色标记");
 
     // ---- never:没有 findings,变换是恒等,两边仍须逐字节一致。
     console.log(
       `never: baseline sha256=${sha(baseNever)} head sha256=${sha(headNever)} ` +
       `len=${baseNever.length}/${headNever.length}`,
     );
-    assert.equal(applyRoundTransform(baseNever).n, 0, "前提:空态里本来就没有严重度标记");
+    assert.equal(applyRoundTransform(baseNever).n, 0, "前提:空态里本来就没有分支行,也就没有提交数");
     assert.equal(headNever, baseNever, "never: #scan-modal-body innerHTML 与基线不一致");
 
     // ---- 标题两边都不该动。
