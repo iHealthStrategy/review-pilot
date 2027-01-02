@@ -1882,6 +1882,21 @@ test("问题列表的严重度标记走 sevBadge,不再自己拼英文方括号"
   assert.equal(src.split("sevBadge(f.severity)").length - 1, 3, "sevBadge(f.severity) 恰好三处");
 });
 
+// build.mjs 的页面脚本里,${inlineRenderFns} 注入的那一批函数与 build.mjs 自己
+// 写的函数声明**同处一个顶层作用域**,后出现的 function sevBadge 会静默覆盖注入
+// 的那一份。真发生时,test/render-jobs.test.mjs 的全部 sevBadge 单测测的是一个
+// 浏览器根本不跑的函数,而两条内联登记规则、四条 DOM 用例一条都不会红 —— DOM
+// 那几条此时测的正是那份影子实现,照样全绿。所以这道守护单列一条。
+test("sevBadge 只有 render-jobs.mjs 一份定义,build.mjs 不再自带", async () => {
+  const src = stripLineComments(await readBuild());
+  assert.equal(src.split("function sevBadge(").length - 1, 0, "build.mjs 里又出现了一份定义");
+});
+
+test("negative control: build.mjs 里重新冒出一份定义时,上一条翻红", async () => {
+  const bad = stripLineComments(await readBuild()) + "\n      function sevBadge(sev) { return sev; }\n";
+  assert.equal(bad.split("function sevBadge(").length - 1, 1, "对照没造出重复定义,它什么也证明不了");
+});
+
 test("SEV_LABEL 的键与服务端的严重度词表同进同退", async () => {
   // 闭表本轮随 sevBadge 一起搬进了 src/render-jobs.mjs(它在那里写在 sevBadge
   // 的函数体内),所以这里读的是那个文件,不再是 scripts/build.mjs。

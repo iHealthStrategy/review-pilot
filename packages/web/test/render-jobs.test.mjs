@@ -25,6 +25,7 @@ import {
   redactJobLogs,
   scanBranchErrorHtml,
   scanDetailErrorText,
+  sevBadge,
   skillInstallCmd,
   skillUnavailableHtml,
 } from "../src/render-jobs.mjs";
@@ -2031,4 +2032,139 @@ test("authRetryable and jobsErrorText classify the same message the same way", (
   // The stated divergence.
   assert.equal(bucket("unauthorized"), "network");
   assert.equal(authRetryable(new Error("unauthorized")), false);
+});
+
+// ---------------------------------------------------------------------------
+// sevBadge —— 问题清单的严重度标记。本轮它从 scripts/build.mjs 的内联页面模板
+// 搬进 src/render-jobs.mjs,于是第一次可以被 import 直接调。在此之前它只有
+// test/dom-job-detail.test.mjs 与 test/dom-scan-detail.test.mjs 的无头 Chrome
+// 用例能验,那两套仍然是登记有没有漏的终审(漏登记是 ReferenceError,源码断言
+// 一概看不见),这里补的是函数本体的表驱动判定。
+// ---------------------------------------------------------------------------
+
+// 与 test/scan-detail-fixture.mjs 的 SEV_* 是同一套值,两边各自手写一份,改一
+// 边要同时改另一边。期望文案一律测试侧手写,不从被测代码算(r_a145da0e)。
+// 两条注入样本各只带它要守的那一个特征(r_d4fe4328):SEV_TEXT 只带 < >,守文本
+// 插值点;SEV_ATTR 只带双引号,守 class 插值点。
+const SEV_TEXT = "<img src=x onerror=1>";
+const SEV_TEXT_ESC = "&lt;img src=x onerror=1&gt;";
+const SEV_ATTR = 'x" data-probe=y "z';
+const SEV_ATTR_ESC = "x&quot; data-probe=y &quot;z";
+
+const SEV_PRE = '<span class="sev sev-';
+const SEV_MID = '">';
+const SEV_SUF = "</span>";
+
+/**
+ * 把 sevBadge 的输出切成 class 那半和文本那半。sevBadge 只有一个入参,同一个值
+ * 同时落到两个插值点,整串逐字节比会让两侧的变异互相顶替、归属不清
+ * (r_5032e706),所以判据按插值点切半边。
+ *
+ * 分隔点取**最后**一个 `">`:去掉某一半的转义之后,另一半里可能冒出 `">`,从
+ * 左边找会切错位置。测试侧自己实现,不用被测代码的任何函数算期望值。
+ */
+function sevParts(out) {
+  assert.ok(out.startsWith(SEV_PRE) && out.endsWith(SEV_SUF), `形状不对: ${out}`);
+  const rest = out.slice(SEV_PRE.length, -SEV_SUF.length);
+  const i = rest.lastIndexOf(SEV_MID);
+  assert.notEqual(i, -1, `找不到属性与文本的分界: ${out}`);
+  return { cls: rest.slice(0, i), text: rest.slice(i + SEV_MID.length) };
+}
+
+// 四个合法值的整串期望。这张表同时钉住中文文案**和** class 永远是英文原值,所
+// 以不再另写一条「class 没被翻译」的断言 —— 在整串相等面前它恒真(r_8a2781e2)。
+const SEV_BADGE_EXPECT = [
+  ["critical", '<span class="sev sev-critical">致命</span>'],
+  ["major", '<span class="sev sev-major">严重</span>'],
+  ["minor", '<span class="sev sev-minor">次要</span>'],
+  ["info", '<span class="sev sev-info">提示</span>'],
+];
+
+// 词表外的值与原型上的键名:一律原样回显,不翻译、不摸原型。四个样本都不含
+// < > " &,所以整串相等不会跟转义类变异串味。
+const SEV_PASSTHROUGH = [
+  ["constructor", '<span class="sev sev-constructor">constructor</span>'],
+  ["toString", '<span class="sev sev-toString">toString</span>'],
+  ["__proto__", '<span class="sev sev-__proto__">__proto__</span>'],
+  ["weird", '<span class="sev sev-weird">weird</span>'],
+];
+
+test("sevBadge: 四个合法值的标记整串逐字节钉死", () => {
+  for (const [sev, want] of SEV_BADGE_EXPECT) assert.equal(sevBadge(sev), want, sev);
+});
+
+test("sevBadge: 原型上的键名与词表外的值都原样回显", () => {
+  // 不写 doesNotMatch(/native code/) 这类辅助断言 —— 整串相等更强;「函数源码
+  // 真会上屏」的正面凭据在下面 MU1 那条对照里给。
+  for (const [sev, want] of SEV_PASSTHROUGH) assert.equal(sevBadge(sev), want, sev);
+});
+
+test("sevBadge: 文本插值点的注入只是文字", () => {
+  // 本条只判**文本**那一半。同一个样本落进 class 那半不是本条的守护对象,那一
+  // 半由下一条用它自己的样本守(r_14a7b250)。
+  assert.equal(sevParts(sevBadge(SEV_TEXT)).text, SEV_TEXT_ESC);
+});
+
+test("sevBadge: class 插值点的注入不会把属性提前闭合", () => {
+  // 同样只判 class 那一半,文本那半由上一条守。
+  assert.equal(sevParts(sevBadge(SEV_ATTR)).cls, SEV_ATTR_ESC);
+});
+
+// --- sevBadge 的四条变异对照 -----------------------------------------------
+// 做法照本文件上面那几条闭表对照:readRenderJobs() → subOnce() 单点替换 →
+// 以 data: URL 把副本当模块加载,真模块一个字节不写。subOnce 自带「锚点恰好命
+// 中一次」检查,上游重排会响亮地红,而不是静默跳过。
+//
+// **不滤注释**(r_9d038a56(2)):这是语义类变异,要的是除那一处外与真模块逐字
+// 节相同的副本;本文件里有大量 HTML 模板串,滤注释会删掉模板里 trim 后以 //
+// 开头的行,语法照样合法而输出悄悄变了。
+//
+// 四条与上面四条用例一一对应,无一条顶替另一条。
+const SEV_GUARD_EXPR = "Object.prototype.hasOwnProperty.call(SEV_LABEL, sev) ? SEV_LABEL[sev] : sev";
+
+async function loadMutatedSevBadge(needle, replacement) {
+  const bad = subOnce(await readRenderJobs(), needle, replacement);
+  const mod = await import("data:text/javascript," + encodeURIComponent(bad));
+  return mod.sevBadge;
+}
+
+test("negative control MU1: 拆掉原型保护,原型上的键名就把函数源码带上屏", async () => {
+  const bad = await loadMutatedSevBadge(SEV_GUARD_EXPR, "SEV_LABEL[sev] || sev");
+  // 前提:变异确实落地了。没有这一句,下面任何「仍绿」都可能只是因为什么都没改。
+  assert.match(bad("constructor"), /native code/, "MU1 没让原型键摸到原型");
+  assert.match(bad("__proto__"), /\[object Object\]/, "MU1 没让 __proto__ 摸到原型");
+  // 另外三条用例的样本零行为变化,所以 MU1 只打红「原样回显」那一条。
+  for (const [sev, want] of SEV_BADGE_EXPECT) assert.equal(bad(sev), want, `合法值 ${sev} 不该变`);
+  assert.equal(bad("weird"), '<span class="sev sev-weird">weird</span>', "普通词表外值不该变");
+  assert.equal(sevParts(bad(SEV_TEXT)).text, SEV_TEXT_ESC, "文本那半不该变");
+  assert.equal(sevParts(bad(SEV_ATTR)).cls, SEV_ATTR_ESC, "class 那半不该变");
+});
+
+test("negative control MU2: 文本那半的 escHtml 没了,注入就原样进了文本", async () => {
+  const bad = await loadMutatedSevBadge(`>${"$"}{escHtml(${SEV_GUARD_EXPR})}<`, `>${"$"}{${SEV_GUARD_EXPR}}<`);
+  assert.equal(sevParts(bad(SEV_TEXT)).text, SEV_TEXT, "MU2 没让文本那半漏掉转义");
+  // class 那半仍然转义 —— 这正是 MU2 与 MU3 不互相顶替的地方。
+  assert.equal(sevParts(bad(SEV_ATTR)).cls, SEV_ATTR_ESC, "class 那半不该变");
+  for (const [sev, want] of SEV_BADGE_EXPECT) assert.equal(bad(sev), want, `合法值 ${sev} 不该变`);
+  for (const [sev, want] of SEV_PASSTHROUGH) assert.equal(bad(sev), want, `回显值 ${sev} 不该变`);
+});
+
+test("negative control MU3: class 那半的 escHtml 没了,带引号的值就把属性提前闭合", async () => {
+  const bad = await loadMutatedSevBadge(`sev-${"$"}{escHtml(sev)}`, `sev-${"$"}{sev}`);
+  assert.equal(sevParts(bad(SEV_ATTR)).cls, SEV_ATTR, "MU3 没让 class 那半漏掉转义");
+  assert.equal(sevParts(bad(SEV_TEXT)).text, SEV_TEXT_ESC, "文本那半不该变");
+  for (const [sev, want] of SEV_BADGE_EXPECT) assert.equal(bad(sev), want, `合法值 ${sev} 不该变`);
+  for (const [sev, want] of SEV_PASSTHROUGH) assert.equal(bad(sev), want, `回显值 ${sev} 不该变`);
+});
+
+test("negative control MU4: 闭表里的文案改一个字,整串逐字节那条就抓得到", async () => {
+  const bad = await loadMutatedSevBadge('major: "严重"', 'major: "严正"');
+  assert.equal(bad("major"), '<span class="sev sev-major">严正</span>', "MU4 没改到那个文案");
+  // 另外三个合法值没动,两条注入样本与原型键也没动。
+  for (const [sev, want] of SEV_BADGE_EXPECT) {
+    if (sev !== "major") assert.equal(bad(sev), want, `合法值 ${sev} 不该变`);
+  }
+  for (const [sev, want] of SEV_PASSTHROUGH) assert.equal(bad(sev), want, `回显值 ${sev} 不该变`);
+  assert.equal(sevParts(bad(SEV_TEXT)).text, SEV_TEXT_ESC, "文本那半不该变");
+  assert.equal(sevParts(bad(SEV_ATTR)).cls, SEV_ATTR_ESC, "class 那半不该变");
 });
