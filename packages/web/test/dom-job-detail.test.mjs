@@ -57,8 +57,53 @@ const ID_B = "job_bbb_2";
 const SUBJ = "任务详情加载失败:";
 const TEXT_404 = SUBJ + "打不开这条任务,它可能已被删除,或链接里的任务 ID 不对";
 
+// --- 严重度样本 -------------------------------------------------------------
+// 同一套样本在 test/scan-detail-fixture.mjs 里另手写了一份(那一份被 baseline
+// 对拍脚本 import,两边不宜互相牵连)。值必须逐字相同,改一边要同时改另一边。
+//
+// 四个合法值,逐值验中文标签。OK_FINDINGS 的顺序就是这个顺序,用例按下标取。
+const SEV_OK = ["critical", "major", "minor", "info"];
+// 期望文案由测试侧手写,不从被测代码算(r_a145da0e)。
+const SEV_LABEL_EXPECT = ["致命", "严重", "次要", "提示"];
+
+// 服务端词表之外的一个普通值:页面把它原样回显,这是回落路径。
+const SEV_WEIRD = "weird";
+// 文本插值点的转义。sevBadge 有两个 esc 插值点,一条样本只守一个(r_d4fe4328)。
+// 这条不带双引号 —— 它守的是**文本**那一半,和上面 ID_NASTY / STATUS_PAYLOAD
+// 那句「No double quote」讲的是同一件事。
+const SEV_TEXT = "<img src=x onerror=1>";
+// class **属性**插值点的转义。和上面几条相反,这条**故意带双引号**:属性位置
+// 正是被测对象,提前闭合就是判据本身。不带双引号的话,把 class 那半的 esc 去掉
+// 也产生不了任何新元素(< > 落在带引号的属性值里,解析器不当标签),对照就成了
+// no-op(r_91be44ee)。
+const SEV_ATTR = 'x" data-probe=y "z';
+
+const oddFinding = (severity, n) => ({
+  severity,
+  filePath: "src/odd-" + n + ".ts",
+  line: n,
+  title: "odd finding " + n,
+  detail: "odd detail " + n,
+});
+
+/** 四个合法严重度各一条,顺序即 SEV_OK 的顺序 —— 用例按下标对,别重排。 */
+const OK_FINDINGS = SEV_OK.map((sev, i) => ({
+  severity: sev,
+  filePath: "src/ok-" + i + ".ts",
+  line: i + 1,
+  title: "ok finding " + i,
+  detail: "ok detail " + i,
+}));
+
+/** 异常样本。顺序不是判据:用例一律按 class 反查,不按下标取。 */
+const ODD_FINDINGS = [
+  oddFinding(SEV_WEIRD, 1),
+  oddFinding(SEV_TEXT, 2),
+  oddFinding(SEV_ATTR, 3),
+];
+
 /** Obviously fake, and shaped like the real GET /api/jobs/:id body. */
-function fakeDetail(id, status) {
+function fakeDetail(id, status, findings) {
   return {
     id,
     pullRequestId: "pr_probe",
@@ -69,7 +114,10 @@ function fakeDetail(id, status) {
     logs: ["probe log line"],
     createdAt: "2026-01-01T11:57:00.000Z",
     pullRequest: { number: 1, title: "probe pr", url: "https://x/pr/1" },
-    findings: [],
+    // Default stays [] on purpose: stages 6, 7 and 8 share this factory, the
+    // 问题(N) heading counts off it, and s0b judges probeEls === 0 — findings
+    // arriving there by default would muddy all three.
+    findings: findings === undefined ? [] : findings,
   };
 }
 
@@ -120,6 +168,10 @@ function jobRoutes() {
         // Only the success path renders the summary line, so the escaping
         // there cannot be reached through any of the failure stages.
         case 8: return fakeDetail(id, STATUS_PAYLOAD);
+        // Healthy 200s carrying a findings list. Only the success path
+        // renders one, so no failure stage can reach the severity markers.
+        case 9: return fakeDetail(id, undefined, OK_FINDINGS);
+        case 10: return fakeDetail(id, undefined, ODD_FINDINGS);
         default: return fakeDetail(id);   // stage 6: healthy
       }
     },
@@ -136,7 +188,10 @@ async function runScenario(chrome, tag, mutation) {
   trees.push(tree);
   if (mutation) await mutate(mutation.file(tree), mutation.needle, mutation.replacement);
   const html = await readFile(await buildTree(tree), "utf8");
-  return runProbe({
+  // 产物本身也带回去:交叉对照要先证明「这次变异确实落地了、而且只落在
+  // 别处」,这件事在运行时读不到 —— 被改的那条路径根本不在这条探针的
+  // 视野里。
+  const r = await runProbe({
     chrome,
     html,
     probe: JOB_DETAIL_PROBE,
@@ -147,8 +202,9 @@ async function runScenario(chrome, tag, mutation) {
     // many of them. The default 8000 is sized for a single render. No count
     // here on purpose: a stage gets added (this round added one) and a number
     // in a comment goes stale without anything turning red.
-    budget: 24000,
+    budget: 28000,
   });
+  return Object.assign(r, { builtHtml: html });
 }
 
 let mainRun = null;
@@ -419,6 +475,57 @@ test("a 401 empties the panel and paints no bar of its own", async (t) => {
   assert.equal(s.blank, true, `#detail was emptied: ${JSON.stringify(s.html)}`);
 });
 
+test("任务详情的严重度标签是中文,class 没变", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const s = stageOf(await getRun(gate.chrome), "sevOk");
+
+  // 四个 finding,四个标记,顺序就是 OK_FINDINGS 里的顺序。
+  assert.equal(s.sevCells.length, SEV_OK.length, `问题列表里应有四个严重度标记: ${s.html}`);
+  for (let i = 0; i < SEV_OK.length; i++) {
+    const cell = s.sevCells[i];
+    // 可见文本**精确相等**,不是 includes:includes("严重") 会被「还留着方括号
+    // 的 [严重]」这种半吊子写法放过去。也不拿整页字符串找裸 major —— 那会被
+    // class 名 sev-major 命中而假绿。
+    assert.equal(cell.text, SEV_LABEL_EXPECT[i], `第 ${i} 个标记的文案`);
+    // 旧形态的方括号一个都不剩。作用域是这一个单元格的文本,不是整页。
+    assert.ok(!cell.text.startsWith("["), `第 ${i} 个标记还带着方括号: ${cell.text}`);
+    // class 一个字节没变 —— 配色挂在它上面,本轮承诺不碰。
+    assert.equal(cell.cls, "sev sev-" + SEV_OK[i], `第 ${i} 个标记的 class`);
+  }
+});
+
+test("任务详情:词表外的严重度原样回显,注入不成为元素", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const s = stageOf(await getRun(gate.chrome), "sevOdd");
+  const byCls = (v) => s.sevCells.find((c) => c.cls === "sev sev-" + v);
+
+  assert.equal(s.sevCells.length, ODD_FINDINGS.length, `三条异常样本都该上屏: ${s.html}`);
+
+  // 两个插值点各一条。顺序是故意的:这两条排在前面,MS5(去掉文本那半的 esc)
+  // 与 MS6(去掉 class 那半的 esc)才各自打红自己那一条 —— node:test 在用例内
+  // 遇到第一个失败断言就终止,排在后面的断言证明不了自己(r_5032e706)。
+  assert.equal(s.imgs, 0, `注入变成了一个真的 <img> 元素: ${s.html}`);
+  assert.equal(s.probeEls, 0, `class 属性被提前闭合,多出了属性: ${s.html}`);
+
+  // 回落:页面不认识的值原样上屏,不是空白、不是 undefined。
+  const weird = byCls(SEV_WEIRD);
+  assert.ok(weird, `回落样本没上屏: ${JSON.stringify(s.sevCells)}`);
+  assert.equal(weird.text, SEV_WEIRD, "词表外的值应当原样回显");
+
+  // 上面两条计数判的是「有没有多出元素 / 属性」,这两条判的是「原值仍然读得
+  // 到」—— 转义成一堆实体再丢掉,计数一样是 0,但人就看不见这个值了。
+  assert.ok(
+    s.sevCells.some((c) => c.text === SEV_TEXT),
+    `注入样本应当以文本形式原样显示: ${JSON.stringify(s.sevCells)}`,
+  );
+  assert.ok(
+    byCls(SEV_ATTR),
+    `class 属性应当完整收下带引号的值: ${JSON.stringify(s.sevCells)}`,
+  );
+});
+
 // ---------------------------------------------------------------------------
 // Negative controls. ONE edit each, so a red one names exactly which
 // judgement stopped holding, and every one asserts the probe FINISHED before
@@ -586,4 +693,63 @@ test("control M21: without esc, an unnameable status becomes markup in the panel
   // succeeded with a local literal that has nothing to escape. That is why
   // s0's two assertions cannot stand in for this control.
   assert.match(r.result.s0.html, /状态 已完成/);
+});
+
+// --- 严重度标记 -------------------------------------------------------------
+// showJob 与 showScanDetail 的那一行**逐字相同**,整个 build.mjs 命中两次,所以
+// needle 必须带 scope —— 不带的话 mutate 的「恰好一次」检查会当场抛错。两条对照
+// 共用同一对 needle / replacement,只有 scope 不同,这正是交叉验证要的形状。
+const SEV_SPAN_SRC = '<span class="sev sev-\\${esc(f.severity)}">[\\${esc(f.severity)}]</span>';
+const SEV_BADGE_SRC = '\\${sevBadge(f.severity)}';
+/** 同一个片段在**产物**里的样子:dist 里 \${ 已经还原成 ${。 */
+const SEV_SPAN_DIST = '<span class="sev sev-${esc(f.severity)}">[${esc(f.severity)}]</span>';
+
+// MS1:只把 showJob 那一处退回本轮之前的英文方括号写法。
+const MS1 = {
+  file: (tree) => tree.buildMjs,
+  needle: { scope: "showJob", needle: SEV_BADGE_SRC },
+  replacement: SEV_SPAN_SRC,
+};
+// MS2:同一个编辑,只是落在 showScanDetail 上。在**这个**文件里它是交叉对照:
+// 动了扫描详情那一处,任务详情必须一点不变。
+const MS2 = {
+  file: (tree) => tree.buildMjs,
+  needle: { scope: "showScanDetail", needle: SEV_BADGE_SRC },
+  replacement: SEV_SPAN_SRC,
+};
+
+/** 变异只动了一处:产物里旧形态恰好出现一次,别处没有被顺手改掉。 */
+function assertOneOldForm(r) {
+  const n = r.builtHtml.split(SEV_SPAN_DIST).length - 1;
+  assert.equal(n, 1, `变异应当只在产物里留下一处旧形态,实际 ${n} 处`);
+}
+
+test("control MS1: 任务详情退回英文方括号时,中文标签那条判定翻转", async (t) => {
+  const r = await control(t, "jd_ms1", MS1);
+  if (!r) return;
+  assertOneOldForm(r);
+  // 变异真的生效了 —— 没有这一句,任何「仍绿」都可能只是因为什么都没改。
+  assert.equal(
+    r.result.sevOk.sevCells[1].text, "[major]",
+    "MS1 没把标记退回去,这条对照什么也证明不了",
+  );
+  assert.equal(r.result.sevOk.sevCells[0].text, "[critical]");
+  // class 这一半不该动:旧写法和 sevBadge 产出的 class 逐字相同,所以「配色没被
+  // 碰」这条判定对这次变异是**不敏感**的 —— 它守的是另一个方向。
+  assert.equal(r.result.sevOk.sevCells[1].cls, "sev sev-major");
+});
+
+test("control MS2: 只退回扫描详情那一处时,任务详情一点不变", async (t) => {
+  const r = await control(t, "jd_ms2", MS2);
+  if (!r) return;
+  // 前提:这次变异确实落地了,而且落在**别处** —— 产物里有一处旧形态。
+  assertOneOldForm(r);
+  // 判定:任务详情这一侧逐条仍是中文,方括号一个不剩。
+  for (let i = 0; i < SEV_OK.length; i++) {
+    assert.equal(
+      r.result.sevOk.sevCells[i].text, SEV_LABEL_EXPECT[i],
+      "改扫描详情把任务详情也带坏了",
+    );
+  }
+  assert.equal(r.result.sevOdd.imgs, 0);
 });

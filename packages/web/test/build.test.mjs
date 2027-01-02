@@ -1011,8 +1011,9 @@ const readBuild = () => readFile(resolve(root, "scripts/build.mjs"), "utf8");
 // **两侧引号**恰好是这个值。引号不是装饰。以前写的是
 // src.includes("/api/jobs?limit=" + n),没有右边界,于是把请求串改成 limit=500
 // 而常量留 50 时,limit=50 作为前缀照样命中 —— 实测下来三个测试文件一条都不
-// 红,页面却会对用户说「最近 50 条」而实际要了 500 条(fu_0179be99)。下面四条
-// 对照里的最后一条走的就是这个方向,和它前面那条(只挪常量)互为反方向。
+// 红,页面却会对用户说「最近 50 条」而实际要了 500 条(fu_0179be99)。下面那条
+// negative control: stretching the jobs URL alone breaks the request/footer match
+// 走的就是这个方向,和只挪常量的那条互为反方向。
 //
 // 拆成独立用例而不是一条用例里放几条断言:node:test 在用例内遇到第一个失败断言
 // 就终止,合在一条里就只有排在前面的那条能被单独证伪(r_5032e706)。
@@ -1856,4 +1857,27 @@ test("the boot texts are fixed strings written as textContent", async () => {
   // And the sentences are the fixed ones.
   assert.ok(body.includes('"正在连接服务,重试中…"'), "the retrying notice");
   assert.ok(body.includes('"连接服务失败,请稍后重试(登录状态仍然保留)"'), "the exhausted notice");
+});
+
+// ---------------------------------------------------------------------------
+// 问题列表的严重度标记。两条路径(showJob / showScanDetail)本来各自拼一段
+// `[critical]` 这样的英文方括号标记,现在都走 sevBadge。这里只是第三道:真正的
+// 判定在 test/dom-job-detail.test.mjs 与 test/dom-scan-detail.test.mjs 的运行时
+// 用例上,源码计数拦不住「调了 sevBadge 但 sevBadge 自己坏了」。
+// ---------------------------------------------------------------------------
+
+test("问题列表的严重度标记走 sevBadge,不再自己拼英文方括号", async () => {
+  const src = stripLineComments(await readBuild());
+
+  // 否定半边。String.raw 是必需的:needle 里有 ${,普通模板串会去插值。
+  const oldForm = String.raw`[\${esc(f.severity)}]`;
+  assert.equal(src.split(oldForm).length - 1, 0, `英文方括号形态应当一处不剩:${oldForm}`);
+  // 连 class 那半也一起没了 —— 两个插值点都由 sevBadge 代劳。
+  assert.equal(src.split("esc(f.severity)").length - 1, 0, "esc(f.severity) 应当一处不剩");
+
+  // 正向互校。只写否定断言的话,needle 写错一个字符就是一条恒绿的假断言 ——
+  // String.raw 用错是这类断言最常见的静默失效方式。
+  // 三处:showJob 一处、showScanDetail 一处、renderUsage 的 runs 表一处(最后
+  // 这处不是本轮新增,本轮之前就在,本轮也没有运行时覆盖)。
+  assert.equal(src.split("sevBadge(f.severity)").length - 1, 3, "sevBadge(f.severity) 恰好三处");
 });

@@ -37,6 +37,11 @@ import {
   ID_A,
   ID_B,
   REPO,
+  SEV_ATTR,
+  SEV_LABEL_EXPECT,
+  SEV_OK,
+  SEV_TEXT,
+  SEV_WEIRD,
   scanDetailRoutes,
 } from "./scan-detail-fixture.mjs";
 
@@ -70,7 +75,10 @@ async function runScenario(chrome, tag, mutation) {
   trees.push(tree);
   if (mutation) await mutate(mutation.file(tree), mutation.needle, mutation.replacement);
   const html = await readFile(await buildTree(tree), "utf8");
-  return runProbe({
+  // 产物本身也带回去:交叉对照要先证明「这次变异确实落地了、而且只落在
+  // 别处」,这件事在运行时读不到 —— 被改的那条路径根本不在这条探针的
+  // 视野里。
+  const r = await runProbe({
     chrome,
     html,
     probe: SCAN_DETAIL_PROBE,
@@ -79,8 +87,9 @@ async function runScenario(chrome, tag, mutation) {
     hash: "#rp_session=TOKA",
     // Ten stages and two clicks behind one boot. The default 8000 is sized
     // for a single render.
-    budget: 16000,
+    budget: 20000,
   });
+  return Object.assign(r, { builtHtml: html });
 }
 
 let mainRun = null;
@@ -302,6 +311,65 @@ test("a 401 empties the modal, resets its title, and does not open it", async (t
   assert.ok(!s.title.includes("probe-scan-a"), `the scan's name survived: ${s.title}`);
 });
 
+test("扫描详情的严重度标签是中文,class 没变", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const s = stageOf(await getRun(gate.chrome), "sevOk");
+
+  // 四个 finding,四个标记,顺序就是 fixture 里的顺序。
+  assert.equal(s.sevCells.length, SEV_OK.length, `问题列表里应有四个严重度标记: ${s.html}`);
+  for (let i = 0; i < SEV_OK.length; i++) {
+    const cell = s.sevCells[i];
+    // 可见文本**精确相等**,不是 includes:includes("严重") 会被「还留着方括号
+    // 的 [严重]」这种半吊子写法放过去。也不拿整页字符串找裸 major —— 那会被
+    // class 名 sev-major 命中而假绿,这个面上尤其如此:b.error 那一支借了同一个
+    // class 去取配色。
+    assert.equal(cell.text, SEV_LABEL_EXPECT[i], `第 ${i} 个标记的文案`);
+    // 旧形态的方括号一个都不剩。作用域是这一个单元格的文本,不是整页。
+    assert.ok(!cell.text.startsWith("["), `第 ${i} 个标记还带着方括号: ${cell.text}`);
+    // class 一个字节没变 —— 配色挂在它上面,本轮承诺不碰。
+    assert.equal(cell.cls, "sev sev-" + SEV_OK[i], `第 ${i} 个标记的 class`);
+  }
+
+  // 借色那个标记长在 h3 里、不在任何 li 内,所以它既不该进 sevCells,也不该被
+  // 本轮改动碰到。这一条是上面那个选择器够窄的运行时凭据。
+  assert.ok(
+    s.html.includes('<span class="sev sev-major">⚠️ 评审失败</span>'),
+    `b.error 分支那个借色标记被改动误伤了: ${s.html}`,
+  );
+});
+
+test("扫描详情:词表外的严重度原样回显,注入不成为元素", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const s = stageOf(await getRun(gate.chrome), "sevOdd");
+  const byCls = (v) => s.sevCells.find((c) => c.cls === "sev sev-" + v);
+
+  assert.equal(s.sevCells.length, 3, `三条异常样本都该上屏: ${s.html}`);
+
+  // 两个插值点各一条。顺序是故意的:这两条排在前面,MS5(去掉文本那半的 esc)
+  // 与 MS6(去掉 class 那半的 esc)才各自打红自己那一条 —— node:test 在用例内
+  // 遇到第一个失败断言就终止,排在后面的断言证明不了自己(r_5032e706)。
+  assert.equal(s.imgs, 0, `注入变成了一个真的 <img> 元素: ${s.html}`);
+  assert.equal(s.probeEls, 0, `class 属性被提前闭合,多出了属性: ${s.html}`);
+
+  // 回落:页面不认识的值原样上屏,不是空白、不是 undefined。
+  const weird = byCls(SEV_WEIRD);
+  assert.ok(weird, `回落样本没上屏: ${JSON.stringify(s.sevCells)}`);
+  assert.equal(weird.text, SEV_WEIRD, "词表外的值应当原样回显");
+
+  // 上面两条计数判的是「有没有多出元素 / 属性」,这两条判的是「原值仍然读得
+  // 到」—— 转义成一堆实体再丢掉,计数一样是 0,但人就看不见这个值了。
+  assert.ok(
+    s.sevCells.some((c) => c.text === SEV_TEXT),
+    `注入样本应当以文本形式原样显示: ${JSON.stringify(s.sevCells)}`,
+  );
+  assert.ok(
+    byCls(SEV_ATTR),
+    `class 属性应当完整收下带引号的值: ${JSON.stringify(s.sevCells)}`,
+  );
+});
+
 // ---------------------------------------------------------------------------
 // Negative controls. ONE edit each, so a red one names exactly which
 // judgement stopped holding, and every one asserts the probe FINISHED before
@@ -494,4 +562,120 @@ test("control M6: without the title reset, a failure wears the last scan's name"
   // And the 401 is NOT affected: its own clearing half is a separate
   // statement, which is why M4 and M6 are two controls rather than one.
   assert.equal(r.result.s9.title, TITLE_BLANK, "the 401 guard resets the title on its own");
+});
+
+// --- 严重度标记 -------------------------------------------------------------
+// showJob 与 showScanDetail 的那一行**逐字相同**,整个 build.mjs 命中两次,所以
+// needle 必须带 scope —— 不带的话 mutate 的「恰好一次」检查会当场抛错。MS1 / MS2
+// 共用同一对 needle / replacement,只有 scope 不同,这正是交叉验证要的形状;同一
+// 对常量在 test/dom-job-detail.test.mjs 里另写了一份,改一边要同时改另一边。
+const SEV_SPAN_SRC = '<span class="sev sev-\\${esc(f.severity)}">[\\${esc(f.severity)}]</span>';
+const SEV_BADGE_SRC = '\\${sevBadge(f.severity)}';
+/** 同一个片段在**产物**里的样子:dist 里 \${ 已经还原成 ${。 */
+const SEV_SPAN_DIST = '<span class="sev sev-${esc(f.severity)}">[${esc(f.severity)}]</span>';
+
+// MS2:只把 showScanDetail 那一处退回本轮之前的英文方括号写法。
+const MS2 = {
+  file: (tree) => tree.buildMjs,
+  needle: { scope: "showScanDetail", needle: SEV_BADGE_SRC },
+  replacement: SEV_SPAN_SRC,
+};
+// MS1:同一个编辑,只是落在 showJob 上。在**这个**文件里它是交叉对照:动了任务
+// 详情那一处,扫描详情必须一点不变。
+const MS1 = {
+  file: (tree) => tree.buildMjs,
+  needle: { scope: "showJob", needle: SEV_BADGE_SRC },
+  replacement: SEV_SPAN_SRC,
+};
+// MS3:查表里的一个中文文案写错。两条路径共用 sevBadge,所以两边都该红 ——
+// 这里只证扫描详情这一侧。SEV_LABEL 整行在全文件唯一,不需要 scope。
+const MS3 = {
+  file: (tree) => tree.buildMjs,
+  needle: 'major: "严重"',
+  replacement: 'major: "严正"',
+};
+// MS5:sevBadge 文本那一半的 esc 没了。注入样本于是被解析成一个真元素。
+const MS5 = {
+  file: (tree) => tree.buildMjs,
+  needle: { scope: "sevBadge", needle: '>\\${esc(SEV_LABEL[sev] || sev)}<' },
+  replacement: '>\\${SEV_LABEL[sev] || sev}<',
+};
+// MS6:sevBadge **class 属性**那一半的 esc 没了。带双引号的样本于是把属性提前
+// 闭合,span 上多出一个 data-probe。
+const MS6 = {
+  file: (tree) => tree.buildMjs,
+  needle: { scope: "sevBadge", needle: 'sev-\\${esc(sev)}' },
+  replacement: 'sev-\\${sev}',
+};
+
+/** 变异只动了一处:产物里旧形态恰好出现一次,别处没有被顺手改掉。 */
+function assertOneOldForm(r) {
+  const n = r.builtHtml.split(SEV_SPAN_DIST).length - 1;
+  assert.equal(n, 1, `变异应当只在产物里留下一处旧形态,实际 ${n} 处`);
+}
+
+test("control MS2: 扫描详情退回英文方括号时,中文标签那条判定翻转", async (t) => {
+  const r = await control(t, "sd_ms2", MS2);
+  if (!r) return;
+  assertOneOldForm(r);
+  // 变异真的生效了 —— 没有这一句,任何「仍绿」都可能只是因为什么都没改。
+  assert.equal(
+    r.result.sevOk.sevCells[1].text, "[major]",
+    "MS2 没把标记退回去,这条对照什么也证明不了",
+  );
+  assert.equal(r.result.sevOk.sevCells[0].text, "[critical]");
+  // class 这一半不该动:旧写法和 sevBadge 产出的 class 逐字相同,所以「配色没被
+  // 碰」这条判定对这次变异是**不敏感**的 —— 它守的是另一个方向。
+  assert.equal(r.result.sevOk.sevCells[1].cls, "sev sev-major");
+});
+
+test("control MS1: 只退回任务详情那一处时,扫描详情一点不变", async (t) => {
+  const r = await control(t, "sd_ms1", MS1);
+  if (!r) return;
+  // 前提:这次变异确实落地了,而且落在**别处** —— 产物里有一处旧形态。
+  assertOneOldForm(r);
+  // 判定:扫描详情这一侧逐条仍是中文,方括号一个不剩。
+  for (let i = 0; i < SEV_OK.length; i++) {
+    assert.equal(
+      r.result.sevOk.sevCells[i].text, SEV_LABEL_EXPECT[i],
+      "改任务详情把扫描详情也带坏了",
+    );
+  }
+  assert.equal(r.result.sevOdd.imgs, 0);
+});
+
+test("control MS3: 查表里的文案写错时,逐值断言抓得到", async (t) => {
+  const r = await control(t, "sd_ms3", MS3);
+  if (!r) return;
+  assert.equal(
+    r.result.sevOk.sevCells[1].text, "严正",
+    "MS3 没改到那个文案,这条对照什么也证明不了",
+  );
+  // 只错了这一个键,别的三个原样 —— 「逐值」不是摆设。
+  assert.equal(r.result.sevOk.sevCells[0].text, "致命");
+  assert.equal(r.result.sevOk.sevCells[2].text, "次要");
+  assert.equal(r.result.sevOk.sevCells[3].text, "提示");
+});
+
+test("control MS5: 文本那半的 esc 没了,注入就成了一个真元素", async (t) => {
+  const r = await control(t, "sd_ms5", MS5);
+  if (!r) return;
+  // 判定翻转的正是 imgs === 0 那一条。
+  assert.equal(r.result.sevOdd.imgs, 1, "MS5 没让注入变成元素,这条对照什么也证明不了");
+  // class 那一半没被这次编辑碰到:属性仍然是转义的,probeEls 还是 0。两条
+  // 对照各打红各自那一条,不互相顶替。
+  assert.equal(r.result.sevOdd.probeEls, 0, "MS5 不该连属性那一半一起弄坏");
+  assert.equal(r.result.sevOk.sevCells[1].text, "严重", "合法值这条路不受影响");
+});
+
+test("control MS6: class 那半的 esc 没了,带引号的值就把属性提前闭合", async (t) => {
+  const r = await control(t, "sd_ms6", MS6);
+  if (!r) return;
+  // 判定翻转的正是 probeEls === 0 那一条。
+  assert.ok(
+    r.result.sevOdd.probeEls >= 1,
+    `MS6 没让属性被提前闭合,这条对照什么也证明不了: ${r.result.sevOdd.html}`,
+  );
+  // 文本那一半没被这次编辑碰到:注入仍然只是文字,imgs 还是 0。
+  assert.equal(r.result.sevOdd.imgs, 0, "MS6 不该连文本那一半一起弄坏");
 });

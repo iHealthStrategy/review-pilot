@@ -10,22 +10,29 @@
  * 模块里,两边看到的响应完全一样),然后比 #scan-modal-body 的 innerHTML 与
  * #scan-modal-title 的 textContent。
  *
- * 这一轮(bl_236fd9c1-1cc)的口径:
+ * 这一轮(严重度标签中文化)的口径 —— 两半都有:
  *
- *   必须一致 —— 两种 fixture 都要
+ *   必须不同,而且只能按本轮声明的那条变换不同
  *     scanned  200 且有 lastScan(一个正常分支 + 一个 b.error 分支,把
- *              scanBranchErrorHtml 那一支也渲染出来)
- *     never    200 且没有 lastScan(「尚无扫描结果」那句)
+ *              scanBranchErrorHtml 那一支也渲染出来)。问题列表里的严重度标记
+ *              从 [major] 这样的英文方括号形态变成「严重」这样的中文标签,
+ *              class 一个字节不动。脚本不是简单地判「两边不一样」—— 那几乎没有
+ *              判别力 —— 而是把基线串按下面那条变换推一遍,要求结果与 HEAD
+ *              逐字节相等(r_8cfb81d3)。变换只认「class 是 sev sev-X、内容恰好
+ *              是 [X]」的那种 span,所以 b.error 分支里那个借配色用的
+ *              sev-major 标记不在它的射程内,脚本另配一条断言守住这一点。
  *
- *   **这一轮没有「必须不同」的那一半。** 改的全在失败路径上:成功路径一个字节
- *   都不该变。`"扫描结果 · " + s.name` 与原来的 `"扫描结果 · " + (s ? s.name :
- *   id)` 在 s 为真时同值,`if (!s.lastScan)` 与原来的 `if (!s || !s.lastScan)`
- *   在 s 为真时等价,head / sections / 最后那次 body.innerHTML 原样未动。
- *   证明「本轮确实改了东西」的责任在 test/dom-scan-detail.test.mjs 末尾那五条
- *   变异对照上,不在这里。
+ *   必须一致
+ *     never    200 且没有 lastScan(「尚无扫描结果」那句)。这条路径上没有
+ *              findings,变换在它上面是恒等,两边仍须逐字节相同。
  *
- * 标题也比:它的写入点在本轮被挪进了 try 之后,「成功路径没变」必须盖住它,
- * 否则一个只改标题的回归从这里看不出来。
+ *   本轮没有改任何失败路径,失败态不在这个脚本的射程内(它只驱动两个成功态)。
+ *
+ * 脚本的性质因此变了:从「成功路径一个字节都不该变」的单向证明,变成「成功路径
+ * 只按一条声明的变换变」的双向证明。下一轮再改这一段时,把变换函数一起换掉,
+ * 不要在它上面叠加第二条规则。
+ *
+ * 标题也比:上一轮把它的写入点挪进了 try 之后,本轮没有碰它,两边必须仍然一致。
  *
  * 用**单独的** SCAN_DETAIL_BASELINE_PROBE,不复用常驻那条:后者会驱动失败
  * stage,而失败态在基线树上本来就该不同,拿它对拍等于让这个脚本为本轮的目的
@@ -58,9 +65,29 @@ const WEB_ROOT = dirname(HERE);
 const REPO_ROOT = dirname(dirname(WEB_ROOT));
 
 // 本轮开工前的 HEAD。
-const BASELINE = process.env.RP_BASELINE || "76ee3d4c";
+const BASELINE = process.env.RP_BASELINE || "874558a";
 
 const sha = (s) => createHash("sha256").update(s, "utf8").digest("hex").slice(0, 16);
+
+// 本轮声明的**唯一**变换:问题列表里的严重度标记从 [X] 变成中文标签,class 不
+// 动。期望值由基线串程序化推出,不是照抄 HEAD 的输出 —— 照抄等于没有守护
+// (r_8cfb81d3)。
+//
+// SEV_LABEL 在这里**手写一份**,不从 build.mjs 解析出来:解析出来就成了同源
+// 期望(r_a145da0e)。它和生产侧那份的一致性,由 test/build.test.mjs 的四键对齐
+// 断言与两个 dom-*.test.mjs 的逐值断言守,不由这里守。
+const SEV_LABEL = { critical: "致命", major: "严重", minor: "次要", info: "提示" };
+const SEV_SPAN = /<span class="sev sev-(critical|major|minor|info)">\[(critical|major|minor|info)\]<\/span>/g;
+
+function applyRoundTransform(html) {
+  let n = 0;
+  const out = html.replace(SEV_SPAN, (m, a, b) => {
+    assert.equal(a, b, `严重度标记的 class 与内容对不上: ${m}`);
+    n += 1;
+    return `<span class="sev sev-${a}">${SEV_LABEL[a]}</span>`;
+  });
+  return { out, n };
+}
 
 async function probeOf(chrome, webDir, label) {
   await execFileP(process.execPath, [join(webDir, "scripts", "build.mjs")]);
@@ -109,19 +136,55 @@ async function main() {
     assert.ok(base.result.scanned.html.includes(BRANCH_ERR), "前提:b.error 分支渲染了");
     assert.ok(base.result.never.html.includes("尚无扫描结果"), "前提:空态那句渲染了");
 
-    for (const stage of ["scanned", "never"]) {
-      const a = base.result[stage];
-      const b = head.result[stage];
-      console.log(
-        `${stage}: baseline sha256=${sha(a.html)} head sha256=${sha(b.html)} ` +
-        `len=${a.html.length}/${b.html.length}`,
-      );
-      assert.equal(b.html, a.html, `${stage}: #scan-modal-body innerHTML 与基线不一致`);
-      console.log(`${stage}: title baseline=${JSON.stringify(a.title)} head=${JSON.stringify(b.title)}`);
-      assert.equal(b.title, a.title, `${stage}: #scan-modal-title textContent 与基线不一致`);
+    const baseScan = base.result.scanned.html;
+    const headScan = head.result.scanned.html;
+    const baseNever = base.result.never.html;
+    const headNever = head.result.never.html;
+
+    const { out: expected, n } = applyRoundTransform(baseScan);
+    console.log(
+      `scanned: baseline sha256=${sha(baseScan)} expected sha256=${sha(expected)} ` +
+      `head sha256=${sha(headScan)} len=${baseScan.length}/${expected.length}/${headScan.length} ` +
+      `transformed=${n}`,
+    );
+
+    // ---- 前提:配置确实渲染出了本轮改动的那段输出(r_17e1cd84)。fixture 喂了
+    // 四个合法严重度,基线上它们就该是四个旧式方括号标记。
+    assert.equal(n, 4, `前提:基线的 scanned 里应有四个旧式严重度标记,实际 ${n} 个`);
+
+    // ---- 前提:本轮确实改了东西。两边相同说明补丁没进来,或者 fixture 没喂到。
+    assert.notEqual(headScan, baseScan, "scanned: 两边逐字节相同 —— 本轮的改动没有落到这条路径上");
+
+    // ---- 正题:HEAD 恰好等于「基线经过本轮声明的变换」,一个字节不多不少。
+    assert.equal(headScan, expected, "scanned: HEAD 与「基线 + 本轮变换」不一致");
+
+    // ---- 变换没有误伤:b.error 分支那个借色标记两边都原样在,而且变换规则
+    // 根本够不着它(它的内容是「⚠️ 评审失败」,不是 [major])。
+    const BORROWED = '<span class="sev sev-major">⚠️ 评审失败</span>';
+    assert.ok(baseScan.includes(BORROWED), "前提:基线渲染了借色的评审失败标记");
+    assert.ok(headScan.includes(BORROWED), "借色标记被本轮改动误伤了");
+    assert.equal(applyRoundTransform(BORROWED).n, 0, "变换规则误伤了借色标记");
+
+    // ---- never:没有 findings,变换是恒等,两边仍须逐字节一致。
+    console.log(
+      `never: baseline sha256=${sha(baseNever)} head sha256=${sha(headNever)} ` +
+      `len=${baseNever.length}/${headNever.length}`,
+    );
+    assert.equal(applyRoundTransform(baseNever).n, 0, "前提:空态里本来就没有严重度标记");
+    assert.equal(headNever, baseNever, "never: #scan-modal-body innerHTML 与基线不一致");
+
+    // ---- 标题两边都不该动。
+    for (const k of ["scanned", "never"]) {
+      const a = base.result[k];
+      const b = head.result[k];
+      console.log(`${k}: title baseline=${JSON.stringify(a.title)} head=${JSON.stringify(b.title)}`);
+      assert.equal(b.title, a.title, `${k}: #scan-modal-title textContent 与基线不一致`);
     }
 
-    console.log("OK: #scan-modal-body 的成功路径与 " + BASELINE + " 逐字节一致,标题也一致");
+    console.log(
+      "OK: scanned 恰好等于「" + BASELINE + " + 本轮声明的变换」(" + n + " 处),"
+      + "never 与基线逐字节一致,标题也一致",
+    );
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }

@@ -1919,6 +1919,18 @@ export const JOB_DETAIL_PROBE = `
       blank: root.innerHTML === "",
       detail: !!root.querySelector("h2"),
       probeEls: root.querySelectorAll("[data-probe]").length,
+      // The severity markers inside the findings list, narrowed to "li .sev"
+      // rather than taken by class across the container: the scan panel always
+      // carries the b.error branch's BORROWED sev-major marker (it lives in an
+      // h3, not in any li), and the usage page has hard-coded sev-* cells of
+      // its own. A container-wide query would turn those into failures that
+      // read like an implementation bug.
+      sevCells: Array.prototype.map.call(
+        root.querySelectorAll("li .sev"),
+        (el) => ({ cls: el.getAttribute("class"), text: el.textContent }),
+      ),
+      // Did an injected value become a real element rather than text.
+      imgs: root.querySelectorAll("img").length,
       // OUTSIDE #detail: the jobs list is fed by a different request and must
       // come through a detail failure untouched.
       jobsTable: !!document.querySelector("#jobs table"),
@@ -1961,6 +1973,16 @@ export const JOB_DETAIL_PROBE = `
   // is the success path, which no error-bar case can reach.
   try { out.s0b = await stage(8); }
   catch (e) { out.s0b = { error: String((e && e.message) || e) }; }
+
+  // ---- sevOk / sevOdd: the findings list's severity markers. Both are
+  // healthy 200s -- no error-bar stage renders a findings list at all, so
+  // this is the only way in. They sit here rather than at the end because
+  // s9 (the 401) has to stay the LAST thing that happens: a stage wedged
+  // after it would stop being "nothing from the previous session survives".
+  try { out.sevOk = await stage(9); }
+  catch (e) { out.sevOk = { error: String((e && e.message) || e) }; }
+  try { out.sevOdd = await stage(10); }
+  catch (e) { out.sevOdd = { error: String((e && e.message) || e) }; }
 
   // ---- s1: 500. The bar goes up and the panel is NOT blanked.
   try { out.s1 = await stage(1); }
@@ -2728,6 +2750,18 @@ export const SCAN_DETAIL_PROBE = `
       html: body.innerHTML,
       blank: body.innerHTML === "",
       probeEls: body.querySelectorAll("[data-probe]").length,
+      // The severity markers inside the findings list, narrowed to "li .sev"
+      // rather than taken by class across the container: the scan panel always
+      // carries the b.error branch's BORROWED sev-major marker (it lives in an
+      // h3, not in any li), and the usage page has hard-coded sev-* cells of
+      // its own. A container-wide query would turn those into failures that
+      // read like an implementation bug.
+      sevCells: Array.prototype.map.call(
+        body.querySelectorAll("li .sev"),
+        (el) => ({ cls: el.getAttribute("class"), text: el.textContent }),
+      ),
+      // Did an injected value become a real element rather than text.
+      imgs: body.querySelectorAll("img").length,
       // OUTSIDE the modal: the #schedules list is fed by a different request
       // and must come through a detail failure untouched.
       schedTable: !!document.querySelector("#schedules table"),
@@ -2760,6 +2794,16 @@ export const SCAN_DETAIL_PROBE = `
   // than being satisfied by a showScanDetail that does nothing in here.
   try { out.s0 = await stage(9); }
   catch (e) { out.s0 = { error: String((e && e.message) || e) }; }
+
+  // ---- sevOk / sevOdd: the findings list's severity markers. Both are
+  // healthy 200s -- no failure stage renders a findings list at all, so this
+  // is the only way in. They sit here rather than at the end because s8/s9
+  // are a pair: s8 is the scan s9 has to make disappear, and a stage wedged
+  // between them would quietly retarget that judgement.
+  try { out.sevOk = await stage(9); }
+  catch (e) { out.sevOk = { error: String((e && e.message) || e) }; }
+  try { out.sevOdd = await stage(10); }
+  catch (e) { out.sevOdd = { error: String((e && e.message) || e) }; }
 
   // ---- s1: 503. The bar goes up and the false sentence is NOT what shows.
   try { out.s1 = await stage(1); }
@@ -2863,12 +2907,13 @@ export const SCAN_DETAIL_PROBE = `
  *
  *   scanned  200 with lastScan: one normal branch and one b.error branch, so
  *            scanBranchErrorHtml is rendered too
- *   never    200 with no lastScan: the empty sentence, which this round
- *            deliberately leaves exactly where it was
+ *   never    200 with no lastScan: the empty sentence
  *
- * Both the body's innerHTML AND the title's textContent are reported: the
- * title write moved inside this round's rewrite, so "the success path did not
- * change" has to cover it.
+ * Both the body's innerHTML AND the title's textContent are reported. Which
+ * of the two shapes must MATCH the baseline and which must differ is not
+ * decided here — it changes from round to round, and the current answer is
+ * written down in test/baseline-scan-detail.mjs's header. This probe only
+ * takes the readings.
  *
  * No backtick and no dollar-brace anywhere in here (t_79bb71ba).
  */

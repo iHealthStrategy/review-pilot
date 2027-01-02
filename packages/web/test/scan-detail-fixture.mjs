@@ -25,6 +25,28 @@ export const C200 = "CANARY200X";
 // 个带 data-probe 的 <b>。不带双引号,否则变异下会把属性提前闭合。
 export const C4XX = "<b data-probe=x>BOOM403</b> cron";
 
+// --- 严重度样本 -------------------------------------------------------------
+// 同一套样本在 test/dom-job-detail.test.mjs 里另手写了一份(那份 fixture 住在
+// 测试文件内、不被本模块的 baseline 消费方牵连)。两边的值必须逐字相同,改一边
+// 要同时改另一边。
+//
+// 四个合法值,逐值验中文标签。顺序固定,用例按下标取。
+export const SEV_OK = ["critical", "major", "minor", "info"];
+// 期望文案由测试侧手写,不从被测代码算(r_a145da0e)。
+export const SEV_LABEL_EXPECT = ["致命", "严重", "次要", "提示"];
+
+// 服务端词表之外的一个普通值:页面把它原样回显,这是回落路径。
+export const SEV_WEIRD = "weird";
+// 文本插值点的转义。sevBadge 有两个 esc 插值点,一条样本只守一个(r_d4fe4328)。
+// 这条不带双引号 —— 它守的是**文本**那一半,提前闭合属性对它只是噪声,和上面
+// C4XX 那句「不带双引号」讲的是同一件事。
+export const SEV_TEXT = "<img src=x onerror=1>";
+// class **属性**插值点的转义。和 C4XX 相反,这条**故意带双引号**:属性位置正是
+// 被测对象,提前闭合就是判据本身。不带双引号的话,把 class 那半的 esc 去掉也产
+// 生不了任何新元素(< > 落在带引号的属性值里,解析器不当标签),这条对照就成了
+// no-op(r_91be44ee)。
+export const SEV_ATTR = 'x" data-probe=y "z';
+
 // 这条扫描的 404 文案是服务端按 rest-api.ts 的 `schedule not found: ${id}`
 // 拼的。id 在这里**不是**外人能选的(它来自页面自己渲染的 data-view-id),所以
 // 不需要像 #detail 那样拿一个带标记的 id 去试;真正要守的是服务端那串文案和
@@ -51,19 +73,77 @@ export function withScan(id) {
     lastScan: {
       repoFullName: REPO,
       date: "2026-01-01",
-      totalFindings: 1,
+      totalFindings: 4,
       branches: [
         {
           branch: BRANCH_OK,
           commitCount: 3,
+          // 四条,顺序**就是** SEV_OK 的顺序 —— 用例按下标逐值对,所以这个顺序
+          // 是判据的一部分,别重排。原来那一条(major / probe finding /
+          // src/probe.ts)原样留着,只是挪到了它该在的位置:401 清空那条判定按
+          // "probe finding" 与 "src/probe.ts" 两个片段判「上一会话的内容没留
+          // 下」,它要的是这两个串在场,不是它排第几。
           findings: [{
+            severity: "critical",
+            filePath: "src/probe-crit.ts",
+            line: 3,
+            title: "probe crit",
+            detail: "probe crit detail",
+          }, {
             severity: "major",
             filePath: "src/probe.ts",
             line: 12,
             title: "probe finding",
             detail: "probe detail",
             suggestion: "probe suggestion",
+          }, {
+            severity: "minor",
+            filePath: "src/probe-min.ts",
+            line: 7,
+            title: "probe min",
+            detail: "probe min detail",
+          }, {
+            severity: "info",
+            filePath: "src/probe-info.ts",
+            line: 9,
+            title: "probe info",
+            detail: "probe info detail",
           }],
+        },
+        { branch: BRANCH_ERR, commitCount: 1, error: "probe engine blew up" },
+      ],
+    },
+  });
+}
+
+/**
+ * 只含异常严重度样本的那一份:回落值与两个插值点各一条。
+ *
+ * 为什么另起一个函数、不塞进 withScan:withScan 是 test/baseline-scan-detail.mjs
+ * 的 scanned 场景驱动的那一个,那个脚本要求 HEAD 的输出恰好等于「基线输出经过本
+ * 轮声明的那一条变换」。异常样本(尤其是后面那一提交加进来的原型键)在基线树与
+ * HEAD 上回显不同,推不出那条简洁的变换规则,对拍脚本会变成一堆特例。
+ *
+ * findings 的**顺序不是判据**:用例一律按 class 反查,不按下标取。
+ */
+export function oddScan(id) {
+  const f = (severity, n) => ({
+    severity,
+    filePath: "src/odd-" + n + ".ts",
+    line: n,
+    title: "odd finding " + n,
+    detail: "odd detail " + n,
+  });
+  return Object.assign(row(id, "probe-scan-a"), {
+    lastScan: {
+      repoFullName: REPO,
+      date: "2026-01-01",
+      totalFindings: 3,
+      branches: [
+        {
+          branch: BRANCH_OK,
+          commitCount: 3,
+          findings: [f(SEV_WEIRD, 1), f(SEV_TEXT, 2), f(SEV_ATTR, 3)],
         },
         { branch: BRANCH_ERR, commitCount: 1, error: "probe engine blew up" },
       ],
@@ -89,6 +169,7 @@ export function withoutScan(id) {
  *   4  403,体里是服务端自造的 HTML 片段
  *   5  200 但 text/html,体以 C200 开头
  *   6  401
+ *  10  200,有 lastScan,findings 是异常严重度样本(不进 baseline 对拍)
  *
  * 健康那一档是 **9 不是 0**:dom-harness 的 /__probe/stage 读的是
  * Number(s) || 1,s=0 会静静地落回 1（503）——「健康前提」那条判定会因此变红
@@ -111,6 +192,7 @@ export function scanDetailRoutes() {
         case 5:
           return rawResponse(200, "text/html; charset=utf-8", C200 + " <!DOCTYPE html><html>proxy</html>");
         case 6: return rawResponse(401, "application/json", '{"error":"nope"}');
+        case 10: return oddScan(id);
         default: return withScan(id);   // stage 9:健康
       }
     },
