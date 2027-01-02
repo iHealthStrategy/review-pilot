@@ -1888,7 +1888,7 @@ test("SEV_LABEL 的键与服务端的严重度词表同进同退", async () => {
   // packages/server/src/api/rest-api.ts 里那个
   //   const SEVERITIES: readonly Severity[] = [...]
   // —— 点名是它,不是 config.ts 里那份(顺序不同),也不是 prompt.ts 开头那个
-  // Set。全仓一共三份四档清单,写「与服务端对齐」等于没写。
+  // Set。仓里还有别的地方各自写死了这四个值,所以写「与服务端对齐」等于没写。
   //
   // 只读 web 侧,不跨包真去读 rest-api.ts:一条 web 包的单测去解析另一个包的
   // TypeScript,服务端挪个文件它就红,而且红得像 web 坏了。
