@@ -2352,12 +2352,12 @@ curl \${o}/api/jobs      -H "Authorization: Bearer rpat_…"</pre>
       // 等几处)早就是这个写法,sevBadge 是最后一个例外 —— 纵深防御,把红线补
       // 齐,不是因为眼下有谁在打它。
       //
-      // 可达面说清楚:severity 的三条写入路径里,prompt.ts 的 SEVERITIES.has 会
-      // 把词表外的值回落成 info,rest-api.ts 的 sanitize 循环会把整条丢掉;唯一
-      // 不校验的是读库那一侧 —— sql-repository.ts 里解码 findings JSON 列的那个
-      // 文件内私有的 parseFindings,它对 JSON.parse 的结果原样做类型断言。它喂
-      // 的是 SkillFinding,也就是 renderUsage 的两个调用点。所以这不是「前端到
-      // 处可达」,是一条具体的、本轮恰好没有运行时覆盖的通路。
+      // 可达面说清楚:写入侧会校验 —— review/prompt.ts 的 SEVERITIES 集合把词表
+      // 外的值回落成 info,api/rest-api.ts 的 sanitize 筛不中就把整条丢掉。读库
+      // 那一侧则**一律不校验**:sql / mongo / file 三个仓储把 severity 和整个
+      // findings 数组都只做类型断言(写成 as Severity、as SkillFinding[] 那样),
+      // JSON 列与快照文件解析出来什么就是什么。所以这里的原型保护不是为某一条
+      // 通路准备的,它对本函数的**全部**调用点一视同仁。
       function sevBadge(sev) {
         return \`<span class="sev sev-\${esc(sev)}">\${esc(Object.prototype.hasOwnProperty.call(SEV_LABEL, sev) ? SEV_LABEL[sev] : sev)}</span>\`;
       }
