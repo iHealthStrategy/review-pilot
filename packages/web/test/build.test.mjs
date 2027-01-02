@@ -1885,10 +1885,23 @@ test("问题列表的严重度标记走 sevBadge,不再自己拼英文方括号"
 });
 
 // build.mjs 的页面脚本里,${inlineRenderFns} 注入的那一批函数与 build.mjs 自己
-// 写的函数声明**同处一个顶层作用域**,后出现的 function sevBadge 会静默覆盖注入
-// 的那一份。真发生时,test/render-jobs.test.mjs 的全部 sevBadge 单测测的是一个
-// 浏览器根本不跑的函数,而两条内联登记规则、四条 DOM 用例一条都不会红 —— DOM
-// 那几条此时测的正是那份影子实现,照样全绿。所以这道守护单列一条。
+// 写的函数声明**同处一个顶层作用域**。页面上那段是普通 <script> 不是 module,
+// 在浏览器里就是 sloppy 模式:顶层重复的 function 声明合法,排在后面的那一份
+// 静默胜出。实测(在 HEAD 的临时副本里重加一份旧版定义):写在 ${inlineRenderFns}
+// 之后时胜出的是 build.mjs 自带的那份,test/render-jobs.test.mjs 的全部 sevBadge
+// 单测于是测的是一个浏览器根本不跑的函数;写在它之前则注入版仍然胜出,页面上
+// 一点症状都没有,而源码里那份重复定义照样在。
+//
+// 别的用例并不是一条都拦不住。本文件那条「the embedded app script is
+// syntactically valid JS」会红,报的是 SyntaxError: Identifier 'sevBadge' has
+// already been declared —— 它拦得住,靠的是**检查口径比运行口径严**:它把抠出来
+// 的脚本写成 .mjs 再 node --check,按 ES 模块也就是严格模式 parse,而严格模式下
+// 顶层重复的 function 声明是语法错误。实测同一段源码存成 .js 时 node --check 退
+// 出码是 0。哪天那个临时文件名改成 .js,这道拦截就无声没了。影子实现真的胜出时
+// test/dom-scan-detail.test.mjs 那边也有用例会红,其中包括 control MS5 与 MS6。
+//
+// 这道守护仍然单列一条:为的是让首报直接说出「build.mjs 又自带了一份定义」,
+// 而不是让人从一条语法错误、或几条讲的是别的事情的用例倒推回来。
 test("sevBadge 只有 render-jobs.mjs 一份定义,build.mjs 不再自带", async () => {
   const src = stripLineComments(await readBuild());
   assert.equal(src.split("function sevBadge(").length - 1, 0, "build.mjs 里又出现了一份定义");
