@@ -1877,8 +1877,10 @@ test("问题列表的严重度标记走 sevBadge,不再自己拼英文方括号"
 
   // 正向互校。只写否定断言的话,needle 写错一个字符就是一条恒绿的假断言 ——
   // String.raw 用错是这类断言最常见的静默失效方式。
-  // 三处:showJob 一处、showScanDetail 一处、renderUsage 的 runs 表一处(最后
-  // 这处不是本轮新增,本轮之前就在,本轮也没有运行时覆盖)。
+  // 三处:showJob 一处、showScanDetail 一处、renderUsage 的 runs 表一处。
+  // 这是源码计数,证明不了「浏览器里这一行真跑过」—— 那一层的判定在 DOM 用例
+  // 上,其中包括 test/dom-usage.test.mjs 里「运行明细:明细表的严重度列逐行渲染
+  // 成中文徽章」那条,它读的正是 renderUsage 这一处渲染出来的单元格。
   assert.equal(src.split("sevBadge(f.severity)").length - 1, 3, "sevBadge(f.severity) 恰好三处");
 });
 
