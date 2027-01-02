@@ -40,6 +40,12 @@ import { BOOT_PREAMBLE, BOOT_PROBE } from "./dom-probes.mjs";
 
 const NOTICE = "正在连接服务,重试中…";
 const FAILED = "连接服务失败,请稍后重试(登录状态仍然保留)";
+/**
+ * What a boot whose session was replaced mid-flight says instead. Typed out
+ * here, not derived from anything the page computes: an expectation that the
+ * page itself produces is green whatever the page does (r_a145da0e).
+ */
+const SWAPPED = "登录状态已变化,请刷新页面后继续";
 const OIDC_ERR = "login_required";
 
 const trees = [];
@@ -273,23 +279,30 @@ test("A14: an answer made with a session that has since been replaced is dropped
   assert.equal(s.boot.navUsers, "none", "the admin-only nav was never revealed");
   assert.equal(s.boot.activeView, null, "and no view was painted for an identity the page does not have");
   assert.deepEqual(s.rejections, []);
-  // fu_7cebead2, fixed. This door used to write the exhausted-retries sentence
-  // — `retryable` is still at the true it starts at — and that sentence was a
-  // lie: the server answered this request perfectly well, the answer just
-  // belonged to a session that is gone. So this branch now writes nothing at
-  // all, and it does not clear the token either: what is in storage is a
-  // NEWER session, and dropping it would throw away the login the reader has
-  // just obtained. The login gate says the whole of what there is to say.
+  // fu_7cebead2 / fu_97554bc5. This door used to write the exhausted-retries
+  // sentence — `retryable` is still at the true it starts at — and that
+  // sentence was a lie: the server answered this request perfectly well, the
+  // answer just belonged to a session that is gone. Then it said nothing at
+  // all, which left the reader standing at a login gate with a perfectly good
+  // NEWER session sitting in storage and no way to know that one refresh
+  // would let them in. It now says exactly that, and nothing else: a fixed
+  // sentence, through textContent, carrying no part of any message or URL.
   //
-  // WHAT IS STILL OPEN, and why fu_7cebead2 does NOT close on this round: the
-  // reader is left standing at the login gate and has to refresh by hand
-  // before that new session is used. Re-running the attempt with the new
-  // token is a different change — it needs an attempt cap, isolation from the
-  // existing retry budget, and an argument that a session being replaced over
-  // and over cannot spin — and none of that is in this round's scope.
-  assert.equal(s.boot.bootFail, "", "a door the server answered must not claim the connection failed");
-  // The token is still the NEW one (asserted above as tokenIsSwapped): this
-  // branch takes neither of the two exits the exhausted path has.
+  // It still does not clear the token — what is in storage is the newer
+  // session, and dropping it would throw away the login the reader has just
+  // obtained — so this branch takes neither of the two exits the exhausted
+  // path has. (tokenIsSwapped above is the other half of that.)
+  //
+  // WHAT IS STILL OPEN: the refresh is still the reader's to make. Re-running
+  // the attempt with the new token is a different change — it needs an
+  // attempt cap, isolation from the existing retry budget, and an argument
+  // that a session being replaced over and over cannot spin — and none of
+  // that is in this round's scope.
+  //
+  // Whole-string equality, and the two sentences are mutually exclusive by
+  // construction: M-G3 below changes one character of this one, and A1-A3
+  // pin the other.
+  assert.equal(s.boot.bootFail, SWAPPED, "the reader is not told that a refresh is all it takes");
 });
 
 // ---------------------------------------------------------------------------
@@ -507,4 +520,30 @@ test("negative control: without sessionChanged, a door that worked claims the co
   // Said out loud so the control cannot be read as "the generation check broke".
   assert.equal(r.result.boot.navUsers, "none", "the answer is still dropped");
   assert.equal(r.result.boot.activeView, null);
+});
+
+/**
+ * M-G3: one character of the replaced-session sentence is changed.
+ *
+ * A14's is the only case that reads it, so this is A14's control and only
+ * A14's — the exhausted-retries sentence A1-A3 read is a different literal
+ * and this edit does not touch it. It runs through the real browser rather
+ * than against the source text, because #boot-fail's textContent is a write
+ * point this round added (r_9edc954b).
+ */
+test("negative control: one character off, and A14's sentence assertion goes red", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await runBoot(gate.chrome, "boot_mg3", {
+    mePlan: ["ok"],
+    swapTo: "TOKB",
+    mutation: {
+      file: buildFile,
+      needle: '              "登录状态已变化,请刷新页面后继续";',
+      replacement: '              "登录状态已变化,请刷新页面后继读";',
+    },
+  });
+  assert.equal(r.done, true, `the control's own run must finish too (title=${r.title}, error=${r.error})`);
+  assert.notEqual(r.result.boot.bootFail, SWAPPED, "A14's wording is pinned byte for byte, not by luck");
+  assert.equal(r.result.boot.bootFail, "登录状态已变化,请刷新页面后继读");
 });

@@ -2712,12 +2712,12 @@ curl \${o}/api/jobs      -H "Authorization: Bearer rpat_…"</pre>
           // 也不清令牌:storage 里躺着的是一个**更新**的会话,清掉它等于把
           // 用户刚拿到的登录状态扔了。
           //
-          // 两条都不走,登录门自己把话说完。
+          // 两条都不走。收尾由下面那一支接手,写出一句固定提示。
           //
-          // 已知遗留,fu_7cebead2 据此**不关单**:这一支下用户仍停在登录门,
-          // 要手动刷新才能用上那个新会话。用新令牌自动重走一次是另一条路,
-          // 它要带的次数上限、与现有重试预算的隔离、以及防止连续换令牌打转的
-          // 论证都不在本轮范围内。
+          // 用新令牌自动重走一次是另一条路,**本轮范围之外**:它要带的次数
+          // 上限、与现有重试预算的隔离、以及防止连续换令牌打转的论证都还没有
+          // 定下来。所以这一支仍然要读者自己刷新一次,区别只在于页面现在把
+          // 这件事说出来了。
           if (!me && !sessionChanged) {
             // Only the retryable kinds end with the token still in place, and
             // only they get a word about it. Fixed text, textContent, no part
@@ -2734,6 +2734,18 @@ curl \${o}/api/jobs      -H "Authorization: Bearer rpat_…"</pre>
             // OIDC error already sitting there stays readable.
             else setToken("");
           }
+          // 代际检查命中。storage 里躺着的是一个**更新**的会话,页面却停在
+          // 登录门上一个字不说 —— 读者没有理由知道按一下 F5 就能进去。这一句
+          // 把它说出来。固定文案,textContent,不插值任何 message、URL、令牌
+          // 或 id。
+          //
+          // 条件写成 !me 而不是 sessionChanged:要判断的是「这一趟没有拿到
+          // 身份」,那才是这句话成立的条件。两者在今天恒等(设 sessionChanged
+          // 的两处都同时把 me 置空后 break,之后没有任何地方再写 me),按 !me
+          // 判是直接判那件事本身。
+          else if (!me)
+            document.getElementById("boot-fail").textContent =
+              "登录状态已变化,请刷新页面后继续";
         }
         applyMe();
         if (me) {

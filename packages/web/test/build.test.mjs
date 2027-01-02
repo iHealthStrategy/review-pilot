@@ -1850,18 +1850,20 @@ test("the boot texts are fixed strings written as textContent", async () => {
     .filter((l) => !l.trim().startsWith("//"))
     .join("\n");
 
-  // Three writes, all of a plain double-quoted literal to .textContent: the
-  // notice, clearing it, the failure. A template literal, a concatenation or
-  // an innerHTML would match none of these patterns and drop the count.
+  // Four writes, all of a plain double-quoted literal to .textContent: the
+  // retrying notice, clearing it, and the two endings #boot-fail can have —
+  // retries exhausted with the session kept, and a session replaced while the
+  // attempt was in flight. A template literal, a concatenation or an
+  // innerHTML would match none of these patterns and drop the count.
   const direct = [...body.matchAll(/getElementById\("boot-fail"\)[\s\S]{0,40}?\.textContent\s*=\s*\n?\s*("[^"]*")/g)];
   const viaLocal = [...body.matchAll(/\bboot\.(\w+)\s*=\s*("[^"]*")/g)];
-  assert.equal(direct.length, 1, "one write to #boot-fail, with a literal");
+  assert.equal(direct.length, 2, "two writes to #boot-fail, each of a literal");
   assert.equal(viaLocal.length, 2, "two writes through the #boot-status handle");
   for (const m of viaLocal) assert.equal(m[1], "textContent", "the handle writes textContent");
 
   // Neither id is addressed anywhere else in the file.
   assert.equal(src.split('getElementById("boot-status")').length - 1, 1);
-  assert.equal(src.split('getElementById("boot-fail")').length - 1, 1);
+  assert.equal(src.split('getElementById("boot-fail")').length - 1, 2);
   assert.equal(body.split("innerHTML").length - 1, 0, "init writes no HTML");
 
   // init() never reads the exception's own words: authRetryable takes the
@@ -1872,6 +1874,7 @@ test("the boot texts are fixed strings written as textContent", async () => {
   // And the sentences are the fixed ones.
   assert.ok(body.includes('"正在连接服务,重试中…"'), "the retrying notice");
   assert.ok(body.includes('"连接服务失败,请稍后重试(登录状态仍然保留)"'), "the exhausted notice");
+  assert.ok(body.includes('"登录状态已变化,请刷新页面后继续"'), "the replaced-session notice");
 });
 
 // ---------------------------------------------------------------------------
