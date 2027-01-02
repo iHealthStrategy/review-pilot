@@ -2,31 +2,31 @@
  * #schedules 的成功路径与基线提交逐字节对拍 —— 一个**手工工具**,每轮重新
  * 对准基线,不是某一轮结果的固定证明。
  *
- * 手动跑:   node test/baseline-schedules.mjs
- *     或:   RP_BASELINE=<sha> node test/baseline-schedules.mjs
+ * 手动跑:   RP_BASELINE=<sha> node test/baseline-schedules.mjs
  *
  * 做什么:用 git archive 把基线提交抽出来,在那棵树里跑**真实的** build,再用
  * 当前这棵树的探针和当前这份 stub 路由表驱动两边(stub 放在 test/ 下的非 test
  * 模块里,两边看到的响应完全一样),然后比 #schedules 的 innerHTML。
  *
- * 这一轮(bl_57e2793e-dbb 的 #schedules 切片)的口径:
+ * 每一轮的口径(当前这一轮:api() 的会话代际守卫):
  *
  *   必须一致 —— 两种 fixture 都要
  *     many   健康的多行(enabled true / false / running 各一条,把
  *            writeActions 的三颗按钮和 running 分支都渲染出来)
  *     empty  健康的空数组(「暂无定时扫描」那一支)
  *
- *   **这一轮没有「必须不同」的那一半。** 本轮一个字节都不该变:改的全在失败
- *   路径上,提示节点在 #schedules 外面,renderSchedules 的模板一个字符没动。
+ *   **这一轮没有「必须不同」的那一半。** 本轮一个字节都不该变:改的是 api()
+ *   取数据的那一段和几处守卫注释,renderSchedules 的模板一个字符没动。
  *   「必须不同」在别的轮次里是防止对拍变成废话的那道保险;这一轮它的替代品
- *   是下面的版面判定和 dom-schedule-ops.test.mjs 里那四条变异对照 —— 它们
- *   证明这一轮确实改了东西,只是没改在这里。
+ *   是下面的版面判定和 test/dom-session-gen.test.mjs 里那六条变异对照 ——
+ *   它们证明这一轮确实改了东西,只是没改在这里。
  *
  * 顺带量一次版面(V5b):提示条为空时 offsetHeight 必须是 0,而且 #schedules
  * 的顶边在基线与新版之间必须一样。防的是「空 div 撑出一条空隙」这种只有肉眼
  * 才发现得了的回归 —— 用的是 <div class="muted"> 而不是 <p>,正因为浏览器
- * 默认给 <p> 的 margin: 1em 0 会在空态下顶出一条空隙。基线树上没有这个节点,
- * 所以高度那一项只在新版侧判。
+ * 默认给 <p> 的 margin: 1em 0 会在空态下顶出一条空隙。那个节点是
+ * bl_57e2793e-dbb 那一轮加进来的:基线早于它时两边不可比,基线晚于它时两边
+ * 都该是 0。脚本因此只要求「新版侧为 0」,基线侧的值只打印出来。
  *
  * 版面那两条(schedTop / headTop)复跑曾经抖,成因**不是条目里记的亚像素
  * 噪声**,实测如下,改回去之前先读完:
@@ -94,8 +94,14 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = dirname(HERE);
 const REPO_ROOT = dirname(dirname(WEB_ROOT));
 
-// 本轮开工前的 HEAD。
-const BASELINE = process.env.RP_BASELINE || "7547919";
+// 基线 sha 每轮都不一样,所以这里不内置默认值:缺 RP_BASELINE 就打印用法并以
+// 退出码 2 退出,好和「对拍失败」区分开(r_a9937f6d)。焊一个默认值只是把过期
+// 推后一轮,而过期之后的表现和真回归分不开。
+const BASELINE = process.env.RP_BASELINE;
+if (!BASELINE) {
+  console.error("用法: RP_BASELINE=<sha> node %s", process.argv[1]);
+  process.exit(2);
+}
 
 const sha = (s) => createHash("sha256").update(s, "utf8").digest("hex").slice(0, 16);
 
@@ -151,7 +157,6 @@ async function main() {
     for (const stage of ["many", "empty"]) {
       const h = head.result[stage];
       const bs = base.result[stage];
-      assert.equal(bs.noticeHeight, null, `前提:基线树上本来就没有这个节点(${stage})`);
       assert.equal(h.noticeHeight, 0, `${stage}: 空提示条占了 ${h.noticeHeight}px 版面`);
       // 严格相等,不留容差 —— 理由与实测见本文件头部那段。
       assert.equal(
@@ -166,7 +171,7 @@ async function main() {
       );
       console.log(
         `${stage}: noticeHeight=${h.noticeHeight} schedTop=${h.schedTop}(base ${bs.schedTop}) ` +
-        `headTop=${h.headTop}(base ${bs.headTop})`,
+        `headTop=${h.headTop}(base ${bs.headTop}) baseNoticeHeight=${bs.noticeHeight}`,
       );
     }
 
