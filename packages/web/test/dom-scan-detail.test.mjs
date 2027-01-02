@@ -38,9 +38,12 @@ import {
   ID_B,
   REPO,
   SEV_ATTR,
+  SEV_CTOR,
   SEV_LABEL_EXPECT,
+  SEV_ODD,
   SEV_OK,
   SEV_TEXT,
+  SEV_TOSTR,
   SEV_WEIRD,
   scanDetailRoutes,
 } from "./scan-detail-fixture.mjs";
@@ -345,7 +348,7 @@ test("扫描详情:词表外的严重度原样回显,注入不成为元素", asy
   const s = stageOf(await getRun(gate.chrome), "sevOdd");
   const byCls = (v) => s.sevCells.find((c) => c.cls === "sev sev-" + v);
 
-  assert.equal(s.sevCells.length, 3, `三条异常样本都该上屏: ${s.html}`);
+  assert.equal(s.sevCells.length, SEV_ODD.length, `异常样本都该上屏: ${s.html}`);
 
   // 两个插值点各一条。顺序是故意的:这两条排在前面,MS5(去掉文本那半的 esc)
   // 与 MS6(去掉 class 那半的 esc)才各自打红自己那一条 —— node:test 在用例内
@@ -368,6 +371,25 @@ test("扫描详情:词表外的严重度原样回显,注入不成为元素", asy
     byCls(SEV_ATTR),
     `class 属性应当完整收下带引号的值: ${JSON.stringify(s.sevCells)}`,
   );
+});
+
+test("扫描详情:原型上的键名不会把函数源码印到页面上", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const s = stageOf(await getRun(gate.chrome), "sevOdd");
+  const byCls = (v) => s.sevCells.find((c) => c.cls === "sev sev-" + v);
+
+  // 查表只认自有属性,所以这两个键走回落、原样显示 —— 和 weird 一个待遇。
+  const ctor = byCls(SEV_CTOR);
+  assert.ok(ctor, `constructor 这条样本没上屏: ${JSON.stringify(s.sevCells)}`);
+  assert.equal(ctor.text, SEV_CTOR, "constructor 应当原样回显");
+  const tostr = byCls(SEV_TOSTR);
+  assert.ok(tostr, `toString 这条样本没上屏: ${JSON.stringify(s.sevCells)}`);
+  assert.equal(tostr.text, SEV_TOSTR, "toString 应当原样回显");
+
+  // 裸属性访问下这里会是 "function Object() { [native code] }"。整页查一遍,
+  // 因为函数源码一旦上屏,落在哪个单元格里都一样难看。
+  assert.ok(!s.html.includes("native code"), `函数源码上屏了: ${s.html}`);
 });
 
 // ---------------------------------------------------------------------------
@@ -597,8 +619,11 @@ const MS3 = {
 // MS5:sevBadge 文本那一半的 esc 没了。注入样本于是被解析成一个真元素。
 const MS5 = {
   file: (tree) => tree.buildMjs,
-  needle: { scope: "sevBadge", needle: '>\\${esc(SEV_LABEL[sev] || sev)}<' },
-  replacement: '>\\${SEV_LABEL[sev] || sev}<',
+  needle: {
+    scope: "sevBadge",
+    needle: '>\\${esc(Object.prototype.hasOwnProperty.call(SEV_LABEL, sev) ? SEV_LABEL[sev] : sev)}<',
+  },
+  replacement: '>\\${Object.prototype.hasOwnProperty.call(SEV_LABEL, sev) ? SEV_LABEL[sev] : sev}<',
 };
 // MS6:sevBadge **class 属性**那一半的 esc 没了。带双引号的样本于是把属性提前
 // 闭合,span 上多出一个 data-probe。
@@ -678,4 +703,33 @@ test("control MS6: class 那半的 esc 没了,带引号的值就把属性提前�
   );
   // 文本那一半没被这次编辑碰到:注入仍然只是文字,imgs 还是 0。
   assert.equal(r.result.sevOdd.imgs, 0, "MS6 不该连文本那一半一起弄坏");
+});
+
+// MS4:查表退回裸属性访问,即本轮那条红线被拆掉。两条路径共用 sevBadge,所以两
+// 边的原型键判定都该红 —— 这里只证扫描详情这一侧。
+const MS4 = {
+  file: (tree) => tree.buildMjs,
+  needle: {
+    scope: "sevBadge",
+    needle: '\\${esc(Object.prototype.hasOwnProperty.call(SEV_LABEL, sev) ? SEV_LABEL[sev] : sev)}',
+  },
+  replacement: '\\${esc(SEV_LABEL[sev] || sev)}',
+};
+
+test("control MS4: 退回裸属性访问,原型上的键名就把函数源码带上屏", async (t) => {
+  const r = await control(t, "sd_ms4", MS4);
+  if (!r) return;
+  const s = r.result.sevOdd;
+  // 变异真的生效了:这正是判定的镜像 —— 函数源码上屏。
+  assert.ok(
+    s.html.includes("native code"),
+    `MS4 没让原型键摸到原型,这条对照什么也证明不了: ${s.html}`,
+  );
+  const byCls = (v) => s.sevCells.find((c) => c.cls === "sev sev-" + v);
+  assert.notEqual(byCls(SEV_CTOR).text, SEV_CTOR, "constructor 仍在原样回显");
+  assert.notEqual(byCls(SEV_TOSTR).text, SEV_TOSTR, "toString 仍在原样回显");
+  // 合法值与普通词表外值零行为变化 —— 这条红线只在原型键上有分别,「严格改善」
+  // 这个说法的运行时凭据就是它。
+  assert.equal(r.result.sevOk.sevCells[1].text, "严重");
+  assert.equal(byCls(SEV_WEIRD).text, SEV_WEIRD);
 });

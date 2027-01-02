@@ -2348,8 +2348,18 @@ curl \${o}/api/jobs      -H "Authorization: Bearer rpat_…"</pre>
         return \`<span class="\${tone}"><b>\${pct}%</b></span> <span class="muted">\${n}/\${d} \${unit}</span>\`;
       }
       const SEV_LABEL = { critical: "致命", major: "严重", minor: "次要", info: "提示" };
+      // 查表只认自有属性。仓库里别处的查表(render-jobs.mjs 的 jobStatusLabel
+      // 等几处)早就是这个写法,sevBadge 是最后一个例外 —— 纵深防御,把红线补
+      // 齐,不是因为眼下有谁在打它。
+      //
+      // 可达面说清楚:severity 的三条写入路径里,prompt.ts 的 SEVERITIES.has 会
+      // 把词表外的值回落成 info,rest-api.ts 的 sanitize 循环会把整条丢掉;唯一
+      // 不校验的是读库那一侧 —— sql-repository.ts 里解码 findings JSON 列的那个
+      // 文件内私有的 parseFindings,它对 JSON.parse 的结果原样做类型断言。它喂
+      // 的是 SkillFinding,也就是 renderUsage 的两个调用点。所以这不是「前端到
+      // 处可达」,是一条具体的、本轮恰好没有运行时覆盖的通路。
       function sevBadge(sev) {
-        return \`<span class="sev sev-\${esc(sev)}">\${esc(SEV_LABEL[sev] || sev)}</span>\`;
+        return \`<span class="sev sev-\${esc(sev)}">\${esc(Object.prototype.hasOwnProperty.call(SEV_LABEL, sev) ? SEV_LABEL[sev] : sev)}</span>\`;
       }
 
       // --- Users (admin only) ---

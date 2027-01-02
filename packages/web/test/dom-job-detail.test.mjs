@@ -77,6 +77,10 @@ const SEV_TEXT = "<img src=x onerror=1>";
 // 也产生不了任何新元素(< > 落在带引号的属性值里,解析器不当标签),对照就成了
 // no-op(r_91be44ee)。
 const SEV_ATTR = 'x" data-probe=y "z';
+// Object.prototype 上本来就有的两个键名。裸属性访问下查表会摸到原型、把函数
+// 源码回显上屏;走 hasOwnProperty 查表才会当成词表外的值原样回显。
+const SEV_CTOR = "constructor";
+const SEV_TOSTR = "toString";
 
 const oddFinding = (severity, n) => ({
   severity,
@@ -100,6 +104,8 @@ const ODD_FINDINGS = [
   oddFinding(SEV_WEIRD, 1),
   oddFinding(SEV_TEXT, 2),
   oddFinding(SEV_ATTR, 3),
+  oddFinding(SEV_CTOR, 4),
+  oddFinding(SEV_TOSTR, 5),
 ];
 
 /** Obviously fake, and shaped like the real GET /api/jobs/:id body. */
@@ -501,7 +507,7 @@ test("任务详情:词表外的严重度原样回显,注入不成为元素", asy
   const s = stageOf(await getRun(gate.chrome), "sevOdd");
   const byCls = (v) => s.sevCells.find((c) => c.cls === "sev sev-" + v);
 
-  assert.equal(s.sevCells.length, ODD_FINDINGS.length, `三条异常样本都该上屏: ${s.html}`);
+  assert.equal(s.sevCells.length, ODD_FINDINGS.length, `异常样本都该上屏: ${s.html}`);
 
   // 两个插值点各一条。顺序是故意的:这两条排在前面,MS5(去掉文本那半的 esc)
   // 与 MS6(去掉 class 那半的 esc)才各自打红自己那一条 —— node:test 在用例内
@@ -524,6 +530,25 @@ test("任务详情:词表外的严重度原样回显,注入不成为元素", asy
     byCls(SEV_ATTR),
     `class 属性应当完整收下带引号的值: ${JSON.stringify(s.sevCells)}`,
   );
+});
+
+test("任务详情:原型上的键名不会把函数源码印到页面上", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const s = stageOf(await getRun(gate.chrome), "sevOdd");
+  const byCls = (v) => s.sevCells.find((c) => c.cls === "sev sev-" + v);
+
+  // 查表只认自有属性,所以这两个键走回落、原样显示 —— 和 weird 一个待遇。
+  const ctor = byCls(SEV_CTOR);
+  assert.ok(ctor, `constructor 这条样本没上屏: ${JSON.stringify(s.sevCells)}`);
+  assert.equal(ctor.text, SEV_CTOR, "constructor 应当原样回显");
+  const tostr = byCls(SEV_TOSTR);
+  assert.ok(tostr, `toString 这条样本没上屏: ${JSON.stringify(s.sevCells)}`);
+  assert.equal(tostr.text, SEV_TOSTR, "toString 应当原样回显");
+
+  // 裸属性访问下这里会是 "function Object() { [native code] }"。整页查一遍,
+  // 因为函数源码一旦上屏,落在哪个单元格里都一样难看。
+  assert.ok(!s.html.includes("native code"), `函数源码上屏了: ${s.html}`);
 });
 
 // ---------------------------------------------------------------------------

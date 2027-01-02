@@ -46,6 +46,13 @@ export const SEV_TEXT = "<img src=x onerror=1>";
 // 生不了任何新元素(< > 落在带引号的属性值里,解析器不当标签),这条对照就成了
 // no-op(r_91be44ee)。
 export const SEV_ATTR = 'x" data-probe=y "z';
+// Object.prototype 上本来就有的两个键名。裸属性访问下查表会摸到原型、把函数
+// 源码回显上屏;走 hasOwnProperty 查表才会当成词表外的值原样回显。
+export const SEV_CTOR = "constructor";
+export const SEV_TOSTR = "toString";
+
+/** 异常样本的全集,顺序不是判据(用例一律按 class 反查);只有条数是。 */
+export const SEV_ODD = [SEV_WEIRD, SEV_TEXT, SEV_ATTR, SEV_CTOR, SEV_TOSTR];
 
 // 这条扫描的 404 文案是服务端按 rest-api.ts 的 `schedule not found: ${id}`
 // 拼的。id 在这里**不是**外人能选的(它来自页面自己渲染的 data-view-id),所以
@@ -138,12 +145,12 @@ export function oddScan(id) {
     lastScan: {
       repoFullName: REPO,
       date: "2026-01-01",
-      totalFindings: 3,
+      totalFindings: SEV_ODD.length,
       branches: [
         {
           branch: BRANCH_OK,
           commitCount: 3,
-          findings: [f(SEV_WEIRD, 1), f(SEV_TEXT, 2), f(SEV_ATTR, 3)],
+          findings: SEV_ODD.map((sev, i) => f(sev, i + 1)),
         },
         { branch: BRANCH_ERR, commitCount: 1, error: "probe engine blew up" },
       ],

@@ -1881,3 +1881,21 @@ test("问题列表的严重度标记走 sevBadge,不再自己拼英文方括号"
   // 这处不是本轮新增,本轮之前就在,本轮也没有运行时覆盖)。
   assert.equal(src.split("sevBadge(f.severity)").length - 1, 3, "sevBadge(f.severity) 恰好三处");
 });
+
+test("SEV_LABEL 的键与服务端的严重度词表同进同退", async () => {
+  const src = stripLineComments(await readBuild());
+  // 测试侧**手写**一份,不从被测代码算(r_a145da0e)。这四个值的权威定义在
+  // packages/server/src/api/rest-api.ts 里那个
+  //   const SEVERITIES: readonly Severity[] = [...]
+  // —— 点名是它,不是 config.ts 里那份(顺序不同),也不是 prompt.ts 开头那个
+  // Set。全仓一共三份四档清单,写「与服务端对齐」等于没写。
+  //
+  // 只读 web 侧,不跨包真去读 rest-api.ts:一条 web 包的单测去解析另一个包的
+  // TypeScript,服务端挪个文件它就红,而且红得像 web 坏了。
+  const EXPECT = ["critical", "major", "minor", "info"];
+
+  const m = /const SEV_LABEL = \{([^}]*)\};/.exec(src);
+  assert.ok(m, "SEV_LABEL 的定义还在");
+  const keys = [...m[1].matchAll(/([A-Za-z_$][\w$]*)\s*:/g)].map((x) => x[1]);
+  assert.deepEqual(keys.slice().sort(), EXPECT.slice().sort(), "SEV_LABEL 的键集合");
+});
