@@ -158,6 +158,25 @@ export function oddScan(id) {
   });
 }
 
+/**
+ * 代际丢弃那条判定用的独有标记串。
+ *
+ * 与 CANARY500X / CANARY200X 同一风格,但刻意**不**复用 probe-scan-a 这类既有
+ * 名字:dom-session-gen 的判定是整块 innerHTML 上的子串查找,拿一个别处也会出
+ * 现的串当判据,「上一会话的数据没留下」就可能靠别的东西恒真或恒假
+ * (r_b32d42fe)。落在扫描名与仓库全名两处 —— 面板上读者真能看到的两个串。
+ */
+export const STALE_CANARY = "STALEGEN9Q";
+
+/** 与 withScan 同形、走同一条成功渲染路径,只把那两个串换成独有标记。 */
+export function staleScan(id) {
+  const base = withScan(id);
+  base.name = STALE_CANARY + "-name";
+  base.repoFullName = "acme/" + STALE_CANARY;
+  base.lastScan.repoFullName = "acme/" + STALE_CANARY;
+  return base;
+}
+
 /** 合法对象、确实还没跑过:空态那句的唯一正当场合。 */
 export function withoutScan(id) {
   return Object.assign(row(id, "probe-scan-a"), { lastScan: null });
@@ -177,6 +196,7 @@ export function withoutScan(id) {
  *   5  200 但 text/html,体以 C200 开头
  *   6  401
  *  10  200,有 lastScan,findings 是异常严重度样本(不进 baseline 对拍)
+ *  11  200,有 lastScan,名字与仓库全名换成 STALE_CANARY(代际丢弃那条判定)
  *
  * 健康那一档是 **9 不是 0**:dom-harness 的 /__probe/stage 读的是
  * Number(s) || 1,s=0 会静静地落回 1（503）——「健康前提」那条判定会因此变红
@@ -200,6 +220,7 @@ export function scanDetailRoutes() {
           return rawResponse(200, "text/html; charset=utf-8", C200 + " <!DOCTYPE html><html>proxy</html>");
         case 6: return rawResponse(401, "application/json", '{"error":"nope"}');
         case 10: return oddScan(id);
+        case 11: return staleScan(id);
         default: return withScan(id);   // stage 9:健康
       }
     },

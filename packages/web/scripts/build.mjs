@@ -642,8 +642,16 @@ const html = `<!doctype html>
       // the local role editor is hidden and roles are shown read-only.
       let rolesManagedExt = false;
       const ROLE_LABEL = { viewer: "游客(只读)", member: "成员(可写)", admin: "管理员" };
+      // 会话代际。只由 setToken 自增 —— 它是这个页面换会话的唯一一道门
+      // (OIDC 回跳落地、登出、api() 吃到 401、init() 被明确拒绝,四处都走它),
+      // 所以自增写在那个函数体里而不是写在调用点上:以后多一个调用点也不会漏。
+      //
+      // 它只认本页自己换会话。另一个标签页直接改 rp_session 不会让它动,那一种
+      // 由 init() 重试循环里的 token() !== sent 接着管 —— 两者覆盖集不同,见该
+      // 处注释。
+      let _sessionGen = 0;
       function token() { return localStorage.getItem("rp_session") || ""; }
-      function setToken(t) { _skillTokCache.invalidate(); if (t) localStorage.setItem("rp_session", t); else localStorage.removeItem("rp_session"); }
+      function setToken(t) { _skillTokCache.invalidate(); _sessionGen += 1; if (t) localStorage.setItem("rp_session", t); else localStorage.removeItem("rp_session"); }
       function canWrite() { return me && (me.role === "member" || me.role === "admin"); }
       function isAdmin() { return me && me.role === "admin"; }
       function headers(extra) {
@@ -652,10 +660,33 @@ const html = `<!doctype html>
         if (t) h["Authorization"] = "Bearer " + t;
         return h;
       }
+      function sessionAlive(g) { return g === _sessionGen; }
+      // 代际丢弃用的错误。message 故意和 api() 的 401 用同一个字:这个页面里的
+      // 守卫比的就是它,而它们在两种情形下要做的事完全一样 —— 什么都别说,直接
+      // 返回。真正要把两者分开的只有 init() 的引导循环,它比的是 sessionStale
+      // 这个自有属性,不是字面。
+      //
+      // 沿着这条路到达那些守卫时,登录门已经盖住页面 —— 但这是一段**论证**,不
+      // 是结构保证:把代际顶上去的 setToken 调用,除了换成新令牌的那一处(OIDC
+      // 回跳落地,在 init() 的第一句,那时页面还没有任何在途请求),其余都同时
+      // 升起了登录门。哪天有人在别处新增一处换成新令牌的 setToken,这段论证就
+      // 不再成立,十几处没有守卫的写路径 sink 会在门还没盖上时显示出来。
+      function staleSession() {
+        const e = new Error("unauthorized");
+        e.sessionStale = true;
+        return e;
+      }
       async function api(path, opts) {
         const o = Object.assign({}, opts || {});
         o.headers = headers(o.headers);
+        // 这次请求属于哪一代会话。o.headers 里的 Bearer 此刻已经定死,下面两个
+        // await 期间页面要是换了会话,回来的答案就属于一个已经不在的会话。
+        const g = _sessionGen;
         const res = await fetch(path, o);
+        // 检查点一,必须排在 401 分支**之前**:一个迟到的 401 走进下面那一行,
+        // 会把 storage 里那个**更新**的会话 setToken("") 掉,顺带升起登录门 ——
+        // 丢掉的是读者刚刚拿到的登录状态。
+        if (!sessionAlive(g)) throw staleSession();
         if (res.status === 401) { setToken(""); me = null; applyMe(); showAuth(); throw new Error("unauthorized"); }
         if (!res.ok) {
           let detail = "";
@@ -675,8 +706,15 @@ const html = `<!doctype html>
         // interpolated either: this text reaches all 16 sinks verbatim.
         // The await has to be INSIDE the try, or the rejection escapes it:
         // returning the promise would hand the caller an un-caught rejection.
-        try { return await res.json(); }
+        // The parsed value is held in a local and handed back below rather
+        // than returned from here, which changes nothing about that.
+        let data;
+        try { data = await res.json(); }
         catch { throw new Error("响应格式异常:服务返回的内容不是合法 JSON"); }
+        // 检查点二。fetch 落定只说明响应头到了,正文是在 res.json() 里读完的 ——
+        // 那一段才是数据真正到手的时刻,所以交给调用方之前最后再比一次。
+        if (!sessionAlive(g)) throw staleSession();
+        return data;
       }
       async function load(path, fallback) {
         try { return await api(path); } catch { return fallback; }
@@ -853,8 +891,12 @@ const html = `<!doctype html>
           // gate, and that count does not strip comments.)
           job = await api("/api/jobs/" + encodeURIComponent(id));
         } catch (e) {
-          // api() already cleared the token and raised the login gate on a 401,
-          // so a banner would sit under the overlay saying nothing useful. The
+          // An "unauthorized" reaching here means the session this request was
+          // made under is over — api() took a 401 itself, or it refused an
+          // answer whose session had already been replaced (the argument for
+          // why the login gate is up on that route too is at staleSession).
+          // Either way a banner would sit under the overlay saying nothing
+          // useful. The
           // panel is also EMPTIED here, which the other sections do not do:
           // what is on screen is the previous session's task -- its findings,
           // its logs, its repo -- and whoever reaches this browser next must
@@ -1043,11 +1085,13 @@ const html = `<!doctype html>
           // changes, this line has to be thought through again.
           s = await api("/api/schedules/" + id);
         } catch (e) {
-          // No bar on a 401: api() has already cleared the token and raised
-          // the login gate, and .auth-gate is z-index 200, inset:0 and opaque
-          // while .modal-overlay is only 100 -- a banner painted under it is
-          // one the reader cannot see, and its 重试 could earn nothing but a
-          // second 401.
+          // No bar on an "unauthorized", and there are two routes to one now:
+          // api() took a 401 itself, or it refused an answer whose session had
+          // already been replaced (staleSession carries the argument for why
+          // the login gate is up on that route too). Under either, .auth-gate
+          // is z-index 200, inset:0 and opaque while .modal-overlay is only
+          // 100 -- a banner painted under it is one the reader cannot see,
+          // and its 重试 could earn nothing but a second refusal.
           //
           // But this branch MUST clear, which a bare "return;" would not do:
           // closeModal only removes the "open" class, it does not touch what
@@ -1211,9 +1255,11 @@ const html = `<!doctype html>
         let tokens = null, err = null;
         try { tokens = await api("/api/tokens"); }
         catch (e) {
-          // api() has already cleared the token and raised the login gate: the
-          // section is behind an overlay, and a retry button under it would only
-          // earn another 401. Same precedent as loadJobs.
+          // The session this request was made under is over — a 401, or an
+          // answer refused because the session had already been replaced; the
+          // login gate is up either way (staleSession). The section is behind
+          // an overlay, and a retry button under it would only earn another
+          // refusal. Same precedent as loadJobs.
           if (e && e.message === "unauthorized") return;
           err = e;
         }
@@ -2086,8 +2132,9 @@ const html = `<!doctype html>
         let skill = null, skillErr = null;
         try { skill = await api("/api/usage/skill" + q); }
         catch (e) {
-          // 401 时 api() 已经清了 token、升起了登录罩,后面两个请求不再发出 ——
-          // 与上面 /api/usage 的 return 同一个理由。
+          // 这次请求所属的会话已经结束 —— 吃到 401,或者答案属于一个已经被换掉
+          // 的会话(见 staleSession);两种情形下登录罩都已经盖上,后面两个请求
+          // 不再发出 —— 与上面 /api/usage 的 return 同一个理由。
           if (e && e.message === "unauthorized") return;
           skillErr = e;
         }
@@ -2440,9 +2487,11 @@ curl \${o}/api/jobs      -H "Authorization: Bearer rpat_…"</pre>
         let users = null, err = null;
         try { users = await api("/api/users"); }
         catch (e) {
-          // api() has already cleared the token and raised the login gate: the
-          // section is behind an overlay, and a retry button under it would only
-          // earn another 401. Same precedent as renderTokens.
+          // The session this request was made under is over — a 401, or an
+          // answer refused because the session had already been replaced; the
+          // login gate is up either way (staleSession). The section is behind
+          // an overlay, and a retry button under it would only earn another
+          // refusal. Same precedent as renderTokens.
           if (e && e.message === "unauthorized") return;
           err = e;
         }
@@ -2529,10 +2578,11 @@ curl \${o}/api/jobs      -H "Authorization: Bearer rpat_…"</pre>
         try {
           schedules = await api("/api/schedules");
         } catch (e) {
-          // api() already cleared the token and raised the login gate on a
-          // 401, so the section sits behind an overlay; a banner under it
-          // would only mislead. Same guard, same reason, as loadJobs and
-          // renderTokens.
+          // The session this request was made under is over — a 401, or an
+          // answer refused because the session had already been replaced; the
+          // login gate is up either way (staleSession), so the section sits
+          // behind an overlay and a banner under it would only mislead.
+          // Same guard, same reason, as loadJobs and renderTokens.
           if (e && e.message === "unauthorized") return;
           console.error(e);                        // already redacted; see api()
           showSchedulesError(e);
@@ -2557,8 +2607,10 @@ curl \${o}/api/jobs      -H "Authorization: Bearer rpat_…"</pre>
           // 着这条请求串本身;双写之间的漂移由那组一致性断言守住。
           jobs = await api("/api/jobs?limit=50");
         } catch (e) {
-          // api() already cleared the token and raised the login gate on a 401,
-          // so the list sits behind an overlay; putting a load-failure banner on top of that
+          // The session this request was made under is over — a 401, or an
+          // answer refused because the session had already been replaced; the
+          // login gate is up either way (staleSession), so the list sits
+          // behind an overlay and a load-failure banner on top of that
           // would only mislead. Nor does it advance the backoff, which would
           // otherwise swallow the first refresh after signing back in.
           if (e && e.message === "unauthorized") return;
@@ -2616,9 +2668,16 @@ curl \${o}/api/jobs      -H "Authorization: Bearer rpat_…"</pre>
             // The token this attempt is made with. If it changed while the
             // request was in flight — the reader logged out, or logged in
             // again — the answer belongs to a session that is gone, so drop it
-            // and stop: this loop no longer has a say. That window is one this
-            // loop introduced. The GENERAL problem of a late response
-            // overwriting a newer identity is not covered here.
+            // and stop: this loop no longer has a say.
+            //
+            // The general case is handled one layer down now: api() stamps
+            // each request with the session generation and refuses to hand
+            // back an answer made under a generation that is gone. This check
+            // stays because the two cover different sets — the counter only
+            // moves when THIS page calls setToken, while comparing the token
+            // string against storage also catches another tab rewriting
+            // rp_session. Both end in the same two statements, so they cannot
+            // disagree about what to do; whichever notices first wins.
             const sent = token();
             try {
               const meRes = await api("/api/auth/me");
@@ -2628,6 +2687,11 @@ curl \${o}/api/jobs      -H "Authorization: Bearer rpat_…"</pre>
               break;
             } catch (e) {
               me = null;
+              // 代际丢弃:api() 判定这次回答属于一个已经不在的会话。它不是一次
+              // 失败,重发只会拿回同一个结论,所以不经 authRetryable、不占这个
+              // 循环的重试预算,也不写任何「连接失败」。收尾处按 sessionChanged
+              // 那一支走。
+              if (e && e.sessionStale) { sessionChanged = true; break; }
               // authRetryable reads only e.message and answers true/false. The
               // message itself carries the endpoint path and must not reach
               // the DOM, so nothing below writes it anywhere.

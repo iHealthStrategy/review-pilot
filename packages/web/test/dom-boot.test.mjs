@@ -249,11 +249,14 @@ test("A14: an answer made with a session that has since been replaced is dropped
   // attempt normally, with an administrator: the answer is perfectly good, it
   // just belongs to a session that is no longer the page's.
   //
-  // WHAT THIS DOES NOT COVER. Only the one check init()'s retry loop makes:
-  // the token at send differs from the token at return, inside that loop. The
-  // general problem — any late response overwriting a newer identity, from a
-  // request made anywhere else on the page — is not covered by this case, by
-  // this file, or by this round (r_96a8e241); it is pooled separately.
+  // WHAT THIS CASE IS, now that there are TWO checks. init()'s retry loop
+  // compares the token at send against the token at return, and api() stamps
+  // every request with the session generation and refuses an answer made
+  // under a generation that is gone. Both fire here and both reach the same
+  // two statements, so this case judges the OUTCOME on the boot path and is
+  // not evidence for either check on its own — the controls below take them
+  // one at a time. The general problem, from a request made anywhere else on
+  // the page, is judged in test/dom-session-gen.test.mjs.
   const s = ok((swapRun ??= await runBoot(gate.chrome, "boot_a14", { mePlan: ["ok"], swapTo: "TOKB" })));
 
   assert.equal(s.boot.meCalls, 1, "asked once: a replaced session is not a reason to ask again");
@@ -414,12 +417,20 @@ test("negative control: unconditionally, a refused boot claims the connection fa
   assert.equal(r.result.boot.bootFail, FAILED, "A4-A7 catch the false sentence");
 });
 /**
- * M6: the generation check is deleted — the answer from the replaced session
- * is applied, and the page paints an identity that belongs to a session it no
- * longer holds. This is A14's control and only A14's: no other case in this
- * file replaces a session, so this edit leaves all of them green.
+ * M6 used to be A14's negative control: delete init()'s token comparison and
+ * the replaced session's answer got applied. It is not that any more. api()
+ * now refuses the answer on its own, so this single edit leaves A14's
+ * outcome exactly as it is — and a control whose edit changes nothing must
+ * not be reported as evidence (r_91be44ee, r_8a2781e2).
+ *
+ * What it still measures is worth keeping, so it is kept with its judgements
+ * turned round: it shows that api()'s guard ALONE carries the boot path. M8
+ * below is the mirror — init()'s comparison alone carries it too. Neither is
+ * a negative control for A14; together they say why A14 cannot have one that
+ * is a single edit, and the discriminating evidence for api()'s guard lives
+ * in test/dom-session-gen.test.mjs.
  */
-test("negative control: without the generation check, a replaced session's answer is applied", async (t) => {
+test("api()'s guard alone drops a replaced session's answer, with init()'s comparison gone", async (t) => {
   const gate = domGate(t);
   if (!gate) return;
   const r = await runBoot(gate.chrome, "boot_m6", {
@@ -432,11 +443,36 @@ test("negative control: without the generation check, a replaced session's answe
     },
   });
   assert.equal(r.done, true, `the control's own run must finish too (title=${r.title}, error=${r.error})`);
-  // Both halves of what A14 asserts flip: an identity is applied, so applyMe
-  // reveals the admin-only nav and showView paints a view — for a reader whose
-  // session was replaced while that answer was in the air.
-  assert.equal(r.result.boot.navUsers, "", "A14's hidden nav is pinned by the check, not by luck");
-  assert.equal(r.result.boot.activeView, "view-tasks", "and so is its empty main");
+  // Unchanged from A14: no identity is applied, so the admin-only nav stays
+  // hidden and no view is painted.
+  assert.equal(r.result.boot.navUsers, "none", "api() refused the answer by itself");
+  assert.equal(r.result.boot.activeView, null, "so nothing was painted for an identity the page does not have");
+  assert.equal(r.result.boot.tokenIsSwapped, true, "and the new session is still in storage");
+});
+
+/**
+ * M8: the mirror of M6. api()'s shared predicate is made to say yes always,
+ * leaving init()'s token comparison as the only check — and A14's outcome is
+ * again unchanged. Like M6 this is a subsumption measurement, not a negative
+ * control: it is here so that the pair of them, measured rather than argued,
+ * says why no single edit can turn A14 red.
+ */
+test("init()'s comparison alone drops it too, with api()'s generation check disabled", async (t) => {
+  const gate = domGate(t);
+  if (!gate) return;
+  const r = await runBoot(gate.chrome, "boot_m8", {
+    mePlan: ["ok"],
+    swapTo: "TOKB",
+    mutation: {
+      file: buildFile,
+      needle: { scope: "sessionAlive", needle: "return g === _sessionGen;" },
+      replacement: "return true;",
+    },
+  });
+  assert.equal(r.done, true, `the control's own run must finish too (title=${r.title}, error=${r.error})`);
+  assert.equal(r.result.boot.navUsers, "none", "init()'s own comparison still refuses the answer");
+  assert.equal(r.result.boot.activeView, null);
+  assert.equal(r.result.boot.tokenIsSwapped, true);
 });
 
 /**

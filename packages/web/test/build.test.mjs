@@ -1321,6 +1321,18 @@ test("the 401 literal api() throws and its readers compare stays byte-identical"
   const thrown = 'throw new Error("unauthorized")';
   const compared = 'e.message === "unauthorized"';
   assert.equal(src.split(thrown).length - 1, 1, `exactly one ${thrown}`);
+  // The THROW site is still one. The message is now CONSTRUCTED in two
+  // places: api()'s 401 branch throws it directly, and staleSession() builds
+  // the same sentence with a sessionStale flag on it for an answer made under
+  // a session that is gone. Sharing the literal is deliberate — every reader
+  // below has the same thing to do in both cases, and only init()'s boot loop
+  // tells them apart, on the flag rather than on the wording. This count is
+  // what keeps the construction sites from quietly becoming three.
+  assert.equal(
+    src.split('new Error("unauthorized")').length - 1,
+    2,
+    'the sentence is constructed in exactly two places: api()\'s 401 branch and staleSession()',
+  );
   // Seventeen readers, in TWO classes with DIFFERENT reasons. They share this
   // one literal and this one count; they do not share an argument, and the
   // next person to touch a guard has to read their own class's half.
@@ -1549,12 +1561,15 @@ test("api() routes every non-ok response through httpErrorMessage, raw text to c
   );
   assert.match(html, /console\.error\("api failed", path, res\.status, detail\)/);
 
-  // A 2xx whose body is not JSON gets a fixed string too. `return await` and
-  // not `return res.json()`: the latter hands the caller the promise and the
-  // rejection sails straight past this try — the one way to write this change
-  // so that it looks applied and is not. The runtime judgement is in
-  // test/dom-tokens.test.mjs ("a create that gets a non-JSON 200...").
-  assert.match(html, /try \{ return await res\.json\(\); \}/);
+  // A 2xx whose body is not JSON gets a fixed string too. The await is
+  // INSIDE the try and not `return res.json()`: the latter hands the caller
+  // the promise and the rejection sails straight past this try — the one way
+  // to write this change so that it looks applied and is not. (The parsed
+  // value goes into a local because a session-generation check runs between
+  // the parse and the return; what this line pins is where the await sits.)
+  // The runtime judgement is in test/dom-tokens.test.mjs ("a create that gets
+  // a non-JSON 200...").
+  assert.match(html, /try \{ data = await res\.json\(\); \}/);
   assert.doesNotMatch(html, /return res\.status === 204 \? null : res\.json\(\)/);
   // Nothing of the response, and not even the status, is interpolated: this
   // text lands verbatim on all 16 e.message sinks.

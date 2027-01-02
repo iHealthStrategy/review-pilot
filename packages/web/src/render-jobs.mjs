@@ -922,6 +922,13 @@ function authRetryable(err) {
   // already done setToken("") + me = null + applyMe() + showAuth(). Falling
   // through to the default `true` would put a 401 into the retry loop: three
   // more requests carrying a token the server just refused.
+  //
+  // api() now raises the same sentence for a second thing as well — an answer
+  // made under a session that has since been replaced — but that one does not
+  // arrive here: its error carries a sessionStale flag and init()'s loop reads
+  // that flag and breaks before it ever calls this. The answer below would be
+  // the right one anyway (re-sending cannot change a verdict about which
+  // session the answer belongs to); it is simply not the path taken.
   if (msg === "unauthorized") return false;
   // 5xx. The server is up enough to answer and may well answer differently a
   // second from now. httpErrorMessage's "HTTP <code>" prefix is what makes

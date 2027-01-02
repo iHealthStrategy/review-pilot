@@ -415,8 +415,12 @@ test("negative control: writing the bar's wording as innerHTML executes the 4xx 
  */
 const M4 = {
   file: (tree) => tree.buildMjs,
+  // The needle follows api()'s current shape: the parse goes into a local
+  // and the value is returned further down, after the session-generation
+  // check. The replacement is the same regression as before — hand the
+  // caller res.json()'s promise, so its rejection sails past the try.
   needle:
-    "        try { return await res.json(); }\n" +
+    "        try { data = await res.json(); }\n" +
     '        catch { throw new Error("响应格式异常:服务返回的内容不是合法 JSON"); }',
   replacement: "        return res.json();",
 };

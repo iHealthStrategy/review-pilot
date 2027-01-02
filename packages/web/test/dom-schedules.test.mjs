@@ -405,10 +405,15 @@ const M1 = {
     "        try {",
     '          schedules = await api("/api/schedules");',
     "        } catch (e) {",
-    "          // api() already cleared the token and raised the login gate on a",
-    "          // 401, so the section sits behind an overlay; a banner under it",
-    "          // would only mislead. Same guard, same reason, as loadJobs and",
-    "          // renderTokens.",
+    // These four lines are PROSE, and they are part of the anchor only
+    // because this control replaces the whole body. When that comment is
+    // reworded the needle has to follow it, or `mutate` refuses with "0
+    // occurrences" and this control silently stops being one (r_ad8f9627).
+    "          // The session this request was made under is over — a 401, or an",
+    "          // answer refused because the session had already been replaced; the",
+    "          // login gate is up either way (staleSession), so the section sits",
+    "          // behind an overlay and a banner under it would only mislead.",
+    "          // Same guard, same reason, as loadJobs and renderTokens.",
     '          if (e && e.message === "unauthorized") return;',
     "          console.error(e);                        // already redacted; see api()",
     "          showSchedulesError(e);",

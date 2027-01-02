@@ -3078,3 +3078,174 @@ export const JOBS_FOOTER_PROBE = `
   document.title = "PROBE_DONE";
 })();
 `;
+
+/**
+ * A preamble whose whole job is to make the native dialogs harmless.
+ *
+ * --headless=new BLOCKS on alert() and confirm() and --dump-dom never
+ * returns, so a probe that reaches one of them does not fail an assertion —
+ * the whole run hangs and reads like a broken environment (t_ee0f1c3c). The
+ * paths SESSION_GEN_PROBE drives all have an unauthorized guard and none of
+ * them should get near a dialog; this is here so that a mutation which breaks
+ * that comes back as a red assertion rather than as a timeout.
+ *
+ * It has to be a PREAMBLE rather than part of the probe: the probe script is
+ * appended after the page, and a write button bound during the page's own
+ * inline script would already hold the real alert by then.
+ */
+export const NO_DIALOG_PREAMBLE = `
+(() => {
+  const rec = { alerts: [], confirms: 0 };
+  window.__RP_DIALOGS = rec;
+  window.alert = (m) => { rec.alerts.push(String(m)); };
+  window.confirm = () => { rec.confirms += 1; return true; };
+})();
+`;
+
+/**
+ * Session generation: an answer that comes back after the page has changed
+ * sessions must not be applied.
+ *
+ * One probe, four modes, chosen by CFG.mode out of a closed table — an
+ * unknown mode is refused loudly rather than quietly doing nothing
+ * (r_a5edc6ee). The skeleton is the same in all four:
+ *
+ *   1. wait for boot;
+ *   2. PRIME: render scan B successfully, so #scan-modal-title holds a name
+ *      and #scan-modal-body holds a panel. Without this step the judgements
+ *      below are satisfied by a showScanDetail that does nothing at all: the
+ *      markup's own initial title is 扫描结果, which is exactly what the
+ *      guard puts back, and an untouched body is already empty;
+ *   3. wrap window.fetch and HOLD the first detail request;
+ *   4. change the session through the page's own door (r_7b2f33ca) — the
+ *      退出登录 button, or setToken for the swap;
+ *   5. release the held request and wait for showScanDetail to settle;
+ *   6. read the DOM back.
+ *
+ * Two places a request can be held, and they are not the same test:
+ *
+ *   header  the real request goes out, and the promise fetch() hands back is
+ *           held. The session changes while the RESPONSE HEADERS are in the
+ *           air. This is what the check in front of api()'s 401 branch sees.
+ *   body    the headers are let through and the session changes while the
+ *           BODY is still being read. res.json() is where a JSON response
+ *           actually arrives, so this is the only way to get past the first
+ *           check and be stopped by the second one.
+ *
+ * The body mode hands api() a stand-in for Response carrying the three faces
+ * api() actually reads on a JSON 200 — status, ok, json(). If api() ever
+ * reads a fourth, this stand-in has to grow it.
+ *
+ * No backtick and no dollar-brace anywhere in here (t_79bb71ba).
+ */
+export const SESSION_GEN_PROBE = `
+(async () => {
+  const out = {};
+  const until = async (pred, ms, what) => {
+    const t0 = Date.now();
+    for (;;) {
+      try { if (pred()) return; } catch (e) {}
+      if (Date.now() - t0 > ms) throw new Error("timeout waiting for " + what);
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  };
+
+  const CFG = window.__RP_PROBE_CFG__ || {};
+  const ID_A = CFG.idA;
+  const ID_B = CFG.idB;
+  // Closed table: stage to ask the stub for, and how the session changes.
+  // Membership is checked with hasOwnProperty, not with a regex, so the
+  // prototype keys cannot walk in.
+  const MODES = {
+    logout:  { stage: 11, hold: "header", act: "logout" },
+    keep:    { stage: 11, hold: "header", act: "none"   },
+    body:    { stage: 11, hold: "body",   act: "logout" },
+    swap401: { stage: 6,  hold: "header", act: "swap"   },
+  };
+
+  const snap = () => {
+    const body = document.getElementById("scan-modal-body");
+    const title = document.getElementById("scan-modal-title");
+    return {
+      title: title.textContent,
+      html: body.innerHTML,
+      blank: body.innerHTML === "",
+      bar: !!body.querySelector("#scan-detail-error"),
+      gateOpen: !!document.querySelector(".auth-gate.open"),
+      tokenNow: localStorage.getItem("rp_session"),
+      alerts: (window.__RP_DIALOGS || { alerts: [] }).alerts.slice(),
+      found: true,
+    };
+  };
+
+  try {
+    if (!Object.prototype.hasOwnProperty.call(MODES, String(CFG.mode))) {
+      throw new Error("unknown probe mode: " + CFG.mode);
+    }
+    const M = MODES[CFG.mode];
+
+    await until(() => me !== null, 8000, "boot (me)");
+    out.booted = true;
+
+    // --- 2. prime -----------------------------------------------------------
+    await fetch("/__probe/stage?s=9");
+    await showScanDetail(ID_B);
+    const primed = snap();
+    out.primedTitle = primed.title;
+    out.primedBlank = primed.blank;
+
+    // --- 3. hold ------------------------------------------------------------
+    await fetch("/__probe/stage?s=" + M.stage);
+    let intercepted = false, jsonCalled = false, released = false;
+    let release = null;
+    const realFetch = window.fetch;
+    window.fetch = (u, o) => {
+      const us = String(typeof u === "string" ? u : (u && u.url) || "");
+      // The list poll asks for "/api/schedules", which does not contain the
+      // trailing slash, so refresh()'s 5s tick is not what gets held.
+      if (!intercepted && us.indexOf("/api/schedules/") >= 0) {
+        intercepted = true;
+        const inFlight = realFetch(u, o);
+        if (M.hold === "header") {
+          return new Promise((res, rej) => { release = () => inFlight.then(res, rej); });
+        }
+        return inFlight.then((r) => ({
+          status: r.status,
+          ok: r.ok,
+          json: () => {
+            jsonCalled = true;
+            return new Promise((res, rej) => { release = () => r.json().then(res, rej); });
+          },
+        }));
+      }
+      return realFetch(u, o);
+    };
+
+    const pending = showScanDetail(ID_A);
+    await until(() => release !== null, 6000, "the detail request to be held");
+
+    // --- 4. change the session, through the page's own door ------------------
+    if (M.act === "logout") document.getElementById("logout").click();
+    else if (M.act === "swap") window.setToken("TOKB");
+
+    // --- 5. release ----------------------------------------------------------
+    released = true;
+    release();
+    await pending;
+
+    out.s = Object.assign(snap(), {
+      intercepted: intercepted,
+      released: released,
+      jsonCalled: jsonCalled,
+    });
+  } catch (e) {
+    out.s = { error: String((e && e.message) || e) };
+  }
+
+  const pre = document.createElement("pre");
+  pre.id = "rp-probe";
+  pre.textContent = encodeURIComponent(JSON.stringify(out));
+  document.body.appendChild(pre);
+  document.title = "PROBE_DONE";
+})();
+`;
