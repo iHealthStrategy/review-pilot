@@ -1511,6 +1511,49 @@ export const USAGE_SECTIONS_PROBE = `
     return null;
   };
 
+  // Two detail tables, one per admin section, read ELEMENT BY ELEMENT.
+  //
+  // One querySelectorAll(".sev") over the section cannot do it: the project
+  // cards carry four hard-coded badges in their summary, and the two tables
+  // are byte-identical in structure — a page-wide substring or a section-wide
+  // count cannot say which column belongs to which table, and would be green
+  // either way. So: find the card by the marker on it, then take the first
+  // column of that card's own tbody.
+  //
+  // The marker is escaped the same way the readings below are: this whole
+  // probe is a template literal and cannot import the fixture. (A bare
+  // backslash-u in a comment in here is a syntax error, hex digits or not.)
+  const detailOf = (marker) => {
+    const cards = document.querySelectorAll("#usage details.stats-proj");
+    for (let i = 0; i < cards.length; i++) {
+      const nm = cards[i].querySelector(".stats-proj-name");
+      if (!nm || nm.textContent !== marker) continue;
+      const tds = cards[i].querySelectorAll("table tbody tr > td:first-child");
+      const cells = [];
+      let kids = 0;
+      for (let j = 0; j < tds.length; j++) {
+        const sv = tds[j].querySelector(".sev");
+        cells.push(sv ? { cls: sv.getAttribute("class"), text: sv.textContent } : null);
+        // That cell should hold exactly the one span. Lose the escaping on the
+        // TEXT interpolation and the injected sample grows a real element here.
+        kids += tds[j].querySelectorAll("*").length;
+      }
+      // hasTable separates "rendered real data" from "took the empty branch":
+      // the empty branch prints a single <p class="muted"> and no table, so
+      // cells comes back []. Without it a row-by-row comparison degenerates
+      // into 0 === 0 whenever the table did not render at all — which is
+      // precisely the state these two cells were in before this round.
+      return {
+        found: true,
+        hasTable: !!cards[i].querySelector("table"),
+        cells: cells,
+        kids: kids,
+        html: cards[i].innerHTML,
+      };
+    }
+    return { found: false, hasTable: false, cells: [], kids: 0, html: "" };
+  };
+
   const snap = () => {
     const root = document.querySelector("#usage");
     const bars = {};
@@ -1544,6 +1587,8 @@ export const USAGE_SECTIONS_PROBE = `
       titleSelf: t.indexOf("\u6211\u7684\u8bc4\u5ba1\u7528\u91cf") >= 0,
       projHead: t.indexOf("\u9879\u76ee\u95ee\u9898\u6c47\u603b") >= 0,
       runsHead: t.indexOf("\u8fd0\u884c\u660e\u7ec6") >= 0,
+      projDetail: detailOf("USAGEFAKE-proj"),
+      runsDetail: detailOf("USAGEFAKE-\u8fd0\u884c\u4eba"),
       probeEls: root.querySelectorAll("[data-probe]").length,
       calls: Object.assign({}, calls),
       html: root.innerHTML,
@@ -1620,6 +1665,14 @@ export const USAGE_SECTIONS_PROBE = `
     out.retryRuns.after = snap();
     out.retries = { found: true };
   } catch (e) { out.retries = { error: String((e && e.message) || e) }; }
+
+  // The prototype-key stage, last. It has to issue the two admin-only
+  // requests, so it must come after every 401 in the run — this run has none,
+  // so the condition holds by itself. Its own try: if the retry block above
+  // threw, this stage still has to run, and stage() switches the stub itself
+  // rather than depending on where the previous one stopped.
+  try { out.s30 = await stage(30); }
+  catch (e) { out.s30 = { error: String((e && e.message) || e) }; }
 
   const pre = document.createElement("pre");
   pre.id = "rp-probe";
