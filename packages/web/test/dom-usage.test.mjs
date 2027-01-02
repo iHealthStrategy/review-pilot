@@ -114,9 +114,13 @@ async function runSections(chrome, tag, mutation, extraRoutes, routeOpts) {
     // reach; usageRoutes takes options for that instead.
     routes: { ...usageRoutes(seen, routeOpts), ...(extraRoutes || {}) },
     hash: "#rp_session=TOKA",
-    // Five stages plus three retry re-renders behind one boot. Measured: the
-    // run still finishes at 16000, and the headroom is for the controls, where
-    // a deleted binding spends two bounded 2s waits timing out instead.
+    // Six stages plus three retry re-renders behind one boot. The figure on
+    // this line was re-measured when stage 30 and the ten detail rows were
+    // added, because the old note ("still finishes at 16000") stopped being
+    // true: at 16000 the me-down run now reports "probe did not finish", at
+    // 20000 the whole file is green again. The rest is headroom for the
+    // controls, where a deleted binding spends two bounded 2s waits timing
+    // out instead.
     budget: 24000,
   });
   return { ...r, seen };
